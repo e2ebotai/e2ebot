@@ -1,0 +1,173 @@
+// e2e.bot dashboard: connects to the local live server and shows one card per headless tab.
+const qp = new URLSearchParams(location.search).get('port');
+const PORT = /^\d{1,5}$/.test(qp || '') && +qp >= 1 && +qp <= 65535 ? +qp : 8787;
+const URL_WS = `ws://127.0.0.1:${PORT}/live`;
+// Command shown in the "no bot running" state.
+const RUN_CMD = 'npx e2e.bot demo' + (PORT === 8787 ? '' : ' --port ' + PORT);
+const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, then goes away
+
+const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
+const T = PT ? {
+  connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
+  connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
+  st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
+  html: {
+    promptTitle: 'Autorize o acesso ao bot',
+    promptText: 'O Chrome está perguntando se <b>e2e.bot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
+    promptStep: 'Clique em <b>Allow</b> (Permitir) no aviso abaixo da barra de endereço.',
+    promptHelp: 'Não vê o aviso? Clique no ícone {tune} à esquerda de <b>e2e.bot</b> na barra de endereço e ligue <b>Apps on device</b>.',
+    deniedTitle: 'Acesso ao bot bloqueado',
+    deniedText: 'O Chrome está bloqueando o acesso de <b>e2e.bot</b> aos apps deste computador, então a página não recebe as telas do bot.',
+    deniedStep1: 'Clique no ícone {tune} à esquerda de <b>e2e.bot</b> na barra de endereço.',
+    deniedStep2: 'Ligue <b>Apps on device</b>.',
+    deniedStep3: 'Pronto: a página conecta sozinha. Se não conectar, <button type="button" class="link" id="reload">recarregue a página</button>.',
+    idleTitle: 'Nenhum bot rodando',
+    idleText: 'A permissão está OK, mas não há bot de testes rodando neste computador. Inicie uma execução no terminal:',
+    idleWait: '<span class="dot"></span>Esperando o bot em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
+    unknownTitle: 'Sem conexão com o bot',
+    unknownText: 'Este navegador não informa a permissão de rede local. Use o Chrome, ou confira se o bot está rodando:',
+  },
+} : {
+  connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
+  connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
+  st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
+  html: null, // index.html is in English
+};
+
+const $ = id => document.getElementById(id);
+function translate() {
+  document.documentElement.lang = PT ? 'pt' : 'en';
+  if (T.html) {
+    const tune = document.querySelector('.kbd.tune')?.outerHTML || '';
+    // Static strings from this file only (never data from the socket).
+    document.querySelectorAll('[data-i18n]').forEach(el => { const h = T.html[el.dataset.i18n]; if (h) el.innerHTML = h.replace('{tune}', tune); });
+  }
+  document.querySelectorAll('.port').forEach(el => { el.textContent = PORT; });
+  document.querySelectorAll('.copy').forEach(el => { el.textContent = T.copy; });
+}
+
+const cards = new Map(); let runId = null, delay = 250, fails = 0, everOpen = false, timer = null, ws = null;
+
+function setState(s) {
+  document.body.dataset.state = s; $('status').textContent = T[s];
+  $('connecting-text').textContent = s === 'live' ? T.liveText : T.connectingText;
+}
+function layout() {
+  const n = cards.size; document.body.classList.toggle('has-cards', n > 0);
+  const cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
+  const g = $('grid').style; g.setProperty('--cols', cols); g.setProperty('--rows', Math.max(1, Math.ceil(n / cols)));
+  $('count').textContent = n ? n + ' ' + (n === 1 ? T.tab : T.tabs) : '';
+}
+
+function card(tabId) {
+  let c = cards.get(tabId); if (c) return c;
+  const el = document.createElement('div'); el.className = 'card noframe';
+  const h = document.createElement('h2'); const cv = document.createElement('canvas'); const ph = document.createElement('div'); ph.className = 'ph';
+  const log = document.createElement('div'); log.className = 'log'; el.append(h, cv, ph, log); $('grid').append(el);
+  c = { el, h, cv, ph, log, tabId, url: '', status: 'open', n: 0, seq: 0 }; cards.set(tabId, c); head(c); layout(); return c;
+}
+const head = c => {
+  c.h.textContent = c.tabId + ' · ' + (T.st[c.status] || c.status) + (c.url ? ' · ' + c.url : ''); c.h.title = c.url;
+  if (c.status === 'blocked') { c.seq++; c.el.classList.add('noframe'); c.cv.width = 0; }
+  c.el.classList.toggle('blocked', c.status === 'blocked'); c.el.classList.toggle('closed', c.status === 'closed');
+  c.ph.textContent = c.status === 'blocked' ? T.blocked : T.waitingFrame;
+};
+function tabUpdate(t) { const c = card(t.tabId); if (c.status === 'closed') return; c.url = t.url || ''; c.status = t.status; head(c); }
+function closeCard(tabId) {
+  const c = cards.get(tabId); if (!c || c.status === 'closed') return;
+  c.status = 'closed'; c.seq++; head(c);
+  setTimeout(() => { if (cards.get(tabId) === c) { cards.delete(tabId); c.el.remove(); layout(); } }, CLOSED_CARD_MS);
+}
+const clock = ts => { const d = new Date(ts); return Number.isFinite(d.getTime()) ? d.toISOString().slice(11, 23) : '--:--:--.---'; };
+function addEvent(tabId, ev) {
+  if (!ev || typeof ev !== 'object') return;
+  const c = card(tabId); if (c.status === 'closed') return;
+  const { type, docId, seq, ts, url, ...rest } = ev;
+  const line = document.createElement('div'); line.textContent = clock(ts) + ' ' + type + ' ' + JSON.stringify(rest);
+  const atBottom = c.log.scrollHeight - c.log.scrollTop - c.log.clientHeight < 20;
+  c.log.append(line); while (c.log.childElementCount > 50) c.log.firstChild.remove(); if (atBottom) c.log.scrollTop = c.log.scrollHeight;
+}
+function reset() { for (const c of cards.values()) c.el.remove(); cards.clear(); layout(); }
+// Runner gone (Ctrl-C, crash, permission revoked): drop its tabs so the empty state shows, as after a reload.
+function endRun() { reset(); runId = null; $('run').textContent = ''; }
+async function onFrame(buf) {
+  if (buf.byteLength < 3) return;
+  const dv = new DataView(buf); const n = dv.getUint16(1); if (3 + n > buf.byteLength) return;
+  const tabId = new TextDecoder().decode(new Uint8Array(buf, 3, n));
+  const c = card(tabId); if (c.status === 'blocked' || c.status === 'closed') return;
+  const my = ++c.seq; // decodes can finish out of order: draw only the newest frame
+  let bmp; try { bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 3 + n)], { type: 'image/jpeg' })); } catch { return; }
+  if (my !== c.seq || c.status !== 'open') return void bmp.close();
+  c.cv.width = bmp.width; c.cv.height = bmp.height; c.cv.getContext('2d').drawImage(bmp, 0, 0); bmp.close(); c.n++; c.el.classList.remove('noframe');
+}
+
+function connect() {
+  clearTimeout(timer); timer = null;
+  if (ws && ws.readyState <= WebSocket.OPEN) return; // one socket at a time
+  let opened = false; const sock = ws = new WebSocket(URL_WS); sock.binaryType = 'arraybuffer';
+  sock.onopen = () => { opened = true; everOpen = true; fails = 0; delay = 250; setState('live'); };
+  sock.onmessage = e => {
+    if (typeof e.data !== 'string') return void onFrame(e.data);
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (m.type === 'snapshot') { reset(); runId = m.runId; $('run').textContent = runId || ''; (m.tabs || []).forEach(tabUpdate); (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); }
+    else if (m.type === 'tab') tabUpdate(m.tab);
+    else if (m.type === 'event') addEvent(m.tabId, m.ev);
+    else if (m.type === 'blocked') { const c = card(m.tabId); if (c.status !== 'closed') { c.status = 'blocked'; head(c); } }
+    else if (m.type === 'closed') closeCard(m.tabId);
+  };
+  sock.onclose = async () => {
+    if (ws !== sock) return; // replaced by a newer socket: it owns state and retries
+    ws = null; if (!opened) fails++; else endRun();
+    const st = await lnaState();
+    if (ws) return; // a new socket started while the permission was read
+    showDown(st);
+    if (!timer) { timer = setTimeout(connect, delay); delay = Math.min(delay * 2, 2000); }
+  };
+  sock.onerror = () => {};
+}
+
+// Chrome Local Network Access permission. Name differs across versions; first one the browser knows wins.
+// A dashboard served from loopback itself (self-hosted on localhost) needs no permission, whatever Chrome reports.
+const LOOPBACK_PAGE = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+let lnaPerm = null, lnaQuery = null;
+const effective = s => (LOOPBACK_PAGE && s === 'prompt' ? 'granted' : s);
+function lnaState() { return (lnaPerm ? Promise.resolve(lnaPerm.state) : (lnaQuery ||= queryLna())).then(effective); }
+async function queryLna() {
+  for (const name of ['loopback-network', 'local-network-access', 'local-network']) {
+    try {
+      const p = await navigator.permissions.query({ name });
+      lnaPerm = p;
+      p.onchange = () => onPermChange(effective(p.state));
+      return p.state;
+    } catch {}
+  }
+  return 'unknown';
+}
+// Grant: drop a socket that may still hang on the old decision and connect now. Revoke/reset: drop the live socket.
+function onPermChange(state) {
+  const old = ws; ws = null; clearTimeout(timer); timer = null;
+  if (old) { old.onclose = null; old.close(); endRun(); }
+  if (state === 'granted') { delay = 250; setState('connecting'); connect(); }
+  else { showDown(state); timer = setTimeout(connect, 2000); }
+}
+function showDown(state) {
+  if (ws && ws.readyState === WebSocket.OPEN) return; // still live
+  if (state === 'denied') setState('denied');
+  else if (state === 'prompt') setState('prompt');
+  else if (state === 'granted') setState('idle');
+  else setState(!everOpen && fails >= 3 ? 'unknown' : everOpen ? 'idle' : 'connecting');
+}
+
+translate();
+setState('connecting');
+document.querySelectorAll('.run-cmd').forEach(el => { el.textContent = RUN_CMD; });
+document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(RUN_CMD); b.textContent = T.copied; b.classList.add('ok'); }
+  catch { b.textContent = T.copyFail; }
+  clearTimeout(b.t); b.t = setTimeout(() => { b.textContent = T.copy; b.classList.remove('ok'); }, 1800);
+}));
+$('reload').addEventListener('click', () => location.reload());
+
+// Show the permission state right away (the first socket may hang while Chrome's prompt is open).
+lnaState().then(s => { if (s === 'prompt' || s === 'denied') showDown(s); });
+connect();

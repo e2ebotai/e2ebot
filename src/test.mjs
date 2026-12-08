@@ -1,0 +1,41 @@
+// Playwright Test fixture. `import { test, expect } from 'e2e.bot/test'` streams every test's pages to the dashboard,
+// or merge `fixtures` into your own test: `base.extend(fixtures)` / `mergeTests(...)`.
+// Options: `use: { e2eBot: { block, port, open, values, fullUrls, origins, logFile } }` in playwright.config, plus the
+// E2E_BOT_* environment variables. Off when CI is set, unless E2E_BOT=1; E2E_BOT=0 turns it off everywhere.
+// One dashboard watches one worker: only the first parallel worker streams (use --workers=1 to see every test).
+import { test as base, expect } from '@playwright/test';
+import { createLive, attachLive, showDashboard, envOptions } from './index.mjs';
+
+const log = m => console.log('[e2e.bot] ' + m);
+let warned = false;
+
+export const fixtures = {
+  e2eBot: [{}, { option: true, scope: 'worker' }],
+  e2eBotLive: [async ({ e2eBot }, use, workerInfo) => {
+    const env = process.env;
+    const on = env.E2E_BOT === '1' || (env.E2E_BOT !== '0' && !env.CI && e2eBot?.enabled !== false);
+    if (!on) return use(null);
+    if (workerInfo.parallelIndex !== 0) {
+      if (!warned) { warned = true; log(`worker ${workerInfo.parallelIndex} is not streamed: only the first worker is (use --workers=1 to watch every test)`); }
+      return use(null);
+    }
+    const eo = envOptions();
+    const o = { ...eo, ...e2eBot, block: [...(eo.block || []), ...(e2eBot?.block || [])] };
+    const live = createLive({ port: o.port, origins: o.origins, logFile: o.logFile });
+    try { await live.listen(); } catch (e) { log(e.message + ': live view disabled for this worker'); await live.close(); return use(null); }
+    try {
+      log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
+      if (o.open !== false) await showDashboard(live, { log });
+      await use({ live, options: o });
+    } finally { await live.close(); }
+  }, { scope: 'worker' }],
+  context: async ({ context, e2eBotLive }, use) => {
+    if (!e2eBotLive) return use(context);
+    const { live, options: o } = e2eBotLive;
+    const att = await attachLive(context, { live, block: o.block, values: o.values, fullUrls: o.fullUrls, fallbackShots: o.fallbackShots, emulateFocus: o.emulateFocus, log });
+    try { await use(context); } finally { await att.detach(); }
+  },
+};
+
+export const test = base.extend(fixtures);
+export { expect };

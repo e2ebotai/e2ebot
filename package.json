@@ -1,0 +1,72 @@
+{
+  "name": "e2e.bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Watch headless Playwright/Chromium tabs live in your browser at https://e2e.bot",
+  "keywords": [
+    "playwright",
+    "e2e",
+    "headless",
+    "chromium",
+    "live",
+    "screencast",
+    "testing",
+    "dashboard"
+  ],
+  "homepage": "https://e2e.bot",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "e2e.bot": "bin/e2e.bot.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    },
+    "./test": {
+      "types": "./src/test.d.ts",
+      "default": "./src/test.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./src/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "test": [
+        "src/test.d.ts"
+      ]
+    }
+  },
+  "files": [
+    "bin",
+    "src",
+    "demo",
+    "site",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0",
+    "ws": "^8.18.0"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.49.0 <2"
+  },
+  "peerDependenciesMeta": {
+    "@playwright/test": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  },
+  "scripts": {
+    "demo": "node bin/e2e.bot.mjs demo",
+    "test": "node test/run.mjs",
+    "deploy:site": "scripts/deploy-site.sh"
+  }
+}

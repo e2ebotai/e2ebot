@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+// e2e.bot CLI: watch headless Chromium tabs live at https://e2e.bot.
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { liveView, launchChromium, envOptions, splitList, parsePort } from '../src/index.mjs';
+
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const HELP = `e2e.bot ${VERSION}: watch headless Chromium tabs live in your browser.
+
+Usage:
+  npx e2e.bot demo [options]                 Built-in demo: local test pages driven for ~60 s.
+  npx e2e.bot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
+  npx e2e.bot run [options] <script.mjs> [script args...]
+        Run your script: export default async ({ context, page, live, args }) => { ... }
+        Everything after <script.mjs> goes to the script.
+
+Options:
+  --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) that are never streamed,
+                     e.g. login pages. Added to E2E_BOT_BLOCK.
+  --no-open          Do not open the dashboard.                          Env: E2E_BOT_OPEN=0 (or CI set)
+  --port <n>         Live server port (default 8787; 0 = any free port). Env: E2E_BOT_PORT
+  --values           Show typed field values in the event log (secret-looking fields stay masked).
+                                                                         Env: E2E_BOT_VALUES=1
+  --full-urls        Show query strings and URL fragments.               Env: E2E_BOT_FULL_URLS=1
+  -v, --version
+  -h, --help
+
+Other env: E2E_BOT_ORIGINS (dashboard origins, default https://e2e.bot), E2E_BOT_LOG (JSONL log file),
+E2E_BOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
+
+Dashboard: https://e2e.bot (Chrome asks to let it reach apps on this device: allow it).`;
+
+function fail(msg) { console.error('e2e.bot: ' + msg + '\nRun "npx e2e.bot --help" for usage.'); process.exit(2); }
+
+function parse(argv) {
+  const o = { block: [], positionals: [], rest: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const isRun = o.positionals[0] === 'run';
+    if (isRun && o.positionals.length === 2) { o.rest = argv.slice(i); break; } // script args, untouched
+    if (a === '--') { o.positionals.push(...argv.slice(i + 1, isRun ? i + 2 : undefined)); if (isRun) o.rest = argv.slice(i + 2); break; }
+    if (!a.startsWith('-') || a === '-') { o.positionals.push(a); continue; }
+    const [k, inline] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined];
+    const val = () => { if (inline !== undefined) return inline; if (i + 1 >= argv.length) fail(`${k} needs a value`); return argv[++i]; };
+    if (k === '--block') o.block.push(...splitList(val()));
+    else if (k === '--port') { try { o.port = parsePort(val()); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); } }
+    else if (k === '--no-open' && inline === undefined) o.open = false;
+    else if (k === '--values' && inline === undefined) o.values = true;
+    else if (k === '--full-urls' && inline === undefined) o.fullUrls = true;
+    else if ((k === '-h' || k === '--help') && inline === undefined) o.help = true;
+    else if ((k === '-v' || k === '--version') && inline === undefined) o.version = true;
+    else fail(`unknown option ${a}`);
+  }
+  return o;
+}
+
+const o = parse(process.argv.slice(2));
+if (o.help) { console.log(HELP); process.exit(0); }
+if (o.version) { console.log(VERSION); process.exit(0); }
+const [cmd, ...pos] = o.positionals;
+if (!cmd) { console.log(HELP); process.exit(2); }
+if (!['demo', 'open', 'run'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
+if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
+if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2e.bot run <script.mjs> [args...]');
+let env; try { env = envOptions(); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
+
+let scriptUrl = null;
+if (cmd === 'run') {
+  const file = path.resolve(pos[0]);
+  if (!fs.existsSync(file)) fail(`script not found: ${pos[0]}`);
+  scriptUrl = pathToFileURL(file).href;
+}
+const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
+
+// Resources are released in reverse order; the live view closes first so the dashboard leaves at once.
+let demo = null, browser = null, view = null, closing = null;
+function shutdown(code) {
+  if (closing) { if (code >= 128) { console.error('[e2e.bot] forced exit'); process.exit(code); } return closing; }
+  closing = (async () => {
+    const force = setTimeout(() => { console.error('[e2e.bot] cleanup timed out'); process.exit(code); }, 8000); force.unref();
+    await view?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await demo?.stop().catch(() => {});
+    process.exit(code);
+  })();
+  return closing;
+}
+process.on('SIGINT', () => shutdown(130));
+process.on('SIGTERM', () => shutdown(143));
+
+try {
+  if (cmd === 'demo') { demo = await import('../demo/demo.mjs'); await demo.start(); }
+  if (closing) await closing;
+  browser = await launchChromium();
+  if (closing) await closing;
+  const context = await browser.newContext();
+  const block = [...(env.block || []), ...o.block, ...(demo ? demo.block : [])];
+  view = await liveView(context, { port: o.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block });
+  if (closing) await closing;
+
+  if (cmd === 'demo') await demo.scenario(context);
+  else if (cmd === 'open') {
+    for (const url of urls) await (await context.newPage()).goto(url).catch(e => console.log('[e2e.bot] ' + url + ': ' + e.message.split('\n')[0]));
+    console.log('[e2e.bot] streaming; Ctrl-C to stop');
+    await new Promise(() => {});
+  } else {
+    const mod = await import(scriptUrl);
+    if (typeof mod.default !== 'function') throw new Error(pos[0] + ' must export a default (async) function');
+    await mod.default({ context, page: await context.newPage(), live: view.live, args: o.rest });
+  }
+  await shutdown(0);
+} catch (e) {
+  if (!closing) { console.error('[e2e.bot] ' + (e?.stack || e)); await shutdown(1); }
+}
