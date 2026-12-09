@@ -42,6 +42,7 @@ if(location.search.includes('auto'))setInterval(()=>b.click(),1000)</script>`),
   '/login': html('Login', '<h1>Login</h1><input type=text placeholder=user><input type=password>', `<script>console.log('secret-login-log')</script>`),
   '/opener': html('Opener', '<a id=l href=/pop target=_blank onclick="window.open(\'/pop\',\'_blank\');return false" style="position:fixed;left:0;top:0;width:50vw;height:20vh;font-size:40px;background:#ddf">open popup</a>'),
   '/pop': html('Popup', '<input id=i autofocus oninput="document.title=\'val:\'+this.value" style="position:fixed;left:0;top:0;width:50vw;height:15vh;font-size:40px"><button id=c onclick="window.close()" style="position:fixed;left:0;top:30vh;width:50vw;height:15vh;font-size:40px">close me</button>'),
+  '/static': html('Static', '<h1>Static</h1><p>Nothing here ever changes.</p>'),
   '/slow': html('Slow', '<h1>Slow</h1><div id=clock></div>', `<script>setInterval(()=>clock.textContent=Date.now(),150)</script>`),
 };
 const pagesPort = await listen(http.createServer((q, r) => {
@@ -191,7 +192,32 @@ async function scenarioOpen() {
   stopped.add(d.ctx);
   const ex = await stop(h);
   check('b open: SIGINT exits 130, no leftover process', ex?.code === 130 && !h.leftover.length, JSON.stringify(ex) + ' leftover=' + h.leftover);
-  report('open', d.issues); await d.ctx.close(); return d.issues;
+  report('open', d.issues); await d.ctx.close();
+  // A static page emits no screencast frames by itself: the fallback must keep it alive. Wait for its header to show /static and for its
+  // `load` event, settle, then the counter must advance in two separate 3 s windows (fallback fires ~1/s), canvas <= 900x700.
+  const h2 = cli(['open', '--port', '0', '--no-open', P('/static')]); let d2;
+  try {
+    const port2 = await h2.port;
+    if (check('b static: live port printed', !!port2, h2.out.slice(-300))) {
+      d2 = await openDash(port2, 'static', h2);
+      // The card whose h2 shows /static (one card per tab on master, one per window with a strip on the new dashboard).
+      const cur = () => d2.page.evaluate(() => { const c = [...document.querySelectorAll('.card')].find(c => c.querySelector('h2')?.textContent.includes('/static')); const cv = c?.querySelector('canvas.active, canvas:not(.hidden)') || c?.querySelector('canvas');
+        return cv && { n: +cv.dataset.n || 0, w: cv.width, h: cv.height, loaded: [...c.querySelectorAll('.log div')].some(d => /\bload\b/.test(d.textContent)) }; });
+      const ready = await waitFor(async () => { const f = await cur(); return f && f.loaded && f.w > 0 && f.n > 0; }, 20000);
+      await sleep(1500);
+      const f0 = ready && await cur();
+      const f1 = f0 && await waitFor(async () => { const f = await cur(); return f.n > f0.n && f; }, 3000);
+      const f2 = f1 && await waitFor(async () => { const f = await cur(); return f.n > f1.n && f; }, 3000);
+      const fl = f2 || f1 || f0 || await cur();
+      check('b static: static tab keeps getting frames (two 3 s windows), canvas <= 900x700', !!f2 && fl.w <= 900 && fl.h <= 700, `ready=${!!ready} n0=${f0?.n} n1=${f1?.n} n2=${f2?.n} ${fl?.w}x${fl?.h}`);
+    }
+  } finally {
+    if (d2) stopped.add(d2.ctx);
+    const ex2 = await stop(h2);
+    check('b static: SIGINT exits 130, no leftover process', ex2?.code === 130 && !h2.leftover.length, JSON.stringify(ex2) + ' leftover=' + h2.leftover);
+    if (d2) { report('static', d2.issues); await d2.ctx.close().catch(() => {}); d.issues.push(...d2.issues); }
+  }
+  return d.issues;
 }
 
 async function scenarioRun() {
