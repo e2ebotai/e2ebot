@@ -1,6 +1,7 @@
 // e2e.bot dashboard: connects to the local live server and shows one card per headless tab.
 const qp = new URLSearchParams(location.search).get('port');
-const PORT = /^\d{1,5}$/.test(qp || '') && +qp >= 1 && +qp <= 65535 ? +qp : 8787;
+const BAD_PORT = qp !== null && !(/^\d{1,5}$/.test(qp) && +qp >= 1 && +qp <= 65535); // shown as an error, never guessed
+const PORT = qp !== null && !BAD_PORT ? +qp : 8787;
 const URL_WS = `ws://127.0.0.1:${PORT}/live`;
 // Command shown in the "no bot running" state.
 const RUN_CMD = 'npx e2e.bot demo' + (PORT === 8787 ? '' : ' --port ' + PORT);
@@ -8,6 +9,7 @@ const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, th
 
 const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
 const T = PT ? {
+  badport: 'Porta inválida', ok: '✓ Conectado',
   connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
@@ -26,8 +28,11 @@ const T = PT ? {
     idleWait: '<span class="dot"></span>Esperando o bot em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
     unknownTitle: 'Sem conexão com o bot',
     unknownText: 'Este navegador não informa a permissão de rede local. Use o Chrome, ou confira se o bot está rodando:',
+    badPortTitle: 'Porta inválida',
+    badPortText: 'A <b>porta</b> no endereço desta página deve ser um número de 1 a 65535. Use o link do dashboard que o bot mostra.',
   },
 } : {
+  badport: 'Invalid port', ok: '✓ Connected',
   connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
@@ -42,6 +47,7 @@ function translate() {
     // Static strings from this file only (never data from the socket).
     document.querySelectorAll('[data-i18n]').forEach(el => { const h = T.html[el.dataset.i18n]; if (h) el.innerHTML = h.replace('{tune}', tune); });
   }
+  document.querySelectorAll('.bw-page[data-ok]').forEach(el => { el.dataset.ok = T.ok; });
   document.querySelectorAll('.port').forEach(el => { el.textContent = PORT; });
   document.querySelectorAll('.copy').forEach(el => { el.textContent = T.copy; });
 }
@@ -64,18 +70,18 @@ function card(tabId) {
   const el = document.createElement('div'); el.className = 'card noframe';
   const h = document.createElement('h2'); const cv = document.createElement('canvas'); const ph = document.createElement('div'); ph.className = 'ph';
   const log = document.createElement('div'); log.className = 'log'; el.append(h, cv, ph, log); $('grid').append(el);
-  c = { el, h, cv, ph, log, tabId, url: '', status: 'open', n: 0, seq: 0 }; cards.set(tabId, c); head(c); layout(); return c;
+  c = { el, h, cv, ph, log, tabId, url: '', status: 'open', n: 0, next: null, decoding: false, gen: 0 }; cards.set(tabId, c); head(c); layout(); return c;
 }
 const head = c => {
   c.h.textContent = c.tabId + ' · ' + (T.st[c.status] || c.status) + (c.url ? ' · ' + c.url : ''); c.h.title = c.url;
-  if (c.status === 'blocked') { c.seq++; c.el.classList.add('noframe'); c.cv.width = 0; }
+  if (c.status === 'blocked') { c.next = null; c.gen++; c.el.classList.add('noframe'); c.cv.width = 0; }
   c.el.classList.toggle('blocked', c.status === 'blocked'); c.el.classList.toggle('closed', c.status === 'closed');
   c.ph.textContent = c.status === 'blocked' ? T.blocked : T.waitingFrame;
 };
 function tabUpdate(t) { const c = card(t.tabId); if (c.status === 'closed') return; c.url = t.url || ''; c.status = t.status; head(c); }
 function closeCard(tabId) {
   const c = cards.get(tabId); if (!c || c.status === 'closed') return;
-  c.status = 'closed'; c.seq++; head(c);
+  c.status = 'closed'; c.next = null; c.gen++; head(c);
   setTimeout(() => { if (cards.get(tabId) === c) { cards.delete(tabId); c.el.remove(); layout(); } }, CLOSED_CARD_MS);
 }
 const clock = ts => { const d = new Date(ts); return Number.isFinite(d.getTime()) ? d.toISOString().slice(11, 23) : '--:--:--.---'; };
@@ -90,15 +96,24 @@ function addEvent(tabId, ev) {
 function reset() { for (const c of cards.values()) c.el.remove(); cards.clear(); layout(); }
 // Runner gone (Ctrl-C, crash, permission revoked): drop its tabs so the empty state shows, as after a reload.
 function endRun() { reset(); runId = null; $('run').textContent = ''; }
-async function onFrame(buf) {
+function onFrame(buf) {
   if (buf.byteLength < 3) return;
   const dv = new DataView(buf); const n = dv.getUint16(1); if (3 + n > buf.byteLength) return;
   const tabId = new TextDecoder().decode(new Uint8Array(buf, 3, n));
   const c = card(tabId); if (c.status === 'blocked' || c.status === 'closed') return;
-  const my = ++c.seq; // decodes can finish out of order: draw only the newest frame
-  let bmp; try { bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 3 + n)], { type: 'image/jpeg' })); } catch { return; }
-  if (my !== c.seq || c.status !== 'open') return void bmp.close();
-  c.cv.width = bmp.width; c.cv.height = bmp.height; c.cv.getContext('2d').drawImage(bmp, 0, 0); bmp.close(); c.n++; c.el.classList.remove('noframe');
+  // One decode at a time per card; frames that arrive meanwhile replace each other (only the newest is drawn).
+  c.next = new Uint8Array(buf, 3 + n);
+  if (!c.decoding) drain(c);
+}
+async function drain(c) {
+  c.decoding = true;
+  while (c.next) {
+    const jpeg = c.next, gen = c.gen; c.next = null;
+    let bmp; try { bmp = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' })); } catch { continue; }
+    if (gen !== c.gen || c.status !== 'open' || cards.get(c.tabId) !== c) { bmp.close(); continue; }
+    c.cv.width = bmp.width; c.cv.height = bmp.height; c.cv.getContext('2d').drawImage(bmp, 0, 0); bmp.close(); c.n++; c.el.classList.remove('noframe');
+  }
+  c.decoding = false;
 }
 
 function connect() {
@@ -159,7 +174,6 @@ function showDown(state) {
 }
 
 translate();
-setState('connecting');
 document.querySelectorAll('.run-cmd').forEach(el => { el.textContent = RUN_CMD; });
 document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(RUN_CMD); b.textContent = T.copied; b.classList.add('ok'); }
@@ -168,6 +182,10 @@ document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', asyn
 }));
 $('reload').addEventListener('click', () => location.reload());
 
-// Show the permission state right away (the first socket may hang while Chrome's prompt is open).
-lnaState().then(s => { if (s === 'prompt' || s === 'denied') showDown(s); });
-connect();
+if (BAD_PORT) setState('badport');
+else {
+  setState('connecting');
+  // Show the permission state right away (the first socket may hang while Chrome's prompt is open).
+  lnaState().then(s => { if (s === 'prompt' || s === 'denied') showDown(s); });
+  connect();
+}

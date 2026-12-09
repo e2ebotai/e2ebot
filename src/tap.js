@@ -13,22 +13,28 @@
     if (q.length && !retry) retry = setTimeout(() => { retry = null; flush(); }, 20);
   };
   const emit = (type, d = {}) => { try { q.push({ type, docId, seq: seq++, ts: performance.timeOrigin + performance.now(), ...d }); if (q.length > 500) q.shift(); flush(); } catch {} };
-  const SECRET_NAME = /pass|pwd|secret|token|otp|one-?time|2fa|mfa|totp|cvv|cvc|card|ccnum|iban|pin\b|ssn|api.?key/i;
+  const SECRET_NAME = /pass|pwd|secret|token|otp|one-?time|2fa|mfa|totp|cvv|cvc|card|ccnum|iban|pin(?![a-z])|pin(?=code|_|-)|ssn|api.?key/i;
   const secrets = new WeakSet();
   const isSecret = t => {
     if (!t || secrets.has(t)) return true;
     const ac = String(t.autocomplete || (t.getAttribute && t.getAttribute('autocomplete')) || '');
-    const s = t.type === 'password' || /password|one-time-code|cc-/i.test(ac) || SECRET_NAME.test((t.name || '') + ' ' + (t.id || ''));
+    const attr = n => String((t.getAttribute && t.getAttribute(n)) || '');
+    let masked = false; try { const ts = getComputedStyle(t).webkitTextSecurity; masked = !!ts && ts !== 'none'; } catch {}
+    const s = t.type === 'password' || masked || /password|one-time-code|cc-/i.test(ac)
+      || SECRET_NAME.test([t.name, t.id, attr('placeholder'), attr('aria-label')].map(x => x || '').join(' '));
     if (s) secrets.add(t); // stays secret if a "show password" toggle later turns it into type=text
     return s;
   };
   const isField = t => t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable);
-  const tgt = e => { const t = e.target || {}; return { tag: t.tagName, id: t.id, text: isField(t) ? '' : String(t.innerText || '').slice(0, 40) }; };
+  // No text for fields, <option>s (a select's choices) or elements that contain fields (their text can include values).
+  const hasField = t => { try { return !!(t.querySelector && t.querySelector('input,textarea,select,[contenteditable]')); } catch { return true; } };
+  const tgt = e => { const t = e.target || {}; return { tag: t.tagName, id: t.id, text: isField(t) || t.tagName === 'OPTION' || hasField(t) ? '' : String(t.innerText || '').slice(0, 40) }; };
   const str = x => { try { return typeof x === 'string' ? x : String(x); } catch { return Object.prototype.toString.call(x); } };
   emit('doc-start', { readyState: document.readyState, top: window === window.top, late });
   document.addEventListener('readystatechange', () => emit('readystatechange', { readyState: document.readyState }));
   document.addEventListener('DOMContentLoaded', () => emit('DOMContentLoaded'));
-  if (document.readyState === 'complete') emit('load'); else addEventListener('load', () => emit('load'));
+  const top = window === window.top;
+  if (document.readyState === 'complete') emit('load', { top }); else addEventListener('load', () => emit('load', { top }));
   addEventListener('focusin', e => { if (isField(e.target)) isSecret(e.target); }, true);
   // A "show password" toggle can flip type=password to text before the field is ever focused: remember it.
   try {
@@ -49,16 +55,18 @@
   addEventListener('hashchange', () => emit('hashchange'));
   addEventListener('visibilitychange', () => emit('visibilitychange', { state: document.visibilityState }));
   addEventListener('beforeunload', () => emit('beforeunload'));
-  const abs = u => { try { return new URL(u, location.href).href; } catch { return str(u); } };
+  const abs = u => { try { return new URL(u, document.baseURI).href; } catch { return str(u); } };
   const of = window.fetch;
   if (of) window.fetch = function (i, init) {
     let u = ''; try { u = abs(i && i.url || i); } catch {} emit('fetch-start', { u });
     return of.apply(this, arguments).then(r => { emit('fetch-end', { u, status: r.status }); return r; }, e => { emit('fetch-end', { u, error: str(e).slice(0, 100) }); throw e; });
   };
-  const xo = XMLHttpRequest.prototype.open;
+  const xo = XMLHttpRequest.prototype.open; const xhrEnd = new WeakMap(); // one loadend listener per XHR, even if reopened
   XMLHttpRequest.prototype.open = function (m, u) {
     const url = abs(u); emit('xhr-start', { u: url });
-    this.addEventListener('loadend', () => emit('xhr-end', { u: url, status: this.status }), { once: true });
+    const prev = xhrEnd.get(this); if (prev) this.removeEventListener('loadend', prev);
+    const end = () => emit('xhr-end', { u: url, status: this.status }); xhrEnd.set(this, end);
+    this.addEventListener('loadend', end, { once: true });
     return xo.apply(this, arguments);
   };
   return true;

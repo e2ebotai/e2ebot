@@ -13,7 +13,7 @@ export function openUrl(url, log = console.log) {
   catch (e) { log('open dashboard failed: ' + e.message); }
 }
 
-// macOS: raise the Google Chrome window/tab whose URL starts with `url`. Resolves false (never throws) if none is found.
+// macOS: raise the Google Chrome window/tab showing `url` (or `url#…`). Resolves false (never throws) if none is found.
 const FOCUS_SCRIPT = `on run argv
   set prefix to item 1 of argv
   if application "Google Chrome" is not running then return "none"
@@ -22,7 +22,8 @@ const FOCUS_SCRIPT = `on run argv
       set i to 0
       repeat with t in tabs of w
         set i to i + 1
-        if (URL of t) starts with prefix then
+        set u to URL of t
+        if u is prefix or u starts with (prefix & "#") then
           set active tab index of w to i
           set index of w to 1
           activate
@@ -48,8 +49,11 @@ export function focusChromeTab(url, log = console.log) {
  * (best effort, macOS + Google Chrome). Otherwise a new tab is opened.
  */
 export async function showDashboard(live, { waitMs = 3000, log = console.log } = {}) {
+  if (live.closed) return;
   const url = live.dashboardUrl;
-  if (await live.waitViewer(waitMs)) {
+  const seen = await live.waitViewer(waitMs ?? 3000);
+  if (live.closed) return; // the run ended while waiting: do not open a tab for a server that is gone
+  if (seen) {
     log('dashboard connected');
     if (process.platform === 'darwin') await focusChromeTab(url, log);
   } else { openUrl(url, log); log('opened dashboard ' + url); }

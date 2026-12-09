@@ -5,7 +5,10 @@ import fs from 'node:fs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const tapSrc = fs.readFileSync(new URL('./tap.js', import.meta.url), 'utf8');
+const TAP_LATE = `(${tapSrc})({ late: true })`;
+const SCREENCAST = { format: 'jpeg', quality: 55, maxWidth: 900, maxHeight: 700 };
 const contexts = new WeakMap(); // BrowserContext -> { handler, ready }: the binding and init script are registered once
+const RESERVED = () => {}; // handler placeholder while an attach is in progress
 
 const normUrl = u => { try { const x = new URL(u); x.username = ''; x.password = ''; return x.href; } catch { return String(u ?? ''); } };
 
@@ -22,7 +25,12 @@ export function blockMatcher(rules = []) {
     if (typeof p !== 'string' || !p.trim()) return null;
     const s = p.trim();
     if (s.startsWith('/')) { const lp = s.toLowerCase(); return u => { try { return new URL(u).pathname.toLowerCase().startsWith(lp); } catch { return false; } }; }
-    const lp = normUrl(s).toLowerCase().replace(/\/$/, ''); // "https://login.example.com" also covers "…com/x"
+    const lp = normUrl(s).toLowerCase();
+    // An origin-only rule ("https://login.example.com") covers that whole origin, and only that origin.
+    try {
+      const x = new URL(lp);
+      if (x.pathname === '/' && !x.search && !x.hash && !s.endsWith('/')) { const o = x.origin; return u => { try { return new URL(u).origin.toLowerCase() === o; } catch { return false; } }; }
+    } catch {}
     return u => u.toLowerCase().startsWith(lp);
   }).filter(Boolean);
   return u => {
@@ -32,18 +40,38 @@ export function blockMatcher(rules = []) {
   };
 }
 
-/** Hides credentials, the query string and token-like fragments ("#access_token=…") unless fullUrls is set. */
+/**
+ * Always removes URL credentials. Unless fullUrls is set, also hides the query string, token-like fragments
+ * ("#access_token=…", "#a%3Db") and the payload of data: and javascript: URLs.
+ */
 export function cleanUrl(u, fullUrls = false) {
   if (typeof u !== 'string' || !u) return u;
-  let x; try { x = new URL(u); } catch { return u.replace(/\?.*$/s, '?…'); }
-  if (fullUrls) return x.href;
+  let x; try { x = new URL(u); } catch { return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
+  if (x.protocol === 'data:' || x.protocol === 'javascript:') return fullUrls ? x.href : x.protocol + '…';
   x.username = ''; x.password = '';
+  if (fullUrls) return x.href;
   if (x.search) x.search = '?…';
-  if (x.hash.includes('=')) x.hash = '#…';
+  if (/=|%3d/i.test(x.hash)) x.hash = '#…';
   return x.href.replace('?%E2%80%A6', '?…').replace('#%E2%80%A6', '#…');
 }
 
+// The fields tap.js sends. Anything else, and any non-primitive value, is dropped: a page can call the binding with
+// arbitrary (even circular or BigInt) objects.
+const EVT_KEYS = ['type', 'docId', 'seq', 'ts', 'readyState', 'top', 'late', 'tag', 'id', 'text', 'masked', 'value', 'message', 'src', 'line', 'reason', 'to', 'state', 'u', 'status', 'error'];
+function sanitize(evt) {
+  const o = {};
+  try {
+    for (const k of EVT_KEYS) {
+      const v = evt[k];
+      if (typeof v === 'string') o[k] = v.slice(0, 300);
+      else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) o[k] = v;
+    }
+  } catch { return null; }
+  return o.type ? o : null;
+}
+
 const isNavFrame = (r, page) => { try { return r.isNavigationRequest() && r.frame().page() === page; } catch { return false; } };
+const frameOf = r => { try { return r.frame(); } catch { return null; } };
 
 /**
  * @param {import('playwright-core').BrowserContext} ctx
@@ -54,6 +82,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   if (!live) throw new Error('attachLive: `live` (from createLive) is required');
   const isBlocked = blockMatcher(block);
   const clean = u => cleanUrl(u, fullUrls);
+  // Titles can carry URLs too (Chromium shows "Loading <url>" before the first title): clean every URL in them.
+  const cleanTitle = t => (fullUrls || typeof t !== 'string' ? t : t.replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:)\S+/gi, m => clean(m)));
   let st = contexts.get(ctx);
   if (st?.handler) throw new Error('attachLive: this context is already attached (detach() it first)');
   if (!st) {
@@ -63,26 +93,63 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       await ctx.addInitScript({ content: `(${tapSrc})({ late: false })` });
     })();
   }
-  try { await st.ready; } catch (e) { contexts.delete(ctx); throw e; }
+  st.handler = RESERVED; // taken synchronously: a concurrent attachLive() on this context fails instead of racing
+  try { await st.ready; } catch (e) { st.handler = null; contexts.delete(ctx); throw e; }
 
   const chromium = (() => { try { return ctx.browser()?.browserType().name() === 'chromium'; } catch { return true; } })();
   if (!chromium) log('frames need Chromium (CDP screencast): this context streams events only');
   const pages = new Map(); // page -> rec
-  let detached = false;
+  let detached = false, detaching = null;
 
+  // Only open pages of this context get a card.
   const tabOf = page => {
     let rec = pages.get(page);
-    if (!rec && !detached) { rec = { tabId: live.newTabId(), page, docs: new Set(), timers: new Set(), offs: [], pending: new Set(), blocked: false }; pages.set(page, rec); rec.ready = attach(rec); }
+    if (!rec && !detached) {
+      let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
+      if (!ok) return undefined;
+      rec = { tabId: live.newTabId(), page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
+      pages.set(page, rec); rec.ready = attach(rec);
+    }
     return rec;
   };
   const framesBlocked = rec => rec.pending.size > 0 || rec.page.frames().some(f => isBlocked(f.url()));
+  const visible = rec => !detached && !rec.closed && !rec.blocked && !framesBlocked(rec);
+  // Title (and URL) are read asynchronously: publish them only if no block/unblock and no navigation happened meanwhile.
+  const pubMeta = (rec, withUrl = false) => {
+    const g = rec.epoch; let url; try { url = rec.page.url(); } catch { return; }
+    rec.page.title().then(title => {
+      if (g !== rec.epoch || !visible(rec) || rec.page.url() !== url) return;
+      title = cleanTitle(title);
+      live.update(rec.tabId, withUrl ? { url: clean(url), title } : { title });
+    }).catch(() => {});
+  };
+  // Every block/unblock bumps rec.epoch: a capture (screencast frame, screenshot, title) started under an older
+  // epoch is dropped. The screencast is stopped while blocked and restarted only once the new document has painted.
   const setBlocked = (rec, b) => {
-    rec.blocked = b; live.block(rec.tabId, b);
-    if (!b) { live.update(rec.tabId, { url: clean(rec.page.url()) }); rec.page.title().then(title => !rec.blocked && !detached && !rec.closed && live.update(rec.tabId, { title })).catch(() => {}); }
+    rec.blocked = b; rec.epoch++; live.block(rec.tabId, b);
+    if (b) { rec.hadBlock = true; rec.cdp?.send('Page.stopScreencast').catch(() => {}); }
+    else { live.update(rec.tabId, { url: clean(rec.page.url()) }); pubMeta(rec); cast(rec); }
   };
   // Unblock only once nothing blocked is committed or pending: a navigation away from a login page lifts the block
   // when the new document commits, not when its request starts.
   const recompute = rec => { if (detached || rec.closed) return; const b = framesBlocked(rec); if (b !== rec.blocked) setBlocked(rec, b); };
+
+  async function cast(rec) {
+    const cdp = rec.cdp; if (!cdp) return; // not set up yet: attach() starts it
+    const g = rec.epoch;
+    if (rec.hadBlock) { // the compositor can still show the blocked document: wait until the new one has painted
+      await Promise.race([(async () => {
+        await rec.page.waitForLoadState('load').catch(() => {});
+        await rec.page.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {});
+      })(), sleep(3000)]);
+    }
+    // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
+    for (let i = 0; ; i++) {
+      if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) return;
+      try { await cdp.send('Page.startScreencast', SCREENCAST); break; } catch { if (i >= 15) return; await sleep(200); }
+    }
+    if (g === rec.epoch) rec.liveGen = g;
+  }
 
   const emitNode = (rec, type, d = {}) => {
     if (detached || rec.closed || rec.blocked) return;
@@ -90,108 +157,131 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     live.event(rec.tabId, { type: 'node:' + type, ts: Date.now(), ...d });
   };
 
-  st.handler = (src, evt) => {
-    if (detached || !src?.page || typeof evt !== 'object' || !evt) return;
+  const handler = (src, raw) => {
+    if (detached || !src?.page || typeof raw !== 'object' || !raw) return;
     const rec = tabOf(src.page); if (!rec || rec.closed) return;
-    rec.docs.add(evt.docId);
+    const evt = sanitize(raw); if (!evt) return;
+    if (evt.type === 'doc-start' && evt.top) rec.topDocs++;
     let frameUrl = ''; try { frameUrl = src.frame.url(); } catch {}
     if (rec.blocked || isBlocked(frameUrl)) return;
-    for (const k of ['u', 'src', 'to']) if (typeof evt[k] === 'string' && evt[k]) {
+    for (const k of ['u', 'src', 'to']) if (evt[k]) {
       let abs = evt[k]; try { abs = new URL(evt[k], frameUrl).href; } catch {}
       if (isBlocked(abs)) return; evt[k] = clean(abs);
     }
     if ('value' in evt && !values) { delete evt.value; evt.masked = true; }
     evt.url = clean(frameUrl);
     live.event(rec.tabId, evt);
-    if (evt.type === 'load' && evt.top) src.page.title().then(title => !rec.blocked && !detached && !rec.closed && live.update(rec.tabId, { title })).catch(() => {});
+    if (evt.type === 'load' && evt.top) pubMeta(rec);
   };
+  st.handler = handler;
 
   async function attach(rec) {
     const { page, tabId } = rec;
     const on = (ev, fn) => { page.on(ev, fn); rec.offs.push(() => page.off(ev, fn)); };
     const later = (ms, fn) => { const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); rec.timers.add(t); };
-    // Re-install the tap if the new document sent no doc-start within 50 ms (same-origin window.open reuses the Window).
-    const ensure = async () => {
+    // Re-install the tap if the new top document sent no doc-start within 50 ms (same-origin window.open reuses the
+    // Window). `all` also covers frames that were already loaded when the context was attached.
+    const ensure = async (all = false) => {
       if (detached || rec.closed || page.isClosed()) return;
-      const before = rec.docs.size; await sleep(50);
-      if (detached || rec.closed || page.isClosed() || rec.blocked) return;
-      if (rec.docs.size === before) await page.evaluate(`(${tapSrc})({ late: true })`).catch(() => false);
-      if (!detached && !rec.closed && !rec.blocked) live.update(tabId, { url: clean(page.url()), title: await page.title().catch(() => '') });
+      const before = rec.topDocs; await sleep(50);
+      if (detached || rec.closed || page.isClosed()) return;
+      if (all) await Promise.all(page.frames().map(f => f.evaluate(TAP_LATE).catch(() => false)));
+      else if (rec.topDocs === before) await page.evaluate(TAP_LATE).catch(() => false);
+      pubMeta(rec, true);
     };
 
-    rec.blocked = page.frames().some(f => isBlocked(f.url()));
+    rec.blocked = rec.hadBlock = page.frames().some(f => isBlocked(f.url()));
     if (rec.blocked) live.block(tabId, true); else live.update(tabId, { url: clean(page.url()) });
 
-    on('request', r => { if (isNavFrame(r, page) && isBlocked(r.url())) { rec.pending.add(r.frame()); if (!rec.blocked) setBlocked(rec, true); } });
+    // A blocked navigation request holds the tab back until it fails, or until it finished and its frame committed
+    // (or 1 s later: a 204 or a download never commits). Only that request releases its own hold.
+    const release = r => { rec.done.delete(r); if (rec.pending.delete(r)) recompute(rec); };
+    on('request', r => { if (isNavFrame(r, page) && isBlocked(r.url())) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); } });
+    on('requestfinished', r => { if (rec.pending.has(r)) { rec.done.add(r); later(1000, () => release(r)); } });
     on('requestfailed', r => {
-      if (isNavFrame(r, page)) { rec.pending.delete(r.frame()); recompute(rec); }
+      release(r);
       emitNode(rec, 'requestfailed', { url: r.url(), err: r.failure()?.errorText });
     });
     on('framenavigated', f => {
-      rec.pending.delete(f); recompute(rec);
+      for (const r of rec.done) if (frameOf(r) === f) { rec.done.delete(r); rec.pending.delete(r); }
+      recompute(rec);
       if (f !== page.mainFrame()) return;
       if (!rec.blocked) { live.update(tabId, { url: clean(f.url()) }); emitNode(rec, 'navigated', { url: f.url() }); }
       ensure();
     });
-    on('framedetached', f => { rec.pending.delete(f); recompute(rec); });
+    on('framedetached', f => { for (const r of rec.pending) if (frameOf(r) === f) { rec.pending.delete(r); rec.done.delete(r); } recompute(rec); });
     on('response', r => { if (r.status() >= 400) emitNode(rec, 'http' + r.status(), { url: r.url() }); });
     on('popup', p => { const pr = tabOf(p); if (pr) emitNode(rec, 'popup', { opened: pr.tabId }); });
     on('close', () => { emitNode(rec, 'close'); dispose(rec); });
-    for (const d of [0, 400, 1500]) later(d, ensure); // initial document of popups
+    later(0, () => ensure(true));
+    for (const d of [400, 1500]) later(d, ensure); // initial document of popups
 
     if (!chromium) return;
     for (let attempt = 0; attempt < 10 && !detached && !rec.closed; attempt++) {
+      let cdp = null;
       try { // 'Not attached to an active page' is a startup race: retry
-        rec.cdp = await ctx.newCDPSession(page);
+        cdp = await ctx.newCDPSession(page);
+        if (detached || rec.closed) { await cdp.detach().catch(() => {}); return; } // disposed meanwhile
+        rec.cdp = cdp;
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
-          await rec.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
-          await rec.cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+          await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+          await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
         }
         let last = 0;
-        rec.cdp.on('Page.screencastFrame', fm => {
-          rec.cdp?.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
+        cdp.on('Page.screencastFrame', fm => {
+          cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
+          if (rec.liveGen !== rec.epoch) return; // from before the last block/unblock
           rec.lastAny = Date.now(); if (rec.lastAny - last < 100) return; last = rec.lastAny;
-          send(rec, fm.data);
+          send(rec, fm.data, rec.epoch);
         });
-        await rec.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 55, maxWidth: 900, maxHeight: 700 });
-        if (rec.closed && rec.cdp) { await rec.cdp.detach().catch(() => {}); rec.cdp = null; return; } // disposed meanwhile
+        const g = rec.epoch;
+        if (!rec.blocked) { await cdp.send('Page.startScreencast', SCREENCAST); if (g === rec.epoch && !rec.blocked) rec.liveGen = g; }
+        if (rec.closed) return; // dispose() stops and detaches rec.cdp
         break;
       } catch (e) {
         if (attempt >= 2) log(`cdp not ready ${tabId} (attempt ${attempt + 1}/10): ${e.message.split('\n')[0]}`);
-        await rec.cdp?.detach().catch(() => {}); rec.cdp = null;
+        if (rec.cdp === cdp) rec.cdp = null;
+        await cdp?.detach().catch(() => {});
         if (page.isClosed()) return; await sleep(300);
       }
     }
     if (!rec.cdp || !fallbackShots || detached || rec.closed) return;
-    // Static pages emit no screencast frames: after 1 s without one, capture a screenshot (at most 2 per second).
+    // Static pages emit no screencast frames: after 1 s without one, capture a viewport screenshot scaled like the
+    // screencast (at most 2 per second, never more than one in flight).
     rec.lastAny = rec.lastAny || Date.now();
-    rec.iv = setInterval(async () => {
+    rec.iv = setInterval(() => {
       if (page.isClosed() || detached || rec.closed) return void clearInterval(rec.iv);
-      if (Date.now() - rec.lastAny < 1000 || rec.blocked || rec.shooting) return;
-      rec.lastAny = Date.now() - 500; rec.shooting = true;
-      try {
-        const r = await Promise.race([rec.cdp?.send('Page.captureScreenshot', { format: 'jpeg', quality: 55 }), sleep(2000).then(() => null)]);
-        if (r) send(rec, r.data);
-      } catch {} finally { rec.shooting = false; }
+      const cdp = rec.cdp;
+      if (!cdp || rec.shooting || rec.liveGen !== rec.epoch || Date.now() - rec.lastAny < 1000) return;
+      rec.lastAny = Date.now() - 500; rec.shooting = true; const g = rec.epoch;
+      (async () => {
+        const m = await cdp.send('Page.getLayoutMetrics');
+        const v = m.cssVisualViewport || m.visualViewport;
+        const scale = Math.min(1, SCREENCAST.maxWidth / v.clientWidth, SCREENCAST.maxHeight / v.clientHeight);
+        const r = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST.quality, clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale } });
+        send(rec, r.data, g);
+      })().catch(() => {}).finally(() => { rec.shooting = false; });
     }, 250);
   }
 
-  // Frames are dropped while the tab or any of its frames is blocked, or has a blocked navigation in flight.
-  function send(rec, b64) {
-    if (detached || rec.closed || rec.page.isClosed()) return;
+  // Frames are dropped when captured under an older epoch, or while the tab or any of its frames is blocked or has a
+  // blocked navigation in flight.
+  function send(rec, b64, g) {
+    if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch) return;
     if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
     live.frame(rec.tabId, Buffer.from(b64, 'base64'));
   }
 
-  function dispose(rec, closeTab = true) {
-    if (rec.closed) return; rec.closed = true;
+  function dispose(rec) {
+    if (rec.closed) return rec.gone; rec.closed = true;
     for (const off of rec.offs) off(); rec.offs = [];
     for (const t of rec.timers) clearTimeout(t); rec.timers.clear();
     clearInterval(rec.iv);
     const cdp = rec.cdp; rec.cdp = null;
-    if (cdp) cdp.send('Page.stopScreencast').catch(() => {}).finally(() => cdp.detach().catch(() => {}));
+    rec.gone = cdp ? cdp.send('Page.stopScreencast').catch(() => {}).then(() => cdp.detach().catch(() => {})) : Promise.resolve();
     pages.delete(rec.page);
-    if (closeTab) live.closeTab(rec.tabId);
+    live.closeTab(rec.tabId);
+    return rec.gone;
   }
 
   const onPage = p => { tabOf(p); };
@@ -199,17 +289,18 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   await Promise.all(ctx.pages().map(p => tabOf(p)?.ready));
 
   return {
-    /** Tab id shown on the dashboard for this page. */
-    tabIdOf: page => tabOf(page)?.tabId,
+    /** Tab id shown on the dashboard for this page (undefined for a page this attachment does not stream). */
+    tabIdOf: page => pages.get(page)?.tabId,
     /** Resolves once the page's screencast is set up (or failed). */
-    ready: page => tabOf(page)?.ready ?? Promise.resolve(),
+    ready: page => pages.get(page)?.ready ?? Promise.resolve(),
     /** Stops streaming this context: removes listeners, stops screencasts and closes its tabs on the dashboard. */
-    async detach() {
-      if (detached) return;
-      const recs = [...pages.values()];
-      for (const rec of recs) dispose(rec);
-      detached = true; ctx.off('page', onPage); st.handler = null;
-      await Promise.all(recs.map(r => r.ready?.catch(() => {})));
+    detach() {
+      return detaching ||= (async () => {
+        detached = true; ctx.off('page', onPage); if (st.handler === handler) st.handler = null;
+        const recs = [...pages.values()];
+        await Promise.all(recs.map(dispose));
+        await Promise.all(recs.map(r => r.ready?.catch(() => {})));
+      })();
     },
   };
 }

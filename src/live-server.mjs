@@ -9,7 +9,11 @@ import { WebSocketServer } from 'ws';
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_ORIGIN = 'https://e2e.bot';
 const HIGH = 256 * 1024; // per-socket backlog above which frames are coalesced (latest frame per tab wins)
+const MAX_TEXT_BACKLOG = 4 * 1024 * 1024; // a viewer this far behind is dropped (it reconnects and gets a snapshot)
+const MAX_LOG_BACKLOG = 4 * 1024 * 1024; // JSONL lines are dropped (and counted) while the disk is this far behind
 const MAX_EVENTS = 300;
+const MAX_EVENT_BYTES = 4096;
+const MAX_FIELD = 2048;
 
 export function parseOrigins(v) {
   const list = (Array.isArray(v) ? v : String(v || '').split(',')).map(s => String(s).trim()).filter(Boolean);
@@ -23,43 +27,61 @@ export function parseOrigins(v) {
 }
 
 export function parsePort(v, fallback = DEFAULT_PORT) {
-  if (v === undefined || v === null || v === '') return fallback;
-  const n = Number(v);
-  if (!Number.isInteger(n) || n < 0 || n > 65535) throw new Error(`e2e.bot: invalid port "${v}"`);
-  return n;
+  if (v === undefined || v === null) return fallback;
+  const s = String(v).trim();
+  if (!/^\d{1,5}$/.test(s) || +s > 65535) throw new Error(`e2e.bot: invalid port "${v}"`);
+  return +s;
 }
 
 /**
- * @param {{ port?: number, origins?: string|string[], logFile?: string, runId?: string }} [opts]
+ * @param {{ port?: number, origins?: string|string[], dashboardUrl?: string, logFile?: string, runId?: string }} [opts]
  */
-export function createLive({ port, origins, logFile, runId = 'run-' + Date.now().toString(36) } = {}) {
+export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36) } = {}) {
   port = parsePort(port);
-  const allowed = parseOrigins(origins ?? process.env.E2E_BOT_ORIGINS ?? DEFAULT_ORIGIN);
+  const allowed = parseOrigins(origins ?? (process.env.E2E_BOT_ORIGINS || DEFAULT_ORIGIN));
   const allowedSet = new Set(allowed);
-  let boundPort = null, closed = false, nextTab = 1, logStream = null, logBroken = false;
+  const dash = new URL(dashboardUrl || allowed[0] + '/');
+  if (!allowedSet.has(dash.origin)) throw new Error(`e2e.bot: dashboardUrl ${dash.href} is not on an allowed origin`);
+  let boundPort = null, closed = false, nextTab = 1, logStream = null, logBroken = false, logDropped = 0;
   const tabs = new Map(); const gone = new Set(); const events = []; const clients = new Set(); const waiters = new Set();
-  const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0 };
+  const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0 };
   const server = http.createServer((q, r) => r.writeHead(404).end('e2e.bot live server: connect a dashboard to /live'));
   const wss = new WebSocketServer({
     server, path: '/live', maxPayload: 1024, // send-only: viewers never need to send data
     verifyClient: ({ req, origin }, cb) => {
-      const ok = boundPort !== null && origin && allowedSet.has(origin) && req.headers.host === `127.0.0.1:${boundPort}`;
+      const ok = !closed && boundPort !== null && origin && allowedSet.has(origin) && req.headers.host === `127.0.0.1:${boundPort}`;
       if (!ok) { stats.rejected++; return cb(false, 403, 'Forbidden'); }
       stats.accepted++; cb(true);
     },
   });
   wss.on('error', () => {}); // http server errors (EADDRINUSE...) are re-emitted here; listen() reports them
 
+  // JSONL log: tab, event, blocked and closed messages (not snapshots, not frames), one JSON object per line.
+  const disableLog = msg => { logBroken = true; console.error('[e2e.bot] log file disabled: ' + msg); try { logStream?.destroy(); } catch {} logStream = null; };
   const log = t => {
     if (!logFile || logBroken) return;
     if (!logStream) {
-      logStream = fs.createWriteStream(logFile, { flags: 'a', mode: 0o600 });
-      logStream.on('error', e => { logBroken = true; console.error('[e2e.bot] log file disabled: ' + e.message); });
+      try {
+        const fd = fs.openSync(logFile, 'a', 0o600);
+        try { fs.fchmodSync(fd, 0o600); } catch (e) { console.error(`[e2e.bot] could not make ${logFile} private (0600): ${e.message}`); }
+        logStream = fs.createWriteStream(logFile, { fd });
+        logStream.on('error', e => disableLog(e.message));
+      } catch (e) { return disableLog(e.message); }
+    }
+    if (logStream.writableLength > MAX_LOG_BACKLOG) {
+      if (!logDropped++) console.error('[e2e.bot] log file is falling behind: dropping lines');
+      stats.logLinesDropped++; return;
     }
     logStream.write(t + '\n');
   };
   const header = tabId => { const id = Buffer.from(tabId); const h = Buffer.alloc(3 + id.length); h[0] = 1; h.writeUInt16BE(id.length, 1); id.copy(h, 3); return h; };
-  const bcast = o => { const t = JSON.stringify(o); log(t); for (const c of clients) if (c.readyState === 1) c.send(t); };
+  const sendText = (c, t) => {
+    if (c.readyState !== 1) return;
+    if (c.bufferedAmount > MAX_TEXT_BACKLOG) { stats.viewersDropped++; c.terminate(); return; }
+    c.send(t);
+  };
+  const bcastText = t => { log(t); for (const c of clients) sendText(c, t); };
+  const bcast = o => bcastText(JSON.stringify(o));
   const tabInfo = t => ({ tabId: t.tabId, url: t.url, title: t.title, status: t.status });
   const tab = id => { let t = tabs.get(id); if (!t) tabs.set(id, t = { tabId: id, url: '', title: '', status: 'open', frame: null }); return t; };
   const isBlocked = id => tabs.get(id)?.status === 'blocked';
@@ -72,14 +94,16 @@ export function createLive({ port, origins, logFile, runId = 'run-' + Date.now()
     }
   }
   wss.on('connection', ws => {
+    if (closed) return void ws.close(1001, 'run ended');
     ws.pending = new Map(); ws.alive = true; clients.add(ws);
     ws.on('pong', () => { ws.alive = true; });
     ws.on('close', () => { clients.delete(ws); clearInterval(ws.drain); });
     ws.on('error', () => {});
     ws.on('message', () => {}); // ignored
     ws.drain = setInterval(() => flush(ws), 100);
-    const snap = { type: 'snapshot', runId, tabs: [...tabs.values()].map(tabInfo), events: events.filter(e => tabs.has(e.tabId)).slice(-MAX_EVENTS) };
-    const t = JSON.stringify(snap); log(t); ws.send(t);
+    // Events are stored already serialised (see event()): the snapshot is assembled from those strings.
+    const evs = events.filter(e => tabs.has(e.tabId)).map(e => e.t);
+    ws.send(`{"type":"snapshot","runId":${JSON.stringify(runId)},"tabs":${JSON.stringify([...tabs.values()].map(tabInfo))},"events":[${evs.join(',')}]}`);
     for (const t of tabs.values()) if (t.frame && t.status !== 'blocked') ws.pending.set(t.tabId, t.frame);
     flush(ws);
     for (const w of waiters) w();
@@ -87,17 +111,24 @@ export function createLive({ port, origins, logFile, runId = 'run-' + Date.now()
   const hb = setInterval(() => { for (const c of clients) { if (!c.alive) { c.terminate(); continue; } c.alive = false; c.ping(); } }, 10000);
   hb.unref();
   const viewers = () => { let n = 0; for (const c of clients) if (c.readyState === 1) n++; return n; };
+  const str = v => String(v ?? '').slice(0, MAX_FIELD);
 
   return {
     runId, stats, wss, server, origins: allowed,
     get port() { return boundPort ?? port; },
+    get closed() { return closed; },
     /** Dashboard URL for this server; adds ?port= when the port is not the default one. */
-    get dashboardUrl() { const p = boundPort ?? port; return allowed[0] + '/' + (p === DEFAULT_PORT ? '' : '?port=' + p); },
+    get dashboardUrl() {
+      const p = boundPort ?? port; const u = new URL(dash.href);
+      if (p !== DEFAULT_PORT) u.searchParams.set('port', String(p));
+      return u.href;
+    },
     viewers,
     /** Resolves true once an accepted dashboard socket is open, false after `ms` or on close. */
     waitViewer(ms) {
       return new Promise(r => {
         if (viewers()) return r(true);
+        if (closed) return r(false);
         const done = v => { clearTimeout(t); waiters.delete(on); r(v); };
         const on = () => done(true); const t = setTimeout(() => done(false), ms); t.unref?.();
         on.cancel = () => done(false); waiters.add(on);
@@ -113,10 +144,21 @@ export function createLive({ port, origins, logFile, runId = 'run-' + Date.now()
     },
     /** New tab id, unique for the life of this server (never reused, so late messages cannot hit a newer tab). */
     newTabId: () => 'tab' + nextTab++,
-    update(tabId, patch) { if (closed || gone.has(tabId)) return; const t = tab(tabId); Object.assign(t, patch); bcast({ type: 'tab', tab: tabInfo(t) }); },
+    /** Tab metadata. Ignored while the tab is blocked. */
+    update(tabId, patch = {}) {
+      if (closed || gone.has(tabId) || isBlocked(tabId)) return;
+      const t = tab(tabId);
+      if (patch.url !== undefined) t.url = str(patch.url);
+      if (patch.title !== undefined) t.title = str(patch.title);
+      bcast({ type: 'tab', tab: tabInfo(t) });
+    },
+    /** A JSON-serialisable event. Events that do not serialise, or exceed 4 KB, are dropped. */
     event(tabId, ev) {
       if (closed || gone.has(tabId) || isBlocked(tabId)) return;
-      tab(tabId); const e = { tabId, ev }; events.push(e); if (events.length > MAX_EVENTS) events.shift(); bcast({ type: 'event', ...e });
+      let t; try { t = JSON.stringify({ type: 'event', tabId, ev }); } catch { return; }
+      if (typeof t !== 'string' || t.length > MAX_EVENT_BYTES) return;
+      tab(tabId); events.push({ tabId, t }); if (events.length > MAX_EVENTS) events.shift();
+      bcastText(t);
     },
     block(tabId, on) {
       if (closed || gone.has(tabId)) return;
@@ -140,16 +182,22 @@ export function createLive({ port, origins, logFile, runId = 'run-' + Date.now()
       gone.add(tabId); tabs.delete(tabId); for (const c of clients) c.pending.delete(tabId);
       bcast({ type: 'closed', tabId });
     },
-    /** Closes every viewer socket first (the dashboard goes back to its empty state), then the server. */
+    /** Closes every viewer socket first (code 1001: the dashboard goes back to its empty state), then the server. */
     async close() {
       if (closed) return; closed = true;
       clearInterval(hb); for (const w of waiters) w.cancel();
       for (const c of clients) { clearInterval(c.drain); try { c.close(1001, 'run ended'); } catch {} }
-      const kill = setTimeout(() => { for (const c of clients) c.terminate(); }, 500); kill.unref();
+      // Let the close handshakes finish (up to 500 ms), then cut whatever is left.
+      await new Promise(r => {
+        const end = () => { clearInterval(iv); clearTimeout(kill); r(); };
+        const iv = setInterval(() => { if (!clients.size) end(); }, 10);
+        const kill = setTimeout(() => { for (const c of clients) c.terminate(); end(); }, 500);
+        if (!clients.size) end();
+      });
       await new Promise(r => wss.close(() => r()));
       await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
-      clearTimeout(kill);
-      if (logStream) await new Promise(r => logStream.end(r));
+      const s = logStream; logStream = null;
+      if (s && !s.destroyed) await new Promise(r => { s.once('error', r); s.end(r); setTimeout(r, 1000).unref(); });
     },
   };
 }

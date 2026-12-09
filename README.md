@@ -22,6 +22,8 @@ npm i -D e2e.bot
 Requires Node >= 20. Chromium comes from Playwright (`playwright-core`). The CLI downloads it on first use if it is
 missing. On Linux you may also need `npx playwright-core install-deps chromium`.
 
+Video frames need Chromium (CDP screencast). Firefox and WebKit contexts stream events only.
+
 ## CLI
 
 ```text
@@ -30,7 +32,8 @@ npx e2e.bot open [options] <url...>        Open the URLs and stream them until C
 npx e2e.bot run [options] <script.mjs> [script args...]
 ```
 
-A `run` script default-exports an async function:
+A `run` script default-exports an async function. It runs as ordinary Node code with your user's privileges: only run
+scripts you trust.
 
 ```js
 // smoke.mjs
@@ -50,10 +53,18 @@ Options:
 | `--values` | `E2E_BOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2E_BOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | | `E2E_BOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
-| | `E2E_BOT_LOG` | Append every message sent to viewers to this JSONL file. |
+| | `E2E_BOT_LOG` | Append the run's text messages to this JSONL file (see below). |
 | | `E2E_BOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
 
+Command-line options win over `E2E_BOT_*` variables; block rules from both are combined.
+
+`E2E_BOT_LOG` writes one JSON object per line: `{"type":"tab","tab":{…}}`, `{"type":"event","tabId","ev"}`,
+`{"type":"blocked","tabId"}` and `{"type":"closed","tabId"}`, exactly as sent to viewers (no frames, no snapshots).
+The file is made private (mode 0600). Lines are dropped, with a warning, if the disk falls far behind.
+
 ## Playwright Test
+
+Install `@playwright/test` next to `e2e.bot` (it is an optional peer dependency used only by `e2e.bot/test`).
 
 ```js
 // my.spec.mjs
@@ -65,7 +76,8 @@ test('home', async ({ page }) => {
 });
 ```
 
-Or merge it into your own fixtures: `import { fixtures } from 'e2e.bot/test'; const test = base.extend(fixtures);`.
+Or merge it into your own fixtures: `import { fixtures } from 'e2e.bot/test'; const test = base.extend(fixtures);`
+(in TypeScript: `base.extend<{}, E2EBotWorkerFixtures>(fixtures)`).
 
 Options go in `playwright.config`:
 
@@ -73,6 +85,7 @@ Options go in `playwright.config`:
 use: { e2eBot: { block: ['https://login.example.com/'], values: false } }
 ```
 
+- Options from `playwright.config` win over `E2E_BOT_*` variables; block rules from both are combined.
 - Off when `CI` is set, unless `E2E_BOT=1`. `E2E_BOT=0` turns it off everywhere.
 - One dashboard watches one worker: only the first parallel worker streams. Run with `--workers=1` to watch every test.
 
@@ -104,12 +117,17 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   is held back from the moment it requests a blocked URL (including from an iframe) until a non-blocked document
   commits. Client-side route changes (`pushState`) into a blocked path are caught on a best-effort basis only:
   block the login host when you can.
-- **Event log**: password fields and fields that look like secrets (`autocomplete` hints, names such as `token`,
-  `otp`, `card`) are masked inside the page and never leave it. Other field values are dropped in Node unless
-  `--values` is on. Query strings become `?…` and `#…=…` fragments become `#…` unless `--full-urls` is on.
+- **Event log**: password fields and fields that look like secrets (`autocomplete` hints, names, ids, placeholders
+  or labels such as `token`, `otp`, `card`, `pin`) are masked inside the page and never leave it. Other field values
+  are dropped in Node unless `--values` is on. URL credentials are always removed; query strings become `?…`,
+  `#…=…` fragments become `#…` and `data:`/`javascript:` URLs lose their payload unless `--full-urls` is on.
+- **Console and error text is forwarded as is** (first 200 characters). If your app logs secrets, block that page or
+  do not stream it.
+- Viewers are not authenticated beyond the `Origin`/`Host` checks above (see the first point).
 - The dashboard has a strict CSP (`connect-src ws://127.0.0.1:*`, no inline scripts or styles), and only renders
   socket data as text and images.
-- Init scripts added to a context stay after `detach()`; they become no-ops.
+- After `detach()`, the binding and init script stay installed on the context (Playwright cannot remove them); the
+  events they still send are ignored. Attaching the context again reuses them.
 
 ## Self-hosting the dashboard
 
@@ -118,4 +136,4 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
 
 ## License
 
-MIT
+MIT, see `LICENSE`.

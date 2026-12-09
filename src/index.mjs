@@ -14,7 +14,7 @@ const flag = v => v === '1' || v === 'true';
 /** Options read from E2E_BOT_* environment variables (explicit options win over these). */
 export function envOptions(env = process.env) {
   const o = {};
-  if (env.E2E_BOT_PORT) o.port = parsePort(env.E2E_BOT_PORT);
+  if (env.E2E_BOT_PORT !== undefined && env.E2E_BOT_PORT !== '') o.port = parsePort(env.E2E_BOT_PORT);
   if (env.E2E_BOT_BLOCK) o.block = splitList(env.E2E_BOT_BLOCK);
   if (env.E2E_BOT_ORIGINS) o.origins = env.E2E_BOT_ORIGINS;
   if (env.E2E_BOT_LOG) o.logFile = env.E2E_BOT_LOG;
@@ -25,37 +25,51 @@ export function envOptions(env = process.env) {
   return o;
 }
 
+/**
+ * Explicit options over E2E_BOT_* variables (undefined options do not count). Block rules from both are combined.
+ * An explicit port skips E2E_BOT_PORT entirely, so a bad value there does not matter.
+ */
+export function mergeOptions(opts = {}, env = process.env) {
+  const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
+  const eo = envOptions(own.port !== undefined ? { ...env, E2E_BOT_PORT: '' } : env);
+  return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
+}
+
 const defaultLog = m => console.log('[e2e.bot] ' + m);
 
 /**
- * Starts the live server, opens the dashboard and streams `context` to it.
- * Block rules from options and from E2E_BOT_BLOCK are combined.
+ * Starts the live server, streams `context` to it, then opens (or focuses) the dashboard.
  * @returns {Promise<{ live: ReturnType<typeof createLive>, attachment: Awaited<ReturnType<typeof attachLive>>,
  *   attach: (ctx: any) => ReturnType<typeof attachLive>, close: () => Promise<void> }>}
  */
 export async function liveView(context, opts = {}) {
-  const env = envOptions();
-  const o = { ...env, ...Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) };
-  o.block = [...(env.block || []), ...(opts.block || [])];
+  const o = mergeOptions(opts);
   const log = o.log || defaultLog;
-  const live = createLive({ port: o.port, origins: o.origins, logFile: o.logFile, runId: o.runId });
+  const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId });
   await live.listen();
-  const attached = [];
+  const attached = []; const inflight = new Set();
+  let closing = null;
   const attach = async ctx => {
-    const a = await attachLive(ctx, { live, block: o.block, values: o.values, fullUrls: o.fullUrls, fallbackShots: o.fallbackShots, emulateFocus: o.emulateFocus, log });
-    attached.push(a); return a;
+    if (closing) throw new Error('e2e.bot: this live view is closed');
+    const p = attachLive(ctx, { live, block: o.block, values: o.values, fullUrls: o.fullUrls, fallbackShots: o.fallbackShots, emulateFocus: o.emulateFocus, log });
+    inflight.add(p);
+    try {
+      const a = await p;
+      if (closing) { await a.detach().catch(() => {}); throw new Error('e2e.bot: this live view is closed'); }
+      attached.push(a); return a;
+    } finally { inflight.delete(p); }
   };
-  let closed = false;
-  const close = async () => {
-    if (closed) return; closed = true;
+  // The server closes first (viewers see the run end at once), then every attachment, including in-flight ones.
+  const close = () => closing ||= (async () => {
+    const down = live.close();
+    await Promise.allSettled([...inflight]);
     await Promise.all(attached.map(a => a.detach().catch(() => {})));
-    await live.close();
-  };
+    await down;
+  })();
   try {
     log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
-    const shown = o.open === false ? Promise.resolve() : showDashboard(live, { log });
     const attachment = context ? await attach(context) : null;
-    await shown;
+    if (o.open !== false) await showDashboard(live, { log, waitMs: o.waitMs });
     return { live, attachment, attach, close };
   } catch (e) { await close(); throw e; }
 }
@@ -66,17 +80,23 @@ async function installChromium() {
   const pkgDir = path.dirname(req.resolve('playwright-core/package.json'));
   const cli = path.join(pkgDir, 'cli.js');
   console.log('[e2e.bot] Chromium not found: installing it once (playwright install chromium)…');
-  const code = await new Promise((res, rej) => spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' }).on('error', rej).on('exit', res));
+  const child = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
+  const kill = () => { try { child.kill(); } catch {} }; // do not leave the download running if we exit first
+  process.once('exit', kill);
+  const code = await new Promise((res, rej) => child.on('error', rej).on('exit', res)).finally(() => process.off('exit', kill));
   if (code !== 0) throw new Error(`playwright install chromium failed (exit ${code}). On Linux you may also need: npx playwright-core install-deps chromium`);
 }
 
-/** Launches headless Chromium (E2E_BOT_CHROME_EXE overrides the binary); installs Playwright's build when missing. */
+/**
+ * Launches headless Chromium (E2E_BOT_CHROME_EXE overrides the binary). Installs Playwright's build when it is missing,
+ * unless an executablePath or a channel (installed Chrome/Edge) was asked for.
+ */
 export async function launchChromium(opts = {}) {
   const { chromium } = await import('playwright-core');
   const o = { headless: true, ...opts };
   if (!o.executablePath && process.env.E2E_BOT_CHROME_EXE) o.executablePath = process.env.E2E_BOT_CHROME_EXE;
   try { return await chromium.launch(o); } catch (e) {
-    if (o.executablePath || !/Executable doesn't exist|playwright install/i.test(e.message)) throw e;
+    if (o.executablePath || o.channel || !/Executable doesn't exist|playwright install/i.test(e.message)) throw e;
     await installChromium();
     return chromium.launch(o);
   }

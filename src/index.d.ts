@@ -1,4 +1,17 @@
-import type { Browser, BrowserContext, LaunchOptions, Page } from 'playwright-core';
+import type { Browser, LaunchOptions } from 'playwright-core';
+
+/** Any Playwright BrowserContext (playwright, playwright-core or @playwright/test, whatever their version). */
+export interface BrowserContextLike {
+  pages(): unknown[];
+  on(event: 'page', listener: (page: any) => void): unknown;
+  off(event: 'page', listener: (page: any) => void): unknown;
+  exposeBinding(name: string, cb: (...a: any[]) => unknown): Promise<unknown>;
+  addInitScript(script: any): Promise<unknown>;
+  newCDPSession(page: any): Promise<unknown>;
+  browser(): unknown;
+}
+/** Any Playwright Page. */
+export type PageLike = object;
 
 export type BlockRule = string | RegExp | ((url: string) => boolean);
 
@@ -7,7 +20,12 @@ export interface LiveServerOptions {
   port?: number;
   /** Origins allowed to connect (default https://e2e.bot). Comma-separated string or array. */
   origins?: string | string[];
-  /** Append every message sent to viewers to this JSONL file (mode 0600). */
+  /** Dashboard page to open (default: the first allowed origin). Must be on an allowed origin. */
+  dashboardUrl?: string;
+  /**
+   * Append the run's text messages (tab, event, blocked, closed) to this JSONL file, one JSON object per line.
+   * Not frames, not snapshots. The file is created (or made) private: mode 0600.
+   */
   logFile?: string;
   runId?: string;
 }
@@ -18,7 +36,9 @@ export interface LiveServer {
   readonly origins: string[];
   /** Dashboard URL for this server (adds ?port= for a non-default port). */
   readonly dashboardUrl: string;
-  readonly stats: { framesSent: number; framesSkipped: number; rejected: number; accepted: number };
+  /** True once close() was called. */
+  readonly closed: boolean;
+  readonly stats: { framesSent: number; framesSkipped: number; rejected: number; accepted: number; viewersDropped: number; logLinesDropped: number };
   viewers(): number;
   waitViewer(ms: number): Promise<boolean>;
   listen(): Promise<number>;
@@ -48,36 +68,41 @@ export interface AttachOptions {
 }
 
 export interface Attachment {
-  tabIdOf(page: Page): string | undefined;
-  ready(page: Page): Promise<void>;
+  /** Tab id on the dashboard, or undefined for a page this attachment does not stream (closed, other context). */
+  tabIdOf(page: PageLike): string | undefined;
+  ready(page: PageLike): Promise<void>;
   detach(): Promise<void>;
 }
 
 export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 'live'> {
   /** Open (or focus) the dashboard. Default true, false when CI is set or E2E_BOT_OPEN=0. */
   open?: boolean;
+  /** How long to wait for an already-open dashboard to reconnect before opening a new tab (default 3000 ms). */
+  waitMs?: number;
 }
 
 export interface LiveView {
   live: LiveServer;
   attachment: Attachment | null;
   /** Stream another BrowserContext to the same dashboard. */
-  attach(ctx: BrowserContext): Promise<Attachment>;
-  /** Detaches every context and closes the server (the dashboard goes back to its empty state). */
+  attach(ctx: BrowserContextLike): Promise<Attachment>;
+  /** Closes the server (the dashboard goes back to its empty state) and detaches every context. */
   close(): Promise<void>;
 }
 
 export const DEFAULT_PORT: 8787;
 export const DEFAULT_ORIGIN: 'https://e2e.bot';
-export function liveView(context: BrowserContext | null, opts?: LiveViewOptions): Promise<LiveView>;
+export function liveView(context: BrowserContextLike | null, opts?: LiveViewOptions): Promise<LiveView>;
 export function createLive(opts?: LiveServerOptions): LiveServer;
-export function attachLive(ctx: BrowserContext, opts: AttachOptions): Promise<Attachment>;
+export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promise<Attachment>;
 export function showDashboard(live: LiveServer, opts?: { waitMs?: number; log?: (msg: string) => void }): Promise<void>;
 export function openUrl(url: string, log?: (msg: string) => void): void;
 export function launchChromium(opts?: LaunchOptions): Promise<Browser>;
 export function blockMatcher(rules?: BlockRule[]): (url: string) => boolean;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
 export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions>;
+/** Explicit options over E2E_BOT_* variables (undefined ones do not count); block rules from both are combined. */
+export function mergeOptions<T extends Partial<LiveViewOptions>>(opts?: T, env?: Record<string, string | undefined>): T & Partial<LiveViewOptions> & { block: BlockRule[] };
 export function splitList(s: string | undefined): string[];
 export function parsePort(v: unknown, fallback?: number): number;
 export function parseOrigins(v: string | string[]): string[];

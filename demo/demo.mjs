@@ -1,10 +1,10 @@
-// Built-in demo: local test pages on 127.0.0.1:8788 and a ~60 s scenario (clicks, typing, a password field,
+// Built-in demo: local test pages on 127.0.0.1 (any free port) and a ~60 s scenario (clicks, typing, a password field,
 // a popup, an SPA route change, a CSP-blocked request, a 404, and a login page that is blocked from streaming).
 import http from 'node:http';
 
-const PORT = 8788, BASE = `http://127.0.0.1:${PORT}`;
+let base = ''; // http://127.0.0.1:<port>, set by start()
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-export const block = [BASE + '/test/login'];
+export const block = [u => !!base && u.startsWith(base + '/test/login')];
 
 const page = (body, script = '') => `<!doctype html><meta charset=utf-8><title>e2e.bot demo</title><body>${body}${script}`;
 const PAGES = {
@@ -21,6 +21,7 @@ pop.onclick=()=>window.open('/test/a?popup=1');spa.onclick=()=>history.pushState
 const CSPJS = `fetch('http://127.0.0.1:9998/x').then(()=>console.log('fetch ok')).catch(e=>console.log('fetch blocked',e.message));`;
 
 let server = null;
+/** Starts the demo pages on a free port; resolves their base URL. */
 export function start() {
   server = http.createServer((q, r) => {
     const u = q.url.split('?')[0];
@@ -29,22 +30,27 @@ export function start() {
     const h = { 'content-type': 'text/html' }; if (u === '/test/csp') h['content-security-policy'] = "default-src 'self'; connect-src 'self'";
     r.writeHead(200, h).end(PAGES[u]);
   });
-  return new Promise((res, rej) => server.once('error', rej).listen(PORT, '127.0.0.1', res));
+  return new Promise((res, rej) => server.once('error', rej).listen(0, '127.0.0.1', () => {
+    base = `http://127.0.0.1:${server.address().port}`; res(base);
+  }));
 }
-export function stop() { return new Promise(r => (server?.listening ? server.close(() => r()) : r())); }
+export function stop() {
+  return new Promise(r => { if (!server?.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
+}
 
 export async function scenario(ctx, { durationMs = 60000 } = {}) {
+  if (!base) throw new Error('demo: start() first');
   const t0 = Date.now();
-  const p1 = await ctx.newPage(); await p1.goto(BASE + '/test/a');
-  for (let i = 0; i < 2; i++) await (await ctx.newPage()).goto(BASE + '/test/clock');
-  const login = await ctx.newPage(); await login.goto(BASE + '/test/login'); await login.fill('#u', 'demo-user');
+  const p1 = await ctx.newPage(); await p1.goto(base + '/test/a');
+  for (let i = 0; i < 2; i++) await (await ctx.newPage()).goto(base + '/test/clock');
+  const login = await ctx.newPage(); await login.goto(base + '/test/login'); await login.fill('#u', 'demo-user');
   await p1.bringToFront(); await sleep(1500);
   for (let i = 0; i < 4; i++) { await p1.click('#cnt'); await sleep(500); }
   await p1.click('#t'); await p1.keyboard.type('hello', { delay: 100 }); await sleep(800);
   await p1.click('#p'); await p1.keyboard.type('not-a-secret', { delay: 100 }); await sleep(1000);
   await p1.click('#spa'); await sleep(1500);
   await Promise.all([ctx.waitForEvent('page'), p1.click('#pop')]); await sleep(3000);
-  const p2 = await ctx.newPage(); await p2.goto(BASE + '/test/csp'); await sleep(3000);
+  const p2 = await ctx.newPage(); await p2.goto(base + '/test/csp'); await sleep(3000);
   await p1.bringToFront(); await p1.click('#lnk'); await p1.waitForURL('**/test/b'); await sleep(5000);
   await sleep(Math.max(0, durationMs - (Date.now() - t0)));
 }

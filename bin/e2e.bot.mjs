@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { liveView, launchChromium, envOptions, splitList, parsePort } from '../src/index.mjs';
+import { liveView, launchChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2e.bot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -42,7 +42,11 @@ function parse(argv) {
     if (a === '--') { o.positionals.push(...argv.slice(i + 1, isRun ? i + 2 : undefined)); if (isRun) o.rest = argv.slice(i + 2); break; }
     if (!a.startsWith('-') || a === '-') { o.positionals.push(a); continue; }
     const [k, inline] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined];
-    const val = () => { if (inline !== undefined) return inline; if (i + 1 >= argv.length) fail(`${k} needs a value`); return argv[++i]; };
+    const val = () => {
+      if (inline !== undefined) { if (inline === '') fail(`${k} needs a value`); return inline; }
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) fail(`${k} needs a value`);
+      return argv[++i];
+    };
     if (k === '--block') o.block.push(...splitList(val()));
     else if (k === '--port') { try { o.port = parsePort(val()); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); } }
     else if (k === '--no-open' && inline === undefined) o.open = false;
@@ -64,12 +68,14 @@ if (!['demo', 'open', 'run'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2e.bot run <script.mjs> [args...]');
-let env; try { env = envOptions(); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
+// Options here plus E2E_BOT_* (validated now, so a bad env value fails before anything starts).
+let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, block: o.block }); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
 
 let scriptUrl = null;
 if (cmd === 'run') {
   const file = path.resolve(pos[0]);
-  if (!fs.existsSync(file)) fail(`script not found: ${pos[0]}`);
+  try { if (!fs.statSync(file).isFile()) fail(`not a file: ${pos[0]}`); fs.accessSync(file, fs.constants.R_OK); }
+  catch (e) { fail(`script not readable: ${pos[0]} (${e.code || e.message})`); }
   scriptUrl = pathToFileURL(file).href;
 }
 const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
@@ -91,13 +97,13 @@ process.on('SIGINT', () => shutdown(130));
 process.on('SIGTERM', () => shutdown(143));
 
 try {
-  if (cmd === 'demo') { demo = await import('../demo/demo.mjs'); await demo.start(); }
+  if (cmd === 'demo') { demo = await import('../demo/demo.mjs'); await demo.start(); } // any free port
   if (closing) await closing;
   browser = await launchChromium();
   if (closing) await closing;
   const context = await browser.newContext();
-  const block = [...(env.block || []), ...o.block, ...(demo ? demo.block : [])];
-  view = await liveView(context, { port: o.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block });
+  // liveView() adds E2E_BOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
+  view = await liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block: [...o.block, ...(demo ? demo.block : [])] });
   if (closing) await closing;
 
   if (cmd === 'demo') await demo.scenario(context);

@@ -1,10 +1,11 @@
 // Playwright Test fixture. `import { test, expect } from 'e2e.bot/test'` streams every test's pages to the dashboard,
 // or merge `fixtures` into your own test: `base.extend(fixtures)` / `mergeTests(...)`.
 // Options: `use: { e2eBot: { block, port, open, values, fullUrls, origins, logFile } }` in playwright.config, plus the
-// E2E_BOT_* environment variables. Off when CI is set, unless E2E_BOT=1; E2E_BOT=0 turns it off everywhere.
+// E2E_BOT_* environment variables (config options win; block rules from both are combined).
+// Off when CI is set, unless E2E_BOT=1; E2E_BOT=0 turns it off everywhere.
 // One dashboard watches one worker: only the first parallel worker streams (use --workers=1 to see every test).
 import { test as base, expect } from '@playwright/test';
-import { createLive, attachLive, showDashboard, envOptions } from './index.mjs';
+import { createLive, attachLive, showDashboard, mergeOptions } from './index.mjs';
 
 const log = m => console.log('[e2e.bot] ' + m);
 let warned = false;
@@ -19,13 +20,15 @@ export const fixtures = {
       if (!warned) { warned = true; log(`worker ${workerInfo.parallelIndex} is not streamed: only the first worker is (use --workers=1 to watch every test)`); }
       return use(null);
     }
-    const eo = envOptions();
-    const o = { ...eo, ...e2eBot, block: [...(eo.block || []), ...(e2eBot?.block || [])] };
-    const live = createLive({ port: o.port, origins: o.origins, logFile: o.logFile });
-    try { await live.listen(); } catch (e) { log(e.message + ': live view disabled for this worker'); await live.close(); return use(null); }
+    let o, live;
+    try {
+      o = mergeOptions(e2eBot);
+      live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile });
+      await live.listen();
+    } catch (e) { log(e.message + ': live view disabled for this worker'); await live?.close(); return use(null); }
     try {
       log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
-      if (o.open !== false) await showDashboard(live, { log });
+      if (o.open !== false) await showDashboard(live, { log, waitMs: o.waitMs });
       await use({ live, options: o });
     } finally { await live.close(); }
   }, { scope: 'worker' }],

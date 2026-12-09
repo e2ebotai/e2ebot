@@ -1,5 +1,5 @@
 // Test suite: node test/run.mjs (headless Chromium; never opens a dashboard).
-import { test, before, after } from 'node:test';
+import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
-import { createLive, attachLive, liveView, launchChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, splitList } from '../src/index.mjs';
+import { createLive, attachLive, liveView, launchChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2E_BOT_OPEN = '0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -27,12 +27,16 @@ const PAGES = {
   '/Login': html('<h1>Login caps</h1>'),
   '/host': html('<h1>host</h1><div id=c></div><iframe id=f src="/ok"></iframe>', '<script>setInterval(()=>c.textContent=Date.now(),50)</script>'),
   '/form': html(`<input id=t type=text><input id=p type=password><input id=tok name=api_token type=text>
-<input id=otp autocomplete=one-time-code><input id=sp type=password><button id=show onclick="sp.type='text'">show</button>`),
+<input id=otp autocomplete=one-time-code><input id=sp type=password><button id=show onclick="sp.type='text'">show</button>
+<input id=pinc name=pinCode><input id=ph placeholder="Access token">`),
+  '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
   site = http.createServer((q, r) => {
     const u = q.url.split('?')[0];
     if (u === '/redirect') return r.writeHead(302, { location: '/login' }).end();
+    if (u === '/nocontent') return r.writeHead(204).end();
+    if (u === '/slow-login') return void setTimeout(() => { if (!r.destroyed) r.writeHead(200, { 'content-type': 'text/html' }).end(html('slow')); }, 2500);
     if (!PAGES[u]) return r.writeHead(404).end('nf');
     r.writeHead(200, { 'content-type': 'text/html' }).end(PAGES[u]);
   });
@@ -44,9 +48,9 @@ after(() => site.close());
 // ---- viewer ------------------------------------------------------------------------------------------------------
 function viewer(port, origin = ORIGIN) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin });
-  const v = { ws, msgs: [], frames: new Map(), closeCode: null, status: null };
+  const v = { ws, msgs: [], frames: new Map(), last: new Map(), closeCode: null, status: null };
   ws.on('message', (d, bin) => {
-    if (bin) { const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); v.frames.set(id, (v.frames.get(id) || 0) + 1); }
+    if (bin) { const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); v.frames.set(id, (v.frames.get(id) || 0) + 1); v.last.set(id, d.subarray(3 + n)); }
     else v.msgs.push(JSON.parse(d.toString()));
   });
   ws.on('close', c => { v.closeCode = c; });
@@ -55,6 +59,17 @@ function viewer(port, origin = ORIGIN) {
   v.text = () => JSON.stringify(v.msgs);
   v.eventsOf = id => v.msgs.filter(m => m.type === 'event' && m.tabId === id).map(m => m.ev);
   return v;
+}
+
+// Width and height from a JPEG's SOF marker.
+function jpegSize(b) {
+  for (let i = 2; i + 9 < b.length;) {
+    if (b[i] !== 0xff) return null;
+    const m = b[i + 1];
+    if (m >= 0xc0 && m <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(m)) return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7) };
+    i += 2 + b.readUInt16BE(i + 2);
+  }
+  return null;
 }
 
 let browser;
@@ -66,13 +81,19 @@ async function setup(opts = {}) {
   const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext();
   const att = await attachLive(ctx, { live, ...opts });
-  return { live, v, ctx, att, async done() { await att.detach(); await ctx.close(); await live.close(); } };
+  const s = { live, v, ctx, att, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
+  unclosed.add(s); return s;
 }
+// A failing test skips its own s.done(): close what it left open, or the browser keeps the process alive.
+const unclosed = new Set();
+afterEach(async () => { for (const s of [...unclosed]) await s.done().catch(() => {}); });
 
 // ---- units -------------------------------------------------------------------------------------------------------
 test('blockMatcher: prefixes, paths, case, normalisation, regexp, function', () => {
   const m = blockMatcher(['https://Login.Example.com', '/auth/', /secret/, u => u.endsWith('.pdf')]);
   assert.ok(m('https://login.example.com/x'));
+  assert.ok(!m('https://login.example.com.evil.test/'), 'origin rule covers that origin only');
+  assert.ok(blockMatcher(['https://a.test/app'])('https://a.test/application'), 'path prefix rule');
   assert.ok(m('https://LOGIN.example.com:443/'));
   assert.ok(m('https://user:pw@login.example.com/'));
   assert.ok(m('http://other.test/AUTH/login'));
@@ -91,11 +112,16 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.equal(cleanUrl('https://a.test/x#section'), 'https://a.test/x#section');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');
+  assert.equal(cleanUrl('not a url#t=1'), 'not a url#…');
+  assert.equal(cleanUrl('https://a.test/x#a%3Db'), 'https://a.test/x#…');
+  assert.equal(cleanUrl('data:text/html,<b>secret</b>'), 'data:…');
+  assert.equal(cleanUrl('javascript:alert(1)'), 'javascript:…');
+  assert.equal(cleanUrl('https://u:p@a.test/x?q=1', true), 'https://a.test/x?q=1', 'credentials go even with fullUrls');
 });
 
 test('parsePort, parseOrigins, envOptions, splitList', () => {
   assert.equal(parsePort('0'), 0); assert.equal(parsePort(undefined), 8787); assert.equal(parsePort('65535'), 65535);
-  for (const bad of ['-1', '65536', '1.5', 'abc']) assert.throws(() => parsePort(bad));
+  for (const bad of ['-1', '65536', '1.5', 'abc', '', ' ', '1e3']) assert.throws(() => parsePort(bad));
   assert.deepEqual(parseOrigins('https://a.test/x/, http://b.test:8080'), ['https://a.test', 'http://b.test:8080']);
   assert.throws(() => parseOrigins('ftp://a.test')); assert.throws(() => parseOrigins(''));
   assert.deepEqual(splitList(' a, ,b '), ['a', 'b']);
@@ -103,6 +129,10 @@ test('parsePort, parseOrigins, envOptions, splitList', () => {
   assert.deepEqual(e, { port: 9000, block: ['/login', '/mfa'], values: true, open: false });
   assert.equal(envOptions({ CI: '1', E2E_BOT_OPEN: '1' }).open, true);
   assert.throws(() => envOptions({ E2E_BOT_PORT: 'x' }));
+  assert.equal(envOptions({ E2E_BOT_PORT: '' }).port, undefined);
+  assert.deepEqual(mergeOptions({ port: 0, block: ['/b'], values: undefined }, { E2E_BOT_PORT: 'bad', E2E_BOT_BLOCK: '/a', E2E_BOT_VALUES: '1' }),
+    { port: 0, block: ['/a', '/b'], values: true });
+  assert.throws(() => mergeOptions({}, { E2E_BOT_PORT: 'bad' }));
 });
 
 // ---- live server -------------------------------------------------------------------------------------------------
@@ -116,12 +146,17 @@ test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRIN
   const v = viewer(port); await v.open();
   assert.equal(await live.waitViewer(100), true);
   const other = createLive({ port }); await assert.rejects(other.listen(), /in use/); await other.close();
+  live.block('tabB', true); live.update('tabB', { url: 'LEAK-URL' }); live.event('tabB', { type: 'LEAK-EVT' });
+  live.event('tabY', { type: 'huge', s: 'x'.repeat(5000) });
+  const circ = { type: 'circ' }; circ.self = circ; live.event('tabY', circ); live.event('tabY', { type: 'big', n: 1n });
   live.update('tabX', { url: 'u' }); live.closeTab('tabX'); live.update('tabX', { url: 'again' });
   await until(() => v.msgs.some(m => m.type === 'closed'));
   await live.close();
   await until(() => v.closeCode !== null, 3000, 'socket close');
   assert.equal(v.closeCode, 1001);
   assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.url === 'again'), 'closed tab not resurrected');
+  assert.ok(!/LEAK-|huge|circ|"big"/.test(v.text()), 'blocked tab metadata, oversized and unserialisable events dropped');
+  assert.equal(live.closed, true);
   assert.equal(createLive({ port: 8787 }).dashboardUrl, ORIGIN + '/');
   const a = createLive({ port: 9001, origins: 'https://dash.test' }); assert.equal(a.dashboardUrl, 'https://dash.test/?port=9001');
 });
@@ -133,6 +168,7 @@ test('live server: JSONL log written once per message, mode 600', async () => {
   live.event('t1', { type: 'x' }); await sleep(100); await live.close();
   const lines = fs.readFileSync(f, 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(lines.filter(l => l.type === 'event').length, 1);
+  assert.ok(!lines.some(l => l.type === 'snapshot'), 'snapshots are not logged');
   assert.equal(fs.statSync(f).mode & 0o777, 0o600); fs.unlinkSync(f);
 });
 
@@ -146,8 +182,37 @@ test('streams frames and events; tab ids are unique; close removes the tab', asy
   await until(() => s.v.frames.get(a) > 2 && s.v.frames.get(b) > 2, 8000, 'frames');
   await p2.close();
   await until(() => s.v.msgs.some(m => m.type === 'closed' && m.tabId === b));
+  assert.equal(s.att.tabIdOf(p2), undefined, 'closed page has no tab');
   const p3 = await s.ctx.newPage(); assert.ok(![a, b].includes(s.att.tabIdOf(p3)), 'id not reused');
   await s.done();
+});
+
+test('fallback screenshots of a static page are scaled like the screencast', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
+  const att = await attachLive(ctx, { live });
+  const p = await ctx.newPage(); await p.goto(BASE + '/static'); const id = att.tabIdOf(p);
+  await until(() => v.frames.get(id) > 0, 8000, 'first frame'); const f0 = v.frames.get(id);
+  await until(() => v.frames.get(id) > f0 + 1, 8000, 'fallback frames');
+  const size = jpegSize(v.last.get(id));
+  assert.ok(size && size.w <= 900 && size.h <= 700, JSON.stringify(size));
+  await att.detach(); await ctx.close(); await live.close();
+});
+
+test('page cannot break the server through the binding', async () => {
+  const s = await setup();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  await p.evaluate(async () => {
+    const call = o => window.__e2eTap(o)?.catch?.(() => {});
+    const o = { type: 'evil', text: 'x'.repeat(5000), nested: { a: 1 } }; o.self = o;
+    await call(o); await call({ type: 'bigint', n: 10n }); await call({ type: { toString() { return 'x'; } } });
+    await call(null); await call('str');
+  });
+  await until(() => s.v.eventsOf(id).some(e => e.type === 'evil'), 5000, 'sanitised event');
+  const ev = s.v.eventsOf(id).find(e => e.type === 'evil');
+  assert.equal(ev.text.length, 300); assert.ok(!('self' in ev) && !('nested' in ev));
+  const v2 = viewer(s.live.port); await v2.open(); await until(() => v2.msgs.some(m => m.type === 'snapshot'), 3000, 'snapshot');
+  v2.ws.close(); await s.done();
 });
 
 async function assertBlockedOnly(s, id, ms = 1500) {
@@ -193,6 +258,25 @@ test('blocked: iframe on a blocked URL blocks the whole tab', async () => {
   await s.done();
 });
 
+test('blocked: superseded and 204 navigations release the hold', async () => {
+  const s = await setup({ block: ['/slow-login', '/nocontent'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  await until(() => s.v.frames.get(id) > 0, 8000, 'first frames');
+  const state = () => s.v.msgs.filter(m => (m.type === 'blocked' && m.tabId === id) || (m.type === 'tab' && m.tab.tabId === id)).at(-1);
+  const isOpen = () => state()?.type === 'tab' && state().tab.status === 'open';
+  const nav = p.goto(BASE + '/slow-login').catch(() => {});
+  await until(() => state()?.type === 'blocked', 3000, 'held by the slow login');
+  await p.goto(BASE + '/other'); await nav;
+  await until(isOpen, 5000, 'released after the superseded navigation');
+  const f = s.v.frames.get(id) || 0; await until(() => (s.v.frames.get(id) || 0) > f, 8000, 'frames after release');
+  // A 204 fails the navigation within milliseconds: look for the blocked message, not the current state.
+  const n = s.v.msgs.length; await p.evaluate(() => { location.href = '/nocontent'; });
+  await until(() => s.v.msgs.slice(n).some(m => m.type === 'blocked' && m.tabId === id), 3000, 'held by the 204');
+  await until(isOpen, 5000, 'released after the 204');
+  assert.ok(!s.v.text().includes('slow'), 'slow login never streamed');
+  await s.done();
+});
+
 test('blocked: page already on a blocked URL before attach', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
@@ -209,9 +293,10 @@ test('field values: secrets masked in page, others dropped unless values', async
     const p = await s.ctx.newPage(); await p.goto(BASE + '/form?session=abc#id_token=zzz'); const id = s.att.tabIdOf(p);
     await p.fill('#t', 'plain-text-value'); await p.fill('#p', 'pw-SECRET-1'); await p.fill('#tok', 'tok-SECRET-2');
     await p.fill('#otp', '123987'); await p.click('#show'); await p.fill('#sp', 'shown-SECRET-3');
+    await p.fill('#pinc', 'pin-SECRET-4'); await p.fill('#ph', 'ph-SECRET-5');
     await sleep(500);
     const t = s.v.text();
-    for (const secret of ['pw-SECRET-1', 'tok-SECRET-2', '123987', 'shown-SECRET-3', 'session=abc', 'id_token=zzz']) assert.ok(!t.includes(secret), `${secret} leaked (values=${values})`);
+    for (const secret of ['pw-SECRET-1', 'tok-SECRET-2', '123987', 'shown-SECRET-3', 'pin-SECRET-4', 'ph-SECRET-5', 'session=abc', 'id_token=zzz']) assert.ok(!t.includes(secret), `${secret} leaked (values=${values})`);
     assert.equal(t.includes('plain-text-value'), values, 'plain value only with values');
     assert.ok(s.v.eventsOf(id).some(e => e.masked), 'masked marker present');
     assert.ok(t.includes('/form?…'), 'query redacted');
@@ -232,6 +317,10 @@ test('detach stops streaming and closes tabs; re-attach works; double attach thr
   const ctx = await browser.newContext();
   const att = await attachLive(ctx, { live });
   await assert.rejects(attachLive(ctx, { live }), /already attached/);
+  const ctx2 = await browser.newContext();
+  const both = await Promise.allSettled([attachLive(ctx2, { live }), attachLive(ctx2, { live })]);
+  assert.deepEqual(both.map(x => x.status).sort(), ['fulfilled', 'rejected'], 'concurrent attach: one wins');
+  await both.find(x => x.status === 'fulfilled').value.detach(); await ctx2.close();
   const p = await ctx.newPage(); await p.goto(BASE + '/ok'); const id = att.tabIdOf(p);
   await until(() => v.frames.get(id) > 0);
   await att.detach();
@@ -253,6 +342,7 @@ test('liveView: attach, second context, close', async () => {
   await (await c1.newPage()).goto(BASE + '/ok'); await (await c2.newPage()).goto(BASE + '/other');
   await until(() => v.frames.size >= 2, 8000, 'two tabs');
   await view.close(); await until(() => v.closeCode === 1001);
+  await assert.rejects(view.attach(c1), /closed/);
   await c1.close(); await c2.close();
 });
 
@@ -274,8 +364,9 @@ test('CLI: help, version, errors', async () => {
   r = await cli(['-v']); assert.equal(r.status, 0); assert.equal(r.stdout.trim(), pkg.version);
   r = await cli([]); assert.equal(r.status, 2);
   for (const [args, re] of [[['nope'], /unknown command/], [['demo', '--bogus'], /unknown option/], [['demo', 'x'], /no arguments/],
-    [['open'], /at least one URL/], [['open', 'not a url'], /not a URL/], [['run'], /needs a script/], [['run', 'missing.mjs'], /script not found/],
-    [['demo', '--port', '70000'], /invalid port/], [['demo', '--port'], /needs a value/], [['demo', '--no-open=1'], /unknown option/]]) {
+    [['open'], /at least one URL/], [['open', 'not a url'], /not a URL/], [['run'], /needs a script/], [['run', 'missing.mjs'], /not readable/],
+    [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /invalid port/], [['demo', '--port'], /needs a value/], [['demo', '--port='], /needs a value/],
+    [['demo', '--block', '--no-open'], /needs a value/], [['demo', '--no-open=1'], /unknown option/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
   }
   r = await cli(['demo'], { E2E_BOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /invalid port/);
@@ -285,7 +376,7 @@ test('CLI run: script gets args (including option-like ones) and exits 0', async
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-run-'));
   const script = path.join(dir, 's.mjs');
   fs.writeFileSync(script, `export default async ({ page, args, live }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('ARGS=' + JSON.stringify(args) + ' PORT=' + live.port); };`);
-  const r = await cli(['run', '--port', '0', script, '--block', 'x', '--', 'y']);
+  const r = await cli(['run', '--port', '0', script, '--block', 'x', '--', 'y'], { E2E_BOT_PORT: 'not-a-port' }); // --port wins
   const noDefault = path.join(dir, 'n.mjs'); fs.writeFileSync(noDefault, 'export const x = 1;');
   const bad = await cli(['run', '--port', '0', noDefault]);
   fs.rmSync(dir, { recursive: true });
@@ -294,9 +385,7 @@ test('CLI run: script gets args (including option-like ones) and exits 0', async
 });
 
 test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 1001 and exits 130', async () => {
-  // Port 0 keeps clear of a user's runner on 8787. The demo pages use 8788: skip if taken.
-  const busy = await new Promise(r => { const s = http.createServer().once('error', () => r(true)).listen(8788, '127.0.0.1', () => s.close(() => r(false))); });
-  if (busy) return void console.log('# skip demo: 127.0.0.1:8788 in use');
+  // Port 0 keeps clear of a user's runner on 8787; the demo pages pick a free port too.
   const ch = spawn(process.execPath, [BIN, 'demo', '--port', '0', '--no-open'], { env: { ...process.env } });
   let out = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { out += d; });
   await until(() => /ws:\/\/127\.0\.0\.1:(\d+)\/live/.test(out), 30000, 'live server');
@@ -362,8 +451,19 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
       assert.ok(txt.includes(`127.0.0.1:${freePort}`), 'idle text carries the port');
       if (lang === 'en') assert.ok(!/[ãçõ]/.test(txt), 'no Portuguese in English UI');
       else assert.ok(txt.includes('Esperando o bot em 127.0.0.1:' + freePort), 'pt idle text');
+      assert.equal(await pg.evaluate(() => document.querySelector('.bw-page[data-ok]').dataset.ok), lang === 'en' ? '✓ Connected' : '✓ Conectado');
       assert.deepEqual(errs, []);
       await ctx.close();
+    }
+    // Invalid ?port=: error state, no socket.
+    for (const bad of ['abc', '0', '70000', '']) {
+      const bctx = await browser.newContext({ locale: 'en-US' }); const pb = await bctx.newPage(); let sockets = 0;
+      pb.on('websocket', () => { sockets++; });
+      await pb.goto(`${DASH}/?port=${bad}`);
+      await pb.waitForFunction(() => document.body.dataset.state === 'badport', null, { timeout: 5000 });
+      assert.ok((await pb.evaluate(() => document.body.innerText)).includes('Invalid port'));
+      await sleep(300); assert.equal(sockets, 0, 'no socket for ?port=' + bad);
+      await bctx.close();
     }
     // Live: cards and frames, blocked, closed card goes away, socket close -> empty state.
     const live = createLive({ port: 0, origins: DASH }); await live.listen();

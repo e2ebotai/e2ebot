@@ -9,7 +9,7 @@ main{flex:1;min-height:0;overflow:auto;position:relative;display:flex;flex-direc
 
 /* Empty states: one per body[data-state]; the idle one only while no run is on screen. */
 .empty{display:none;flex:1;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px;max-width:620px;margin:0 auto}
-body[data-state=prompt] #es-prompt,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,
+body[data-state=prompt] #es-prompt,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,body[data-state=badport] #es-badport,
 body[data-state=connecting]:not(.has-cards) #es-connecting,body[data-state=live]:not(.has-cards) #es-connecting,body[data-state=idle]:not(.has-cards) #es-idle{display:flex}
 .empty h2{font-size:22px;margin:16px 0 8px;color:#f2f2f2}
 .empty p{margin:6px 0;color:#c8c8c8}
@@ -71,7 +71,7 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 .bw-prompt .bw-cursor{animation:cur-prompt 5s infinite}
 .bw-prompt .bw-pop{animation:pop-prompt 5s infinite}
 .bw-prompt .bw-allow{animation:press 5s infinite}
-.bw-prompt .bw-page::after{content:"✓ Conectado";position:absolute;left:50%;top:45%;transform:translate(-50%,-50%);padding:6px 14px;border-radius:14px;background:#166534;color:#fff;font-weight:600;opacity:0;animation:ok 5s infinite}
+.bw-prompt .bw-page::after{content:attr(data-ok);position:absolute;left:50%;top:45%;transform:translate(-50%,-50%);padding:6px 14px;border-radius:14px;background:#166534;color:#fff;font-weight:600;opacity:0;animation:ok 5s infinite}
 @keyframes cur-prompt{0%{transform:translate(400px,250px);opacity:0}8%{transform:translate(400px,250px);opacity:1}45%{transform:translate(333px,156px)}50%{transform:translate(333px,156px) scale(.8)}56%,75%{transform:translate(333px,156px) scale(1);opacity:1}85%,100%{transform:translate(333px,156px);opacity:0}}
 @keyframes pop-prompt{0%,58%{opacity:1}66%,94%{opacity:0}100%{opacity:1}}
 @keyframes press{0%,48%{background:#0b4a75;transform:none}50%,56%{background:#1d6a9e;transform:scale(.95)}60%,100%{background:#0b4a75;transform:none}}
