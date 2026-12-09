@@ -29,7 +29,8 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
   (`/login` also matches `/login-help`; use `/login/` for the subtree only). While a tab's request for a blocked URL is pending, or the tab is
-  on a blocked URL, nothing new of it is streamed (a viewer joining then still gets what was sent before); its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
+  on a blocked URL, nothing new of it is streamed (a viewer joining then still gets its title, URL and
+  recent events from before, not its last frame); its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
   basis, so block the whole login host when you can.
 - What reaches the stream: screencast frames (what the page shows, typed text included, whatever `--values` says), and
   the events and tab data that also go to the log file: URLs (credentials removed; query strings and fragments

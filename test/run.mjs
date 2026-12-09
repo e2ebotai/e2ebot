@@ -380,6 +380,37 @@ test('events: a fetch whose URL cannot be read is not streamed (fail closed)', a
   await s.done();
 });
 
+test('blocked: attaching to a tab whose frame URL cannot be read holds it back (fail closed)', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/host');
+  const F = Object.getPrototypeOf(p.mainFrame()); const o = F.url; let att;
+  try {
+    F.url = function () { if (this !== p.mainFrame()) throw new Error('x'); return o.call(this); };
+    att = await attachLive(ctx, { live, block: ['/login'] }); const id = att.tabIdOf(p);
+    await until(() => v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'held back');
+  } finally { F.url = o; await att?.detach(); await ctx.close(); await live.close(); }
+});
+
+test('blocked: without block rules, an unreadable redirect chain holds nothing', async () => {
+  const s = await setup();
+  const p = await s.ctx.newPage(); const res = await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  const R = Object.getPrototypeOf(res.request()); const o = R.redirectedFrom;
+  try { R.redirectedFrom = () => { throw new Error('x'); }; await p.goto(BASE + '/other'); await sleep(500); }
+  finally { R.redirectedFrom = o; }
+  assert.ok(!s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id));
+  await s.done();
+});
+
+test('events: an event URL that cannot be parsed is dropped when block rules exist (fail closed)', async () => {
+  const s = await setup({ block: ['/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/form'); const id = s.att.tabIdOf(p);
+  await p.evaluate(async () => { await fetch('/ok').catch(() => {}); await fetch('https://a.test:99999/login').catch(() => {}); });
+  await until(() => s.v.eventsOf(id).some(e => e.type === 'fetch-end' && /\/ok$/.test(e.u)), 5000, 'control fetch');
+  await sleep(500);
+  assert.ok(!s.v.text().includes('99999'), 'unparseable URL not streamed');
+  await s.done();
+});
+
 test('blocked: an iframe whose visibility cannot be read must paint before frames resume (fail closed)', async () => {
   const s = await setup({ block: [BASE + '/login'] });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/host'); const id = s.att.tabIdOf(p);
@@ -391,8 +422,10 @@ test('blocked: an iframe whose visibility cannot be read must paint before frame
     const blocked = s.v.msgs.length;
     await p.evaluate(() => { document.getElementById('f').src = '/login'; });
     await until(() => s.v.msgs.slice(blocked).some(m => m.type === 'blocked' && m.tabId === id), 5000, 'iframe block');
+    await until(() => p.frames().some(f => f !== p.mainFrame() && f.url().endsWith('/login')), 5000, 'iframe on /login');
+    const held = s.v.msgs.length;
     await p.evaluate(() => { document.getElementById('f').src = '/ok'; });
-    await until(() => s.v.msgs.slice(blocked).some(m => m.type === 'tab' && m.tab.tabId === id), 5000, 'unblock');
+    await until(() => s.v.msgs.slice(held).some(m => m.type === 'tab' && m.tab.tabId === id), 5000, 'unblock');
     const n0 = s.v.frames.get(id) || 0;
     await until(() => (s.v.frames.get(id) || 0) > n0, 10000, 'frames resume');
     assert.ok(probed > 0, 'the iframe had to paint before frames resumed');
@@ -405,17 +438,25 @@ for (const [name, patch] of [
   ['whether a request is a navigation', R => { const o = R.isNavigationRequest; R.isNavigationRequest = () => { throw new Error('x'); }; return () => { R.isNavigationRequest = o; }; }],
   ['a redirect chain', R => { const o = R.redirectedFrom; R.redirectedFrom = () => { throw new Error('x'); }; return () => { R.redirectedFrom = o; }; }],
 ]) test(`blocked: a tab is held back when ${name} cannot be read (fail closed)`, async () => {
-  const s = await setup({ block: [BASE + '/login', '/slow-login'] });
+  const s = await setup({ block: [BASE + '/login', '/slow-login', '/sso-redirect'] });
   const p = await s.ctx.newPage(); const res = await p.goto(BASE + '/host'); const id = s.att.tabIdOf(p);
   await until(() => s.v.frames.get(id) > 0, 8000, 'host frames');
   const undo = patch(Object.getPrototypeOf(res.request()), Object.getPrototypeOf(p.mainFrame()), p);
   try {
     const n = s.v.msgs.length;
     if (name === 'a frame URL') await p.evaluate(() => { document.getElementById('f').src = '/other'; });
-    else p.goto(BASE + (name === 'a redirect chain' ? '/slow-ok' : '/slow-login')).catch(() => {});
-    // /slow-* answer after 2.5 s: the hold must come from the request, before anything commits
+    else p.goto(BASE + (name === 'a redirect chain' ? '/sso-redirect' : '/slow-login')).catch(() => {});
+    // /slow-login answers after 2.5 s, /slow-ok after 2 s: the hold must come from the request, before anything commits
     await until(() => s.v.msgs.slice(n).some(m => m.type === 'blocked' && m.tabId === id), 2000, 'held back');
+    if (name === 'a redirect chain') { // the allowed page commits: the hold must still end, not strand the tab
+      const b = s.v.msgs.length; await p.waitForURL('**/slow-ok', { timeout: 8000 });
+      await until(() => s.v.msgs.slice(b).some(m => m.type === 'tab' && m.tab.tabId === id), 12000, 'released');
+    }
   } finally { undo(); }
+  if (name === 'a frame URL') { // once readable again, the tab is shown again without any navigation
+    const b = s.v.msgs.length;
+    await until(() => s.v.msgs.slice(b).some(m => m.type === 'tab' && m.tab.tabId === id), 5000, 'recovered');
+  }
   await s.done();
 });
 

@@ -162,7 +162,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     let b = rec.pending.size > 0;
     for (const r of rec.pending) { const f = frameOf(r); if (f) rec.dirty.add(f); }
     for (const f of rec.page.frames()) {
-      let hit; try { hit = isBlocked(f.url()); } catch { hit = isBlocked.size > 0; } // unreadable URL: blocked when rules exist
+      let hit; try { hit = isBlocked(f.url()); } catch { hit = isBlocked.size > 0; if (hit) recheck(rec); } // unreadable: blocked while rules exist
       if (hit) { rec.dirty.add(f); b = true; }
     }
     return b;
@@ -186,6 +186,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   };
   // Unblock only once nothing blocked is committed or pending: a navigation away from a login page lifts the block
   // when the new document commits, not when its request starts.
+  // A block from an unreadable frame URL is checked again shortly: nothing else would lift it on an idle page.
+  const recheck = rec => {
+    if (rec.recheck || detached || rec.closed) return;
+    rec.recheck = setTimeout(() => { rec.timers.delete(rec.recheck); rec.recheck = null; recompute(rec); }, 1000);
+    rec.recheck.unref?.(); rec.timers.add(rec.recheck);
+  };
   const recompute = rec => { if (detached || rec.closed) return; const b = framesBlocked(rec); if (b !== rec.blocked) setBlocked(rec, b); };
 
   // The only place a screencast starts. After a block, the compositor can still hold the blocked document: the
@@ -273,7 +279,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     let frameUrl; try { frameUrl = src.frame.url(); } catch { return; } // unknown frame URL: cannot check blocks, drop it
     if (rec.blocked || isBlocked(frameUrl)) return;
     for (const k of URL_KEYS) if (evt[k]) {
-      let abs = evt[k]; try { abs = new URL(evt[k], frameUrl).href; } catch {}
+      let abs; try { abs = new URL(evt[k], frameUrl).href; } catch { if (isBlocked.size) return; abs = evt[k]; } // unparseable: rules cannot be checked
       if (isBlocked(abs)) return; evt[k] = clean(abs).slice(0, 300);
     }
     if ('value' in evt && !values) { delete evt.value; evt.masked = true; }
@@ -309,7 +315,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const release = r => { if (drop(r)) recompute(rec); };
     // A redirect from a held request is held too, until it ends the same way (a blocked login redirecting to a slow
     // allowed page stays held until that page commits).
-    const heldBefore = r => { try { for (let p = r.redirectedFrom(); p; p = p.redirectedFrom()) if (rec.pending.has(p)) return true; } catch { return true; } return false; }; // unknown chain: hold it
+    const heldBefore = r => { try { for (let p = r.redirectedFrom(); p; p = p.redirectedFrom()) if (rec.pending.has(p)) return true; } catch { return isBlocked.size > 0; } return false; }; // unknown chain: hold it while rules exist
     on('request', r => { if (isNavFrame(r, page) && (isBlocked(r.url()) || heldBefore(r))) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); } });
     on('requestfinished', r => {
       if (!rec.pending.has(r)) return;
@@ -340,7 +346,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     on('popup', p => { const pr = tabOf(p); if (pr) emitNode(rec, 'popup', { opened: pr.tabId }); });
     on('close', () => { emitNode(rec, 'close'); dispose(rec); });
     // Frames already loaded when the context was attached get the tap now: attach() resolves only after this.
-    const open = page.frames().filter(f => !isBlocked(f.url()));
+    const open = page.frames().filter(f => { try { return !isBlocked(f.url()); } catch { return false; } });
     await Promise.race([Promise.all(open.map(f => f.evaluate(TAP_LATE).catch(() => false))), sleep(2000)]); // a dialog stalls evaluate
     pubMeta(rec, true);
     for (const d of [400, 1500]) later(d, ensure); // initial document of popups
