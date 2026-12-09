@@ -126,7 +126,12 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.equal(cleanUrl('https://a.test:99999\\users\\alice@example.test'), 'https://a.test:99999\\users\\alice@example.test', 'special scheme: \\ ends the authority');
   const thrower = blockMatcher([u => new URL(u).pathname.startsWith('/login')]);
   assert.equal(thrower('https://a.test]'), true, 'a throwing rule fails closed');
-  assert.equal(thrower('https://a.test]', false), false, 'unless told otherwise');
+  assert.equal(thrower.lenient('https://a.test]'), false, 'lenient (internal) does not count it');
+  assert.deepEqual(['https://a.test]', 'https://a.test/login'].filter(thrower), ['https://a.test]', 'https://a.test/login'], 'unary: safe in filter');
+  assert.ok(!cleanUrl('blob:https:///u:p@a.test:99999/id').includes('p@'), 'special scheme: extra slashes');
+  assert.ok(!cleanUrl('blob:blob:https://alice:secret@a.test/id').includes('secret'), 'nested blob:');
+  const deep = 'blob:'.repeat(20000) + 'https://a.test/x?q=1'; const t0 = Date.now();
+  assert.ok(cleanUrl(deep).endsWith('https://a.test/x?…') && Date.now() - t0 < 1000, 'nested blob: is linear');
   assert.ok(!cleanUrl('https://a.test:99999/x#tok=1?a').includes('tok'), 'unparseable URL: fragment before query');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');

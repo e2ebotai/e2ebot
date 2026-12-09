@@ -33,12 +33,16 @@ export function blockMatcher(rules = []) {
     } catch {}
     return u => u.toLowerCase().startsWith(lp);
   }).filter(Boolean);
-  // A rule that throws counts as a match (fail closed), unless onThrow says otherwise.
-  return (u, onThrow = true) => {
+  // A rule that throws counts as a match (fail closed); lenient() (internal) does not count it.
+  const test = (u, onThrow) => {
     if (!u || !fns.length) return false;
     const n = normUrl(u);
     return fns.some(f => { try { return !!f(n); } catch { return onThrow; } });
   };
+  const match = u => test(u, true);
+  match.lenient = u => test(u, false);
+  match.size = fns.length;
+  return match;
 }
 
 // Schemes whose path is kept; any other scheme (data:, javascript:, mailto:, tel:...) loses everything after the colon.
@@ -49,14 +53,16 @@ const PATH_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:', 'file:',
  */
 export function cleanUrl(u, fullUrls = false) {
   if (typeof u !== 'string' || !u) return u;
-  if (/^blob:/i.test(u)) { // blob:https://host/id: the inner URL carries the origin (and maybe credentials)
-    const inner = u.slice(5); let abs = /^[a-z][a-z0-9+.-]*:\/\//i.test(inner); // malformed inner URLs too: the fallback cleans them
+  const wrap = /^(?:blob:)+/i.exec(u)?.[0];
+  if (wrap) { // blob:https://host/id: the inner URL carries the origin (and maybe credentials)
+    const inner = u.slice(wrap.length); let abs = /^[a-z][a-z0-9+.-]*:\/\//i.test(inner); // malformed inner URLs too: the fallback cleans them
     if (!abs) try { abs = !!new URL(inner); } catch {}
-    if (abs) return 'blob:' + cleanUrl(inner, fullUrls);
+    if (abs) return wrap + cleanUrl(inner, fullUrls);
   }
   let x; try { x = new URL(u); } catch { // unparseable: credentials up to the last '@' of the authority, then query/fragment
     // Special schemes end the authority at '\' too (as browsers do); other schemes keep it in the userinfo.
-    u = /^(?:https?|wss?|ftp|file):/i.test(u) ? u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#\\]*@/i, '$1') : u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
+    // Special schemes also skip any run of slashes after the colon ("https:///u:p@h"), as browsers do.
+    u = /^(?:https?|wss?|ftp|file):/i.test(u) ? u.replace(/^([a-z][a-z0-9+.-]*:[/\\]*)[^/?#\\]*@/i, '$1') : u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
     if (fullUrls) return u;
     const i = u.indexOf('#'); const h = i < 0 ? '' : u.slice(i);
     return (i < 0 ? u : u.slice(0, i)).replace(/\?.*$/s, '?…') + (/=|%3d/i.test(h) ? '#…' : h);
@@ -106,13 +112,19 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const tail = /[)\]}>"'.,;:!?]*$/.exec(m)[0]; const u = m.slice(0, m.length - tail.length) || m; // "(https://x.test/a)."
     // Every candidate from the raw token down to the stripped one ("(https://a.test/reset.)" may mean ".../reset."),
     // plus the inner URL of a blob:; only the parseable ones when there are any (a throwing rule counts as a block).
-    // A long punctuation run only checks the two ends (each candidate costs a URL parse).
-    const all = [];
-    const add = s => { for (;;) { all.push(s); if (!/^blob:/i.test(s)) break; s = s.slice(5); } }; // every blob: wrapper level
-    if (m.length - u.length > 16) { add(m); add(u); } else for (let s = m; ; s = s.slice(0, -1)) { add(s); if (s.length <= u.length) break; }
-    const ok = all.filter(s => { try { return !!new URL(s); } catch { return false; } });
-    // Parseable candidates fail closed; malformed ones still count when a rule matches them without throwing.
-    const hit = ok.length ? ok.some(x => isBlocked(x)) || all.some(x => !ok.includes(x) && isBlocked(x, false)) : all.some(x => isBlocked(x));
+    // Each candidate costs a URL parse: past a small budget (long punctuation run, many blob: wrappers) the token is
+    // hidden whenever there are block rules.
+    const over = m.length - u.length > 16 || /^(?:blob:){4}/i.test(m);
+    let hit = false;
+    if (over) hit = isBlocked.size > 0;
+    else if (isBlocked.size) {
+      const all = [];
+      const add = s => { for (;;) { all.push(s); if (!/^blob:/i.test(s)) break; s = s.slice(5); } }; // every blob: wrapper level
+      for (let s = m; ; s = s.slice(0, -1)) { add(s); if (s.length <= u.length) break; }
+      const ok = all.filter(s => { try { return !!new URL(s); } catch { return false; } });
+      // Parseable candidates fail closed; malformed ones still count when a rule matches them without throwing.
+      hit = ok.length ? ok.some(x => isBlocked(x)) || all.some(x => !ok.includes(x) && isBlocked.lenient(x)) : all.some(x => isBlocked(x));
+    }
     return (hit ? '[blocked]' : clean(u)) + (u === m ? '' : tail);
   }));
   let st = contexts.get(ctx);
@@ -175,8 +187,11 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // screencast starts only once the current document has painted (two animation frames, confirmed), and frames
   // captured before that confirmation are dropped (rec.since, wall clock in ms, the screencast's own clock).
   // Both settle on their own after 5 s (setTimeout), so a probe stuck on a stubbed or stalled rAF is not reused forever.
-  const PAINTED = 'new Promise((r, j) => { setTimeout(j, 5000); requestAnimationFrame(() => requestAnimationFrame(() => r([devicePixelRatio, Date.now()]))); })';
-  const RAF2 = 'new Promise((r, j) => { setTimeout(j, 5000); requestAnimationFrame(() => requestAnimationFrame(() => r(true))); })'; // iframes: no clock read
+  // On timeout they resolve null (not reject): the isolated world stays valid and is reused.
+  const probeJs = result => `new Promise(r => { let a; const t = setTimeout(() => { cancelAnimationFrame(a); r(null); }, 5000);
+    a = requestAnimationFrame(() => { a = requestAnimationFrame(() => { clearTimeout(t); r(${result}); }); }); })`;
+  const PAINTED = probeJs('[devicePixelRatio, Date.now()]');
+  const RAF2 = probeJs('true'); // iframes: no clock read
   // Main-frame evaluation in an isolated world: page scripts and page.clock (fake Date and rAF) cannot touch it.
   // One world per document (loaderId), reused across retries.
   const isolated = async (rec, cdp, expression) => {
@@ -222,7 +237,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           // Iframes paint on their own: a visible one the block touched (it left a blocked page) must paint too.
           const kids = [...rec.dirty].filter(f => f !== rec.page.mainFrame() && !f.isDetached());
           const ok = await Promise.all(kids.map(async f => !(await shown(f))
-            || Promise.race([probe(rec, f, () => f.evaluate(RAF2)).then(() => true, () => false), sleep(1500).then(() => false)])));
+            || Promise.race([probe(rec, f, () => f.evaluate(RAF2)).then(v => v === true, () => false), sleep(1500).then(() => false)])));
           if (ok.includes(false)) { await sleep(i < 40 ? 200 : 2000); continue; }
           since = Date.now() + skew;
         }
