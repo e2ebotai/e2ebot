@@ -439,6 +439,7 @@ test('blocked at attach: the header shows the origin only when only an iframe is
   assert.equal(first(att.tabIdOf(p1)).url, BASE + '/…', 'iframe-only block at attach: origin only');
   assert.equal(first(att.tabIdOf(p2)).url, BASE + '/…', 'a rule that stopped matching: origin only');
   assert.ok(!JSON.stringify(v.msgs.filter(m => m.type === 'blocked')).match(/SECRET|host|titled/));
+  for (const p of [p1, p2]) assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.tabId === att.tabIdOf(p) && m.tab.status === 'open' && v.msgs.indexOf(m) < v.msgs.indexOf(first(att.tabIdOf(p)))), 'never shown open before its block');
   await att.detach(); await ctx.close(); await live.close();
 });
 
