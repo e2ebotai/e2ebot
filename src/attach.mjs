@@ -58,6 +58,7 @@ export function cleanUrl(u, fullUrls = false) {
     const inner = u.slice(wrap.length); let abs = /^[a-z][a-z0-9+.-]*:\/\//i.test(inner); // malformed inner URLs too: the fallback cleans them
     if (!abs) try { abs = !!new URL(inner); } catch {}
     if (abs) return wrap + cleanUrl(inner, fullUrls);
+    if (wrap.length > 5) return wrap.slice(5) + cleanUrl('blob:' + inner, fullUrls); // blob:blob://u:p@h: the last blob: owns the authority
   }
   let x; try { x = new URL(u); } catch { // unparseable: credentials up to the last '@' of the authority, then query/fragment
     // Special schemes end the authority at '\' too (as browsers do); other schemes keep it in the userinfo.
