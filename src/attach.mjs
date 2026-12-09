@@ -58,7 +58,8 @@ export function blockMatcher(rules = []) {
   const match = u => test(u, true);
   match.lenient = u => test(u, false);
   match.size = fns.length;
-  // Header text for a blocked http(s) or blob: URL (see originView); '' when it is not blocked, neither of those or unparseable.
+  // Header text for a blocked http(s) or blob: URL (see originView); '' when it is not blocked, neither of those (a blob: URL with an
+  // opaque origin included) or unparseable.
   match.view = u => {
     if (!u || !fns.length) return '';
     const n = normUrl(u); const x = httpUrl(n); if (!x) return '';
@@ -192,7 +193,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   };
   // Header URL of a blocked tab. When its main frame is going to (a pending navigation, newest first, through its
   // redirect chain) or showing a blocked URL: isBlocked.view() of it (origin and rule only), else its origin (a rule
-  // that no longer matches); '' for a URL that is neither http(s) nor blob:. Otherwise (only an iframe is blocked, a URL cannot be read): null, the
+  // that no longer matches); '' for a URL that is neither http(s) nor blob: with an http(s) origin. Otherwise (only an iframe is blocked, a URL cannot be read): null, the
   // URL shown before the block, or the origin for a tab blocked since attach. Never a URL read from the page itself.
   const blockedAt = rec => {
     try {

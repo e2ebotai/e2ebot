@@ -258,6 +258,9 @@ test('blockMatcher.view: origin plus the matching rule, never the page path, que
   assert.equal(m.view('https://b.test/secret-482913'), 'https://b.test/…', 'a RegExp rule shows the origin only');
   assert.equal(m.view('https://c.test/other/482913'), 'https://c.test/…', 'a throwing rule shows the origin only');
   assert.equal(m.view('javascript:alert(1)'), '');
+  assert.equal(blockMatcher([/^blob:/]).view('blob:https://a.test/0b1c-SECRET'), 'https://a.test/…', 'a blob: URL shows its creator origin');
+  assert.equal(blockMatcher(['blob:']).view('blob:https://a.test/0b1c-SECRET'), 'blob:…', 'a URL-prefix rule shows the rule itself');
+  assert.equal(blockMatcher([/^blob:/]).view('blob:null/0b1c'), '', 'an opaque blob: origin shows nothing');
   assert.equal(m.view('not a url'), '');
   assert.equal(blockMatcher([]).view('https://a.test/x'), '');
 });
