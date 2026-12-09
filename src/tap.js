@@ -69,7 +69,9 @@
   const abs = u => { try { return new URL(u, document.baseURI).href; } catch { return str(u); } };
   const of = window.fetch;
   if (of) window.fetch = function (i, init) {
-    let u = ''; try { u = abs(i && i.url || i); } catch {} emit('fetch-start', { u });
+    let u = ''; try { u = abs(i && i.url || i); } catch {}
+    if (!u) return of.apply(this, arguments); // URL unknown: it cannot be checked against block rules, so no event
+    emit('fetch-start', { u });
     return of.apply(this, arguments).then(r => { emit('fetch-end', { u, status: r.status }); return r; }, e => { emit('fetch-end', { u, error: str(e).slice(0, 100) }); throw e; });
   };
   const xo = XMLHttpRequest.prototype.open; const xhrEnd = new WeakMap(); // one loadend listener per XHR, even if reopened

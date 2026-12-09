@@ -96,7 +96,7 @@ function sanitize(evt) {
   return o.type ? o : null;
 }
 
-const isNavFrame = (r, page) => { try { return r.isNavigationRequest() && r.frame().page() === page; } catch { return false; } };
+const isNavFrame = (r, page) => { try { return r.isNavigationRequest() && r.frame().page() === page; } catch { return true; } }; // unknown: may be, hold it
 const frameOf = r => { try { return r.frame(); } catch { return null; } };
 
 /**
@@ -161,7 +161,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   const framesBlocked = rec => {
     let b = rec.pending.size > 0;
     for (const r of rec.pending) { const f = frameOf(r); if (f) rec.dirty.add(f); }
-    for (const f of rec.page.frames()) if (isBlocked(f.url())) { rec.dirty.add(f); b = true; }
+    for (const f of rec.page.frames()) {
+      let hit; try { hit = isBlocked(f.url()); } catch { hit = isBlocked.size > 0; } // unreadable URL: blocked when rules exist
+      if (hit) { rec.dirty.add(f); b = true; }
+    }
     return b;
   };
   const visible = rec => !detached && !rec.closed && !rec.blocked && !framesBlocked(rec);
@@ -215,7 +218,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!p) { p = start().finally(() => { if (rec.probes.get(key) === p) rec.probes.delete(key); }); p.catch(() => {}); rec.probes.set(key, p); }
     return p;
   };
-  const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return false; } };
+  const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return true; } }; // unknown: assume shown, it must paint
   async function cast(rec) {
     const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
     rec.casting = true; rec.castDead = null;
@@ -306,7 +309,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const release = r => { if (drop(r)) recompute(rec); };
     // A redirect from a held request is held too, until it ends the same way (a blocked login redirecting to a slow
     // allowed page stays held until that page commits).
-    const heldBefore = r => { try { for (let p = r.redirectedFrom(); p; p = p.redirectedFrom()) if (rec.pending.has(p)) return true; } catch {} return false; };
+    const heldBefore = r => { try { for (let p = r.redirectedFrom(); p; p = p.redirectedFrom()) if (rec.pending.has(p)) return true; } catch { return true; } return false; }; // unknown chain: hold it
     on('request', r => { if (isNavFrame(r, page) && (isBlocked(r.url()) || heldBefore(r))) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); } });
     on('requestfinished', r => {
       if (!rec.pending.has(r)) return;

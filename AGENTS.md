@@ -29,11 +29,12 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
   (`/login` also matches `/login-help`; use `/login/` for the subtree only). While a tab's request for a blocked URL is pending, or the tab is
-  on a blocked URL, nothing of it is streamed; its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
+  on a blocked URL, nothing new of it is streamed (a viewer joining then still gets what was sent before); its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
   basis, so block the whole login host when you can.
 - What reaches the stream: screencast frames (what the page shows, typed text included, whatever `--values` says), and
   the events and tab data that also go to the log file: URLs (credentials removed; query strings and fragments
-  containing `=` removed unless `--full-urls`, so a bare `#token` stays), and console and error text **as is**
+  containing `=` or `%3D` and everything after the colon of `data:`, `javascript:`, `mailto:`… URLs removed unless `--full-urls`; a bare `#token`
+  stays), and console and error text **as is**
   (first 200 characters). Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns
   `--values` on for its own pages.
   Check the environment too: an inherited `E2E_BOT_VALUES=1`, `E2E_BOT_FULL_URLS=1` or `E2E_BOT_BLOCK` applies.
@@ -44,14 +45,15 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
   Its line `[e2e.bot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
 - To see what happened without looking at the video (frames are not logged), set `E2E_BOT_LOG` to a **new file per run** (it appends, and tab ids
   restart at `tab1` each run). One JSON object per line:
-  - `{"type":"tab","tab":{"tabId","url","title","status":"open"}}` (a new tab, or a change of its URL or title)
+  - `{"type":"tab","tab":{"tabId","url","title","status":"open"}}` (a new tab, a change of its URL or title, or the tab shown
+    again after a block; may repeat)
   - `{"type":"event","tabId","ev":{"type",…}}`. Page events: `click`, `console.log`/`console.error`/…, `error`,
     `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
     `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
     `node:popup`, `node:close`.
   - `{"type":"blocked","tabId"}` and `{"type":"closed","tabId"}`
   Filter it with `grep`/`jq` (for example
-  `jq -c 'select(.type == "event" and (.ev.type == "error" or (.ev.type | startswith("node:http"))))'`)
+  `jq -c 'select(.type == "event" and (.ev.type == "error" or (.ev.type | tostring | startswith("node:http"))))'`)
   instead of reading it whole. Warnings about the log file (not writable, falling behind) go to stderr.
 
 **Exit codes**: `0` done; `1` the script or the runner failed (stack on stderr); `2` bad usage (message on stderr;

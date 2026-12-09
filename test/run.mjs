@@ -352,16 +352,70 @@ test('events: a frame whose URL cannot be read is dropped (fail closed)', async 
 
 test('field values: a field whose style or labels cannot be read is masked (fail closed)', async () => {
   const s = await setup({ values: true });
-  const p = await s.ctx.newPage(); await p.goto(BASE + '/form'); await sleep(300);
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/form'); const id = s.att.tabIdOf(p); await sleep(300);
   await p.fill('#t', 'plain-VALUE-0');
-  await p.evaluate(() => { window.getComputedStyle = () => { throw new Error('x'); }; });
+  await p.evaluate(() => { window.__gcs = window.getComputedStyle; window.getComputedStyle = () => { throw new Error('x'); }; });
   await p.fill('#u1', 'style-VALUE-1');
-  await p.evaluate(() => { Object.defineProperty(HTMLInputElement.prototype, 'labels', { get() { throw new Error('x'); } }); });
+  await p.evaluate(() => { window.getComputedStyle = window.__gcs; Object.defineProperty(HTMLInputElement.prototype, 'labels', { get() { throw new Error('x'); } }); });
   await p.fill('#u2', 'label-VALUE-2');
-  await sleep(500); const t = s.v.text();
-  assert.ok(t.includes('plain-VALUE-0'), 'control value streamed with values on');
-  assert.ok(!t.includes('style-VALUE-1'), 'style unreadable: masked');
-  assert.ok(!t.includes('label-VALUE-2'), 'labels unreadable: masked');
+  await until(() => ['t', 'u1', 'u2'].every(f => s.v.eventsOf(id).some(e => e.type === 'input' && e.id === f)), 5000, 'input events');
+  const ev = f => s.v.eventsOf(id).filter(e => e.type === 'input' && e.id === f);
+  assert.ok(ev('t').some(e => e.value === 'plain-VALUE-0'), 'control value streamed with values on');
+  for (const f of ['u1', 'u2']) assert.ok(ev(f).every(e => e.masked === true && !('value' in e)), f + ' masked');
+  assert.ok(!s.v.text().includes('VALUE-1') && !s.v.text().includes('VALUE-2'));
+  await s.done();
+});
+
+test('events: a fetch whose URL cannot be read is not streamed (fail closed)', async () => {
+  const s = await setup();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/form'); const id = s.att.tabIdOf(p);
+  await p.evaluate(async () => {
+    await fetch('/ok').catch(() => {});
+    await fetch({ get url() { throw new Error('x'); }, toString() { return '/ok'; } }).catch(() => {});
+  });
+  await until(() => s.v.eventsOf(id).some(e => e.type === 'fetch-end'), 5000, 'control fetch');
+  await sleep(500);
+  const f = s.v.eventsOf(id).filter(e => e.type.startsWith('fetch-'));
+  assert.ok(f.length > 0 && f.every(e => e.u), 'every fetch event has a checked URL: ' + JSON.stringify(f));
+  await s.done();
+});
+
+test('blocked: an iframe whose visibility cannot be read must paint before frames resume (fail closed)', async () => {
+  const s = await setup({ block: [BASE + '/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/host'); const id = s.att.tabIdOf(p);
+  await until(() => s.v.frames.get(id) > 0, 8000, 'host frames');
+  const F = Object.getPrototypeOf(p.mainFrame()); const fe = F.frameElement, ev = F.evaluate; let probed = 0;
+  try {
+    F.frameElement = async function () { throw new Error('x'); };
+    F.evaluate = function (...a) { if (this !== p.mainFrame()) probed++; return ev.apply(this, a); };
+    const blocked = s.v.msgs.length;
+    await p.evaluate(() => { document.getElementById('f').src = '/login'; });
+    await until(() => s.v.msgs.slice(blocked).some(m => m.type === 'blocked' && m.tabId === id), 5000, 'iframe block');
+    await p.evaluate(() => { document.getElementById('f').src = '/ok'; });
+    await until(() => s.v.msgs.slice(blocked).some(m => m.type === 'tab' && m.tab.tabId === id), 5000, 'unblock');
+    const n0 = s.v.frames.get(id) || 0;
+    await until(() => (s.v.frames.get(id) || 0) > n0, 10000, 'frames resume');
+    assert.ok(probed > 0, 'the iframe had to paint before frames resumed');
+  } finally { F.frameElement = fe; F.evaluate = ev; }
+  await s.done();
+});
+
+for (const [name, patch] of [
+  ['a frame URL', (R, F, p) => { const o = F.url; F.url = function () { if (this !== p.mainFrame()) throw new Error('x'); return o.call(this); }; return () => { F.url = o; }; }],
+  ['whether a request is a navigation', R => { const o = R.isNavigationRequest; R.isNavigationRequest = () => { throw new Error('x'); }; return () => { R.isNavigationRequest = o; }; }],
+  ['a redirect chain', R => { const o = R.redirectedFrom; R.redirectedFrom = () => { throw new Error('x'); }; return () => { R.redirectedFrom = o; }; }],
+]) test(`blocked: a tab is held back when ${name} cannot be read (fail closed)`, async () => {
+  const s = await setup({ block: [BASE + '/login', '/slow-login'] });
+  const p = await s.ctx.newPage(); const res = await p.goto(BASE + '/host'); const id = s.att.tabIdOf(p);
+  await until(() => s.v.frames.get(id) > 0, 8000, 'host frames');
+  const undo = patch(Object.getPrototypeOf(res.request()), Object.getPrototypeOf(p.mainFrame()), p);
+  try {
+    const n = s.v.msgs.length;
+    if (name === 'a frame URL') await p.evaluate(() => { document.getElementById('f').src = '/other'; });
+    else p.goto(BASE + (name === 'a redirect chain' ? '/slow-ok' : '/slow-login')).catch(() => {});
+    // /slow-* answer after 2.5 s: the hold must come from the request, before anything commits
+    await until(() => s.v.msgs.slice(n).some(m => m.type === 'blocked' && m.tabId === id), 2000, 'held back');
+  } finally { undo(); }
   await s.done();
 });
 
