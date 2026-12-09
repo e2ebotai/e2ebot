@@ -1,7 +1,6 @@
 {
   "name": "e2e.bot",
   "version": "0.1.0",
-  "private": true,
   "description": "Watch headless Playwright/Chromium tabs live in your browser at https://e2e.bot",
   "keywords": [
     "playwright",
