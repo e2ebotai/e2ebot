@@ -31,6 +31,7 @@ const PAGES = {
 <input id=pinc name=pinCode><input id=ph placeholder="Access token">
 <label for=lab>Access token</label><input id=lab><span id=lbl3>${'help '.repeat(120)}</span><span id=lbl4>Access token</span><input id=al2 aria-labelledby="lbl3 lbl4"><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
   '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x or about:blank?sid=t-SECRET-9 (" + location.origin + "/secret-login). blob:" + location.origin + "/secret-login/z"</script>',
+  '/login-host': html('<h1>login host</h1><iframe id=f src="/login"></iframe>'),
   '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
@@ -465,6 +466,21 @@ test('blocked at attach: the header shows the origin only when only an iframe is
   assert.equal(first(att.tabIdOf(p2)).url, BASE + '/…', 'a rule that stopped matching: origin only');
   assert.ok(!JSON.stringify(v.msgs.filter(m => m.type === 'blocked')).match(/SECRET|host|titled/));
   for (const p of [p1, p2]) assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.tabId === att.tabIdOf(p) && m.tab.status === 'open' && v.msgs.indexOf(m) < v.msgs.indexOf(first(att.tabIdOf(p)))), 'never shown open before its block');
+  await att.detach(); await ctx.close(); await live.close();
+});
+
+test('blocked at attach: the origin fallback follows the tab to another origin', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
+  const att = await attachLive(ctx, { live, block: ['/login'] }); const id = att.tabIdOf(p);
+  const last = () => v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).at(-1)?.url;
+  await until(() => last() === BASE + '/login', 3000, 'blocked at attach');
+  const other = BASE.replace('127.0.0.1', 'localhost'); // another origin, same server
+  await p.goto(other + '/login-host'); await p.frameLocator('#f').locator('h1').waitFor();
+  await until(() => last() === other + '/login…', 3000, 'header on the new origin');
+  await p.evaluate(() => history.pushState({}, '', '/account')); // only the iframe is blocked now
+  await until(() => last() !== other + '/login…', 3000, 'header refreshed');
+  assert.equal(last(), other + '/…', 'the current origin, not the one at attach');
   await att.detach(); await ctx.close(); await live.close();
 });
 

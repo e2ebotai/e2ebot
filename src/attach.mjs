@@ -194,17 +194,18 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // Header URL of a blocked tab. When its main frame is going to (a pending navigation, newest first, through its
   // redirect chain) or showing a blocked URL: isBlocked.view() of it (origin and rule only), else its origin (a rule
   // that no longer matches); '' for a URL that is neither http(s) nor blob: with an http(s) origin. Otherwise (only an iframe is blocked, a URL cannot be read): null, the
-  // URL shown before the block, or the origin for a tab blocked since attach. Never a URL read from the page itself.
+  // URL shown before the block, or the current origin for a tab blocked since attach. Never a path read from the page.
   const blockedAt = rec => {
+    let u = '';
     try {
       const main = rec.page.mainFrame();
       for (const r of [...rec.pending].reverse()) {
         if (frameOf(r) !== main) continue;
         try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return isBlocked.view(x.url()) || originOf(x.url()); } catch {}
       }
-      const u = main.url(); if (isBlocked(u)) return isBlocked.view(u) || originOf(u);
+      u = main.url(); if (isBlocked(u)) return isBlocked.view(u) || originOf(u);
     } catch {}
-    return rec.attachOrigin ?? null;
+    return rec.blockedSinceAttach ? originOf(u) : null;
   };
   const visible = rec => !detached && !rec.closed && !rec.blocked && !framesBlocked(rec);
   // Title (and URL) are read asynchronously: publish them only if no block/unblock and no navigation happened meanwhile.
@@ -219,7 +220,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // Every block/unblock bumps rec.epoch: a capture (screencast frame, screenshot, title) started under an older
   // epoch is dropped. The screencast is stopped while blocked and restarted only once the new document has painted.
   const setBlocked = (rec, b) => {
-    if (!b) rec.attachOrigin = undefined;
+    if (!b) rec.blockedSinceAttach = false;
     let url; if (!b) try { url = clean(rec.page.url()); } catch {} // unblock: the header leaves the blocked URL at once
     rec.blocked = b; rec.epoch++; live.block(rec.tabId, b, b ? blockedAt(rec) : url);
     if (b) { rec.hadBlock = true; rec.cdp?.send('Page.stopScreencast').catch(() => {}); }
@@ -349,7 +350,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
 
     rec.blocked = rec.hadBlock = framesBlocked(rec); // also records the blocked frames in rec.dirty
     // Blocked at attach: nothing of it was streamed yet, so until it is first shown its header falls back to its origin.
-    if (rec.blocked) { let u = ''; try { u = page.url(); } catch {} rec.attachOrigin = originOf(u); live.block(tabId, true, blockedAt(rec)); }
+    if (rec.blocked) { rec.blockedSinceAttach = true; live.block(tabId, true, blockedAt(rec)); }
     else live.update(tabId, { url: clean(page.url()) });
 
     // A blocked navigation request holds the tab back until it fails, or until its frame commits that URL (a
