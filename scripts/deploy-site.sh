@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Deploys site/ (the dashboard served at https://e2e.bot) to Cloudflare Pages.
-# Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in the environment (a token scoped to Pages edit only;
-# never commit it). Optional: CF_PAGES_PROJECT (default e2e-bot), CF_PAGES_BRANCH (default main).
+# Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (a token scoped to Pages edit only; never commit it). When unset,
+# they are read from .secrets/cloudflare-token and .secrets/cloudflare-account-id (gitignored, mode 600); the
+# environment wins. Optional: CF_PAGES_PROJECT (default e2e-bot), CF_PAGES_BRANCH (default main).
 # The site is staged in a temp directory with cache-busted asset URLs; the checkout is left untouched.
 set +x
 set -euo pipefail
 WRANGLER=wrangler@4.172.0
 cd "$(dirname "$0")/.."
-[ -n "${CLOUDFLARE_API_TOKEN:-}" ] || { echo "set CLOUDFLARE_API_TOKEN" >&2; exit 1; }
-[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || { echo "set CLOUDFLARE_ACCOUNT_ID" >&2; exit 1; }
+secret() { [ -f ".secrets/$1" ] && tr -d '\n\r' < ".secrets/$1"; }
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then CLOUDFLARE_API_TOKEN=$(secret cloudflare-token || true); export CLOUDFLARE_API_TOKEN; fi
+if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then CLOUDFLARE_ACCOUNT_ID=$(secret cloudflare-account-id || true); export CLOUDFLARE_ACCOUNT_ID; fi
+[ -n "${CLOUDFLARE_API_TOKEN:-}" ] || { echo "set CLOUDFLARE_API_TOKEN (or .secrets/cloudflare-token)" >&2; exit 1; }
+[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || { echo "set CLOUDFLARE_ACCOUNT_ID (or .secrets/cloudflare-account-id)" >&2; exit 1; }
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 cp site/index.html site/dashboard.js site/dashboard.css site/_headers "$out/"
 for f in dashboard.js dashboard.css; do
