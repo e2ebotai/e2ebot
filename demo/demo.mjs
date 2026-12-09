@@ -21,7 +21,7 @@ pop.onclick=()=>window.open('/test/a?popup=1');spa.onclick=()=>history.pushState
 <p><label><input type=checkbox id=human> I am human</label></p><p><button id=go>Send</button></p></form><p id=res></p>`,
   `<script>let moves=0;addEventListener('mousemove',e=>{if(e.isTrusted)moves++});
 human.addEventListener('click',e=>{if(!e.isTrusted||moves<5){e.preventDefault();res.textContent='Bot detected: '+(e.isTrusted?'no mouse movement':'untrusted click')}else res.textContent=''});
-f.onsubmit=e=>{e.preventDefault();if(!human.checked){res.textContent='Check the box first';return}res.textContent='';const b=document.createElement('b');b.id='ok';b.textContent='Welcome, '+name.value+'!';res.append(b);document.title='Welcome'}</script>`),
+f.onsubmit=e=>{e.preventDefault();if(!human.checked){res.textContent='Check the box first';return}res.textContent='';const b=document.createElement('b');b.id='ok';b.textContent='Welcome, '+document.getElementById('name').value+'!';res.append(b);document.title='Welcome'}</script>`),
   '/test/login': page('<h1>Login</h1><input id=u type=text placeholder=user><input id=p type=password>'),
 };
 const CSPJS = `fetch('http://127.0.0.1:9998/x').then(()=>console.log('fetch ok')).catch(e=>console.log('fetch blocked',e.message));`;

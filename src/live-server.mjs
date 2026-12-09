@@ -37,8 +37,8 @@ export function parseInput(m) {
     case 'mouse':
       if (!at() || !MOUSE_ACTIONS.has(m.action)) return null;
       if (m.action !== 'move' && (!BUTTONS.has(m.button) || m.button === 'none')) return null;
-      if (m.action === 'down' && !(Number.isInteger(m.clicks) && m.clicks >= 1 && m.clicks <= 3)) return null;
-      return { kind: 'mouse', tabId: m.tabId, action: m.action, x: m.x, y: m.y, seq, button: m.button ?? 'none', clicks: m.clicks ?? 1 };
+      if (m.action !== 'move' && !(Number.isInteger(m.clicks) && m.clicks >= 1 && m.clicks <= 3)) return null;
+      return { kind: 'mouse', tabId: m.tabId, action: m.action, x: m.x, y: m.y, seq, button: m.action === 'move' ? 'none' : m.button, clicks: m.action === 'move' ? 1 : m.clicks };
     case 'wheel': {
       const d = v => typeof v === 'number' && Number.isFinite(v);
       if (!at() || !d(m.dx) || !d(m.dy)) return null;
@@ -87,7 +87,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0, inputs: 0, inputsDropped: 0 };
   // Interactive mode: a single-use claim token (in the dashboard URL fragment), exchanged on the first hello for a
   // session token that reconnects of that dashboard reuse. Tokens are compared as SHA-256 digests (constant time).
-  let claim = interactive ? token() : null; const sessions = [];
+  let claim = interactive ? token() : null, spent = null; const sessions = [];
   const handlers = new Map(); // tabId -> input handler (attach.mjs)
   const owners = new Map(); // tabId -> the socket controlling it
   const queues = new Map(); // tabId -> { q, busy }
@@ -261,7 +261,13 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     /** Registers the input handler of a tab (attach.mjs); returns the function that removes it. */
     onInput(tabId, fn) {
       handlers.set(tabId, fn);
-      return () => { if (handlers.get(tabId) === fn) { handlers.delete(tabId); const o = owners.get(tabId); if (o) release(tabId, o); } };
+      return () => {
+        if (handlers.get(tabId) !== fn) return;
+        const o = owners.get(tabId); if (o) release(tabId, o);
+        handlers.delete(tabId); queues.delete(tabId);
+        // The queue stops with the handler: release held buttons and keys here (idempotent if the queue did it too).
+        Promise.resolve().then(() => fn({ kind: 'release', tabId })).catch(() => {});
+      };
     },
     interactive,
     /** Dashboard URL carrying the single-use control claim (interactive mode), else null. */
@@ -317,11 +323,16 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       if (ws.control || ws.helloFailed) return void ws.close(1008, 'control refused');
       const v = typeof m.control === 'string' && m.control.length <= 256 ? m.control : '';
       if (claim && sameSecret(v, claim)) {
-        claim = null; const s = token(); sessions.push(digest(s)); ws.control = true;
+        spent = digest(claim); claim = null; const s = token(); sessions.push(digest(s)); ws.control = true;
         sendJson(ws, { type: 'control', on: true, session: s });
+        console.error('[e2e.bot] control link used: a dashboard now controls this run');
       } else if (v && sessions.some(h => crypto.timingSafeEqual(h, digest(v)))) {
         ws.control = true; sendJson(ws, { type: 'control', on: true });
-      } else { ws.helloFailed = true; sendJson(ws, { type: 'control', on: false }); return; }
+      } else {
+        ws.helloFailed = true; sendJson(ws, { type: 'control', on: false });
+        if (spent && v && crypto.timingSafeEqual(spent, digest(v))) console.error('[e2e.bot] the control link was presented again after it was used: if the dashboard you opened has no "Take control" buttons, someone else used it; stop the run');
+        return;
+      }
       log(JSON.stringify({ type: 'control', ts: Date.now() })); // a dashboard took control of this run
       return;
     }

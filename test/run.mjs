@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { parseInput } from '../src/live-server.mjs';
 import { createLive, attachLive, liveView, launchChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2E_BOT_OPEN = '0';
@@ -259,10 +260,13 @@ test('remote input: claim is single use; a wrong token stays read-only, a second
   sendj(bad, { type: 'take', tabId: id }); await sleep(200); assert.ok(!lastOf(bad, 'owner'), 'no control without a token');
   sendj(bad, { type: 'hello', control: claimOf(s.live) }); await until(() => bad.closeCode !== null, 3000, 'closed');
   assert.equal(bad.closeCode, 1008);
-  // Junk: binary, oversized before hello, bad JSON, bad shapes.
-  for (const junk of [Buffer.from([1, 2, 3]), 'x'.repeat(2000), '{', '[]', 'null', '{"type":"mouse","tabId":"' + id + '","x":2}']) {
-    const j = viewer(s.live.port); await j.open(); j.ws.send(junk); await sleep(100);
+  // Junk: binary and oversized before hello close the socket; bad JSON and bad shapes are dropped. The runner lives.
+  for (const [junk, closes] of [[Buffer.from([1, 2, 3]), true], ['x'.repeat(2000), true], ['{', true], ['[]', false], ['null', false], ['{"type":"mouse","tabId":"' + id + '","x":2}', false]]) {
+    const j = viewer(s.live.port); await j.open(); j.ws.send(junk); await sleep(150);
+    assert.equal(j.ws.readyState !== 1, closes, 'junk ' + String(junk).slice(0, 20)); j.ws.close();
   }
+  const n0 = s.v.frames.get(id) || 0; await p.evaluate(() => { document.body.append('more'); });
+  await until(() => (s.v.frames.get(id) || 0) > n0, 5000, 'still streaming after junk');
   // The claim works once, and gives a session token that works on other sockets.
   sendj(s.v, { type: 'hello', control: claimOf(s.live) });
   await until(() => lastOf(s.v, 'control'), 3000, 'control');
@@ -298,6 +302,65 @@ test('remote input: trusted click, key presses, Enter submits, composed text', a
   const evs = s.v.eventsOf(id).filter(e => e.type === 'node:input');
   assert.ok(evs.some(e => e.kind === 'click') && evs.some(e => e.kind === 'text'));
   assert.ok(!JSON.stringify(evs).includes('é!'), 'typed text never in events');
+  await s.done();
+});
+
+test('remote input: parseInput drops every malformed message', () => {
+  const ok = { type: 'mouse', tabId: 't', action: 'down', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq: 3 };
+  assert.ok(parseInput(ok));
+  for (const bad of [null, [], 'x', { ...ok, tabId: '' }, { ...ok, tabId: 'x'.repeat(65) }, { ...ok, x: 1.01 }, { ...ok, y: -0.1 }, { ...ok, x: NaN },
+    { ...ok, seq: 1.5 }, { ...ok, seq: -1 }, { ...ok, seq: undefined }, { ...ok, clicks: 4 }, { ...ok, action: 'up', clicks: { a: 1 } }, { ...ok, action: 'up', clicks: 1e9 },
+    { ...ok, button: 'none' }, { ...ok, action: 'drag' }, { type: 'key', tabId: 't', action: 'down', key: 'x'.repeat(33) }, { type: 'key', tabId: 't', action: 'press', key: 'a' },
+    { type: 'text', tabId: 't', text: '' }, { type: 'text', tabId: 't', text: 'x'.repeat(4097) }, { type: 'wheel', tabId: 't', x: 0, y: 0, seq: 1, dx: Infinity, dy: 0 }, { type: 'eval', tabId: 't' }])
+    assert.equal(parseInput(bad), null, JSON.stringify(bad));
+  assert.deepEqual(parseInput({ type: 'mouse', tabId: 't', action: 'move', button: 'left', clicks: 9, x: 0, y: 1, seq: 0 }), { kind: 'mouse', tabId: 't', action: 'move', x: 0, y: 1, seq: 0, button: 'none', clicks: 1 });
+  assert.equal(parseInput({ type: 'wheel', tabId: 't', x: 0, y: 0, seq: 1, dx: -1e6, dy: 1e6 }).dy, 2000);
+});
+
+test('remote input: held keys go up when control ends (release, detach); only the owner socket drives the tab', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  // Another socket of the same dashboard session is not the owner: its input is dropped.
+  const other = viewer(s.live.port); await other.open();
+  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  await until(() => other.seq.has(id), 5000, 'frame on other');
+  click(other, id, 420, 320); await sleep(400);
+  assert.equal(await p.locator('#cb').isChecked(), false, 'non-owner input dropped');
+  other.ws.close();
+  // Shift held, then released by giving the tab back: the script's own typing is not shifted.
+  await p.click('#t');
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(200);
+  sendj(s.v, { type: 'release', tabId: id }); await until(() => lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 3000);
+  const shifted = async () => {
+    await p.evaluate(() => { window.sh = null; addEventListener('keydown', e => { if (e.code === 'KeyZ') window.sh = e.shiftKey; }, { capture: true, once: true }); });
+    await p.keyboard.press('KeyZ'); return p.evaluate(() => window.sh);
+  };
+  await sleep(200); assert.equal(await shifted(), false, 'Shift released on release');
+  // Shift held, then the attachment goes away: released too.
+  await control(s, p);
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(200);
+  await s.att.detach(); await sleep(200);
+  assert.equal(await shifted(), false, 'Shift released on detach');
+  await s.done();
+});
+
+test('remote input: control ends when the tab closes; a step in flight stops when the tab gets blocked', async () => {
+  const s = await setupInteractive({ block: [BASE + '/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  // A mouse press whose move is still in flight when the page navigates to a blocked URL never presses there.
+  const move = p.mouse.move.bind(p.mouse); let slow = true;
+  p.mouse.move = async (...a) => { if (slow) { slow = false; await sleep(2500); } return move(...a); };
+  sendj(s.v, { type: 'mouse', tabId: id, action: 'down', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq: s.v.seq.get(id) });
+  await sleep(100); await p.goto(BASE + '/login'); await until(() => s.live.isBlocked(id), 3000, 'blocked');
+  await p.evaluate(() => { window.downs = 0; addEventListener('mousedown', () => window.downs++, true); });
+  await sleep(3000);
+  assert.equal(await p.evaluate(() => window.downs), 0, 'no press on the blocked page');
+  p.mouse.move = move;
+  const q = await s.ctx.newPage(); await q.goto(BASE + '/input'); const id2 = await control(s, q);
+  await q.close();
+  await until(() => lastOf(s.v, 'owner', m => m.tabId === id2 && m.mine === false), 3000, 'control ended on close');
   await s.done();
 });
 

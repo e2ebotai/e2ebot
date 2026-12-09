@@ -470,34 +470,47 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // Fails closed: nothing reaches a tab that is closed, blocked (or has a blocked frame or navigation in flight), or
   // whose frame was captured under an older block epoch.
   async function input(rec, ev) {
-    const { page } = rec; const held = rec.held ||= { buttons: new Set(), keys: new Set() };
+    const { page } = rec; const held = rec.held ||= { buttons: new Set(), keys: new Set(), gen: 0 };
     if (ev.kind === 'release') { // buttons and keys still down go up, even on a page that is now blocked
-      for (const b of held.buttons) await page.mouse.up({ button: b }).catch(() => {});
-      for (const k of [...held.keys].reverse()) await page.keyboard.up(k).catch(() => {});
-      held.buttons.clear(); held.keys.clear(); return;
+      held.gen++; // an input still being dispatched (timed out in the queue) stops before its next step
+      const buttons = [...held.buttons], keys = [...held.keys].reverse(); held.buttons.clear(); held.keys.clear();
+      for (const b of buttons) await page.mouse.up({ button: b }).catch(() => {});
+      for (const k of keys) await page.keyboard.up(k).catch(() => {});
+      return;
     }
-    if (detached || rec.closed || page.isClosed()) return;
-    if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
+    // Checked again before every step that reaches the page: a block, a navigation or a release can land while an
+    // earlier step is awaited. Every input needs the page shown live (keys and text too: never typed blind).
+    const gen = held.gen;
+    const ok = () => {
+      if (detached || rec.closed || page.isClosed() || held.gen !== gen) return false;
+      if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return false; }
+      if (rec.liveGen !== rec.epoch) return false;
+      return !ev.view || ev.view.epoch === rec.epoch; // pointer input: its frame is of the current document epoch
+    };
+    if (!ok()) return;
     let x, y;
     if (ev.kind === 'mouse' || ev.kind === 'wheel') {
-      const v = ev.view;
-      if (!v || v.epoch !== rec.epoch || rec.liveGen !== rec.epoch) return; // frame from before a block/unblock
+      const v = ev.view; if (!v) return;
       x = Math.min(ev.x * v.w, v.w - 1); y = Math.min(ev.y * v.h, v.h - 1);
     }
     switch (ev.kind) {
       case 'mouse':
         if (ev.action === 'up' && !held.buttons.has(ev.button)) return; // its down was dropped
         await page.mouse.move(x, y);
+        if (ev.action === 'move' || !ok()) return;
         if (ev.action === 'down') { held.buttons.add(ev.button); await page.mouse.down({ button: ev.button, clickCount: ev.clicks }); }
-        else if (ev.action === 'up') { held.buttons.delete(ev.button); await page.mouse.up({ button: ev.button, clickCount: ev.clicks }); }
+        else { held.buttons.delete(ev.button); await page.mouse.up({ button: ev.button, clickCount: ev.clicks }); }
         return;
-      case 'wheel': await page.mouse.move(x, y); await page.mouse.wheel(ev.dx, ev.dy); return;
+      case 'wheel': await page.mouse.move(x, y); if (ok()) await page.mouse.wheel(ev.dx, ev.dy); return;
       case 'text': await page.keyboard.insertText(ev.text); return;
       case 'key':
         if (ev.action === 'up') { if (held.keys.delete(ev.key)) await page.keyboard.up(ev.key); return; }
-        try { await page.keyboard.down(ev.key); held.keys.add(ev.key); } catch (e) {
+        // Held before the await: Playwright marks it pressed at once, so a release must find it even if this times out.
+        held.keys.add(ev.key);
+        try { await page.keyboard.down(ev.key); } catch (e) {
+          held.keys.delete(ev.key);
           // A character outside Playwright's US layout (ç, é, €...): typed as text, like keyboard.type() does.
-          if (/Unknown key/.test(String(e?.message)) && [...ev.key].length === 1) await page.keyboard.insertText(ev.key);
+          if (/Unknown key/.test(String(e?.message)) && [...ev.key].length === 1 && ok()) await page.keyboard.insertText(ev.key);
         }
     }
   }

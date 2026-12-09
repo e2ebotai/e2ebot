@@ -25,7 +25,7 @@ const T = PT ? {
   connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
-  take: 'Assumir controle', release: 'Devolver ao bot', controlling: 'você está no controle', kb: 'Teclado da aba controlada',
+  take: 'Assumir controle', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada',
   html: {
     promptTitle: 'Autorize o acesso ao bot',
     promptText: 'O Chrome está perguntando se <b>e2e.bot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
@@ -49,7 +49,7 @@ const T = PT ? {
   connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
-  take: 'Take control', release: 'Give back to the bot', controlling: 'you are in control', kb: 'Keyboard of the controlled tab',
+  take: 'Take control', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab',
   html: null, // index.html is in English
 };
 
@@ -87,7 +87,7 @@ function card(tabId) {
   const cv = document.createElement('canvas'); const ph = document.createElement('div'); ph.className = 'ph';
   const kb = document.createElement('textarea'); kb.className = 'kb'; kb.setAttribute('aria-label', T.kb); kb.autocomplete = 'off'; kb.spellcheck = false;
   const log = document.createElement('div'); log.className = 'log'; el.append(bar, cv, ph, kb, log); $('grid').append(el);
-  c = { el, h, btn, cv, ph, kb, log, tabId, url: '', status: 'open', n: 0, next: null, decoding: false, gen: 0, seq: null, owned: false, down: new Set(), keys: new Set() };
+  c = { el, h, btn, cv, ph, kb, log, tabId, url: '', status: 'open', n: 0, next: null, decoding: false, gen: 0, seq: null, owned: false, down: new Set(), keys: new Map() };
   cards.set(tabId, c); wireInput(c); head(c); layout(); return c;
 }
 const head = c => {
@@ -150,7 +150,7 @@ function onControl(m) {
   if (m.on === true) {
     control = true;
     if (typeof m.session === 'string') { store.set(KEY_SESSION, runId + '.' + m.session); store.del(KEY_CLAIM); }
-  } else { control = false; if (helloKey) store.del(helloKey); }
+  } else { control = false; if (helloKey) store.del(helloKey); $('run').textContent = (runId || '') + ' · ' + T.refused; }
   for (const c of cards.values()) ctlUi(c);
 }
 const owned = () => [...cards.values()].find(c => c.owned);
@@ -206,20 +206,23 @@ function wireInput(c) {
     if (!c.owned || e.isComposing || e.keyCode === 229 || SKIP_KEYS.has(e.key)) return;
     if ((e.ctrlKey || e.metaKey) && !e.getModifierState('AltGraph') && /^v$/i.test(e.key)) return; // the paste event sends the text
     if (e.key.length === 1 && e.getModifierState('AltGraph')) { e.preventDefault(); send({ type: 'text', tabId: c.tabId, text: e.key }); return; }
-    e.preventDefault(); c.keys.add(e.key); send({ type: 'key', tabId: c.tabId, action: 'down', key: e.key });
+    e.preventDefault();
+    // Held by physical key: Shift+1 goes down as "!" but may come up as "1" once Shift is released first.
+    const code = e.code || e.key; if (c.keys.has(code) && c.keys.get(code) !== e.key) send({ type: 'key', tabId: c.tabId, action: 'up', key: c.keys.get(code) });
+    c.keys.set(code, e.key); send({ type: 'key', tabId: c.tabId, action: 'down', key: e.key });
   });
   kb.addEventListener('keyup', e => {
     if (!c.owned) return;
     // macOS fires no keyup for keys pressed while Meta is down: release them with Meta.
-    if (e.key === 'Meta') for (const k of c.keys) if (k !== 'Meta') { c.keys.delete(k); send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); }
-    // A key released with another modifier state can report another key value (Shift+a down, a up): release both.
-    for (const k of [e.key, e.key.length === 1 ? (e.key === e.key.toLowerCase() ? e.key.toUpperCase() : e.key.toLowerCase()) : null])
-      if (k && c.keys.delete(k)) send({ type: 'key', tabId: c.tabId, action: 'up', key: k });
+    if (e.key === 'Meta') for (const [code, k] of c.keys) if (k !== 'Meta') { c.keys.delete(code); send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); }
+    // Released by physical key, with the value it went down with (Shift+a down as "A", up as "a").
+    const code = e.code || e.key, k = c.keys.get(code);
+    if (k !== undefined) { c.keys.delete(code); send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); }
   });
   kb.addEventListener('compositionend', e => { if (c.owned && e.data) send({ type: 'text', tabId: c.tabId, text: e.data.slice(0, 4096) }); kb.value = ''; });
   kb.addEventListener('input', e => { if (e.isComposing) return; if (c.owned && kb.value) send({ type: 'text', tabId: c.tabId, text: kb.value.slice(0, 4096) }); kb.value = ''; });
   kb.addEventListener('paste', e => { e.preventDefault(); const t = e.clipboardData?.getData('text/plain') || ''; if (c.owned && t) send({ type: 'text', tabId: c.tabId, text: t.slice(0, 4096) }); });
-  kb.addEventListener('blur', () => { for (const k of c.keys) send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); c.keys.clear(); });
+  kb.addEventListener('blur', () => { for (const k of c.keys.values()) send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); c.keys.clear(); });
 }
 
 function connect() {

@@ -46,6 +46,8 @@ twice.
    - Wrong token: `{"type":"control","on":false}`, the socket stays a read-only viewer; a second hello on the same
      socket closes it (1008), so guessing costs a new connection each time. Before a valid hello, messages are
      limited to 1 KiB.
+   - The runner prints to stderr when the claim is used, and when the used claim is presented again (the person's
+     dashboard arriving after someone else took it); that dashboard shows "control link already used: view only".
    - Origin/Host checks still apply before any of this. Viewers without a token watch read-only as before.
 
 Why both: the Origin check stops other websites, but any local process can forge `Origin`. The token limits control to
@@ -96,8 +98,11 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
 
 `attach.mjs`
 - `attach()` registers `live.onInput(tabId, ev => input(rec, ev))`; `detach` removes it.
-- Fails closed: drops input when detached, closed, blocked, `framesBlocked(rec)` (which also hides the tab), or
-  without a known geometry for that `seq`.
+- Fails closed: drops input when detached, closed, blocked, `framesBlocked(rec)` (which also hides the tab), while
+  the current document has not been shown yet (keys and text included), or without a known geometry for that `seq`.
+  These checks run again before every step that reaches the page (a press is a move, then a down: a block or a
+  release landing in between stops it). Keys count as held from the moment they are sent, so a release always lets
+  them go, also on `detach()`.
 - Dispatch through Playwright: `page.mouse.move/down/up/wheel`, `page.keyboard.down/up`, `page.keyboard.insertText`.
   These go through Chromium's input pipeline (CDP `Input.*`): events are trusted, focus, selection and default
   actions work as for a person, and hit testing reaches cross-origin iframes (CAPTCHA widgets). A key outside
@@ -115,8 +120,8 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
   (non-passive) sends pixels; `contextmenu` is prevented.
 - Keyboard: a hidden `<textarea>` in the card holds focus (refocused on every press on the canvas). `keydown` is
   sent as `key` (Enter, Tab, Backspace, arrows, shortcuts, letters: the page gets keydown/keypress/keyup), default
-  prevented, `keyup` only for keys sent down (also the other case of a letter, and every key held when Meta goes up:
-  macOS sends no keyup for those). Composition (dead keys, IME) and AltGr characters go as `text`; Ctrl/Cmd+V is not
+  prevented; keys are tracked by physical key (`code`), so `keyup` sends the value that went down (Shift+1 down as
+  `!` comes up as `!`), and every key held goes up with Meta (macOS sends no keyup for those). Composition (dead keys, IME) and AltGr characters go as `text`; Ctrl/Cmd+V is not
   forwarded as keys, the `paste` event sends the clipboard text. Blur releases held keys.
 - Release on block, close, run end or socket close.
 
@@ -145,7 +150,9 @@ real mouse movement; the bot fails it, then waits 5 minutes for a person.
 ## Known limits / next steps
 
 1. Whoever holds the link or session has the browser session: same trust level as the person running the script.
-   A dashboard served from `127.0.0.1` by the runner itself would remove trust in the e2e.bot origin.
+   Opening the link passes it in the command line of `open`/`xdg-open` (and the browser on Linux), where another
+   local process could read it and race the browser; the stderr messages above make that visible, not impossible. A
+   pairing code confirmed in the terminal, or a dashboard served from `127.0.0.1` by the runner, would close it.
 2. Bot checks may still fail because the browser is headless (fingerprint), whatever the input quality. A headed or
    the person's own Chrome over CDP is a separate track.
 3. Latency: frames are throttled to 10 fps, JPEG q55, 900 px. Fine for clicks and typing; a slider CAPTCHA may want a
