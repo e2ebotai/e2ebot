@@ -42,7 +42,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const allowedSet = new Set(allowed);
   const dash = new URL(dashboardUrl || allowed[0] + '/');
   if (!allowedSet.has(dash.origin)) throw new Error(`e2e.bot: dashboardUrl ${dash.href} is not on an allowed origin`);
-  let boundPort = null, closed = false, nextTab = 1, logStream = null, logBroken = false, logDropped = 0;
+  let boundPort = null, closed = false, closing = null, nextTab = 1, logStream = null, logBroken = false, logDropped = 0;
   const tabs = new Map(); const gone = new Set(); const events = []; const clients = new Set(); const waiters = new Set();
   const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0 };
   const server = http.createServer((q, r) => r.writeHead(404).end('e2e.bot live server: connect a dashboard to /live'));
@@ -62,9 +62,15 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     if (!logFile || logBroken) return;
     if (!logStream) {
       try {
-        const fd = fs.openSync(logFile, 'a', 0o600);
-        try { fs.fchmodSync(fd, 0o600); } catch (e) { console.error(`[e2e.bot] could not make ${logFile} private (0600): ${e.message}`); }
-        logStream = fs.createWriteStream(logFile, { fd });
+        // Non-blocking open (a FIFO with no reader must not stall the run), regular files only, and private or not at
+        // all: a file that cannot be made 0600 (owned by someone else...) is not written.
+        const C = fs.constants;
+        const fd = fs.openSync(logFile, C.O_WRONLY | C.O_APPEND | C.O_CREAT | (C.O_NONBLOCK ?? 0) | (C.O_NOFOLLOW ?? 0), 0o600);
+        try {
+          if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');
+          fs.fchmodSync(fd, 0o600);
+          logStream = fs.createWriteStream(logFile, { fd });
+        } catch (e) { fs.closeSync(fd); throw new Error(`${logFile} cannot be made private (0600): ${e.message}`); }
         logStream.on('error', e => disableLog(e.message));
       } catch (e) { return disableLog(e.message); }
     }
@@ -113,14 +119,14 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const viewers = () => { let n = 0; for (const c of clients) if (c.readyState === 1) n++; return n; };
   const str = v => String(v ?? '').slice(0, MAX_FIELD);
 
-  return {
+  const api = {
     runId, stats, wss, server, origins: allowed,
     get port() { return boundPort ?? port; },
     get closed() { return closed; },
     /** Dashboard URL for this server; adds ?port= when the port is not the default one. */
     get dashboardUrl() {
       const p = boundPort ?? port; const u = new URL(dash.href);
-      if (p !== DEFAULT_PORT) u.searchParams.set('port', String(p));
+      if (p !== DEFAULT_PORT) u.searchParams.set('port', String(p)); else u.searchParams.delete('port'); // the bound port wins
       return u.href;
     },
     viewers,
@@ -183,8 +189,10 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       bcast({ type: 'closed', tabId });
     },
     /** Closes every viewer socket first (code 1001: the dashboard goes back to its empty state), then the server. */
-    async close() {
-      if (closed) return; closed = true;
+    close() { return closing ||= shut(); },
+  };
+  async function shut() {
+      closed = true;
       clearInterval(hb); for (const w of waiters) w.cancel();
       for (const c of clients) { clearInterval(c.drain); try { c.close(1001, 'run ended'); } catch {} }
       // Let the close handshakes finish (up to 500 ms), then cut whatever is left.
@@ -198,6 +206,6 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
       const s = logStream; logStream = null;
       if (s && !s.destroyed) await new Promise(r => { s.once('error', r); s.end(r); setTimeout(r, 1000).unref(); });
-    },
-  };
+  }
+  return api;
 }

@@ -3,7 +3,7 @@
 // never stream frames or events.
 import fs from 'node:fs';
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const sleep = ms => new Promise(r => setTimeout(r, ms).unref?.()); // never keeps the process alive on its own
 const tapSrc = fs.readFileSync(new URL('./tap.js', import.meta.url), 'utf8');
 const TAP_LATE = `(${tapSrc})({ late: true })`;
 const SCREENCAST = { format: 'jpeg', quality: 55, maxWidth: 900, maxHeight: 700 };
@@ -40,14 +40,16 @@ export function blockMatcher(rules = []) {
   };
 }
 
+// Schemes whose path is kept; any other scheme (data:, javascript:, mailto:, tel:...) loses everything after the colon.
+const PATH_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:', 'file:', 'about:', 'blob:', 'chrome:', 'chrome-extension:']);
 /**
  * Always removes URL credentials. Unless fullUrls is set, also hides the query string, token-like fragments
- * ("#access_token=…", "#a%3Db") and the payload of data: and javascript: URLs.
+ * ("#access_token=…", "#a%3Db") and the payload of opaque URLs (data:, javascript:, mailto:...).
  */
 export function cleanUrl(u, fullUrls = false) {
   if (typeof u !== 'string' || !u) return u;
   let x; try { x = new URL(u); } catch { return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
-  if (x.protocol === 'data:' || x.protocol === 'javascript:') return fullUrls ? x.href : x.protocol + '…';
+  if (!PATH_SCHEMES.has(x.protocol)) return fullUrls ? x.href : x.protocol + '…';
   x.username = ''; x.password = '';
   if (fullUrls) return x.href;
   if (x.search) x.search = '?…';
@@ -58,12 +60,16 @@ export function cleanUrl(u, fullUrls = false) {
 // The fields tap.js sends. Anything else, and any non-primitive value, is dropped: a page can call the binding with
 // arbitrary (even circular or BigInt) objects.
 const EVT_KEYS = ['type', 'docId', 'seq', 'ts', 'readyState', 'top', 'late', 'tag', 'id', 'text', 'masked', 'value', 'message', 'src', 'line', 'reason', 'to', 'state', 'u', 'status', 'error'];
+// URL fields are kept whole so block rules see the complete URL; they are shortened only after cleaning. An event
+// with a URL too long to inspect is dropped.
+export const URL_KEYS = ['u', 'src', 'to'];
+const MAX_URL = 16384;
 function sanitize(evt) {
   const o = {};
   try {
     for (const k of EVT_KEYS) {
       const v = evt[k];
-      if (typeof v === 'string') o[k] = v.slice(0, 300);
+      if (typeof v === 'string') { if (URL_KEYS.includes(k)) { if (v.length > MAX_URL) return null; o[k] = v; } else o[k] = v.slice(0, 300); }
       else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) o[k] = v;
     }
   } catch { return null; }
@@ -82,8 +88,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   if (!live) throw new Error('attachLive: `live` (from createLive) is required');
   const isBlocked = blockMatcher(block);
   const clean = u => cleanUrl(u, fullUrls);
-  // Titles can carry URLs too (Chromium shows "Loading <url>" before the first title): clean every URL in them.
-  const cleanTitle = t => (fullUrls || typeof t !== 'string' ? t : t.replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|data:|javascript:)\S+/gi, m => clean(m)));
+  // Titles can carry URLs too (Chromium shows "Loading <url>" before the first title): every URL in a title is
+  // cleaned like any other, and a blocked one is hidden.
+  const cleanTitle = t => (typeof t !== 'string' ? '' : t.replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|(?:data|javascript|mailto|tel|sms):)\S+/gi, m => (isBlocked(m) ? '[blocked]' : clean(m))));
   let st = contexts.get(ctx);
   if (st?.handler) throw new Error('attachLive: this context is already attached (detach() it first)');
   if (!st) {
@@ -134,21 +141,38 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // when the new document commits, not when its request starts.
   const recompute = rec => { if (detached || rec.closed) return; const b = framesBlocked(rec); if (b !== rec.blocked) setBlocked(rec, b); };
 
+  // The only place a screencast starts. After a block, the compositor can still hold the blocked document: the
+  // screencast starts only once the current document has painted (two animation frames, confirmed), and frames
+  // captured before that paint are dropped (rec.since, browser wall clock in ms).
+  const PAINTED = 'new Promise(r => requestAnimationFrame(() => { const t = Date.now(); requestAnimationFrame(() => r(t)); }))';
   async function cast(rec) {
-    const cdp = rec.cdp; if (!cdp) return; // not set up yet: attach() starts it
-    const g = rec.epoch;
-    if (rec.hadBlock) { // the compositor can still show the blocked document: wait until the new one has painted
-      await Promise.race([(async () => {
-        await rec.page.waitForLoadState('load').catch(() => {});
-        await rec.page.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {});
-      })(), sleep(3000)]);
-    }
-    // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
-    for (let i = 0; ; i++) {
-      if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) return;
-      try { await cdp.send('Page.startScreencast', SCREENCAST); break; } catch { if (i >= 15) return; await sleep(200); }
-    }
-    if (g === rec.epoch) rec.liveGen = g;
+    const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
+    rec.casting = true;
+    try {
+      for (let i = 0; i < 40; i++) {
+        const g = rec.epoch;
+        if (!visible(rec) || rec.cdp !== cdp) return;
+        let since = 0;
+        if (rec.hadBlock) {
+          const url = rec.page.url();
+          await Promise.race([rec.page.waitForLoadState('load').catch(() => {}), sleep(3000)]);
+          since = await Promise.race([rec.page.evaluate(PAINTED).catch(() => null), sleep(3000).then(() => null)]);
+          // No confirmed paint of this document (navigating, hidden, slow): try again, never start blind.
+          if (typeof since !== 'number' || rec.page.url() !== url) { await sleep(200); continue; }
+          // Iframes paint on their own (one that just left a blocked page): wait for theirs too, briefly each (a
+          // hidden iframe never paints), and drop frames captured before the latest of those paints.
+          const kids = rec.page.frames().filter(f => f !== rec.page.mainFrame() && !f.isDetached());
+          const ts = await Promise.all(kids.map(f => Promise.race([f.evaluate(PAINTED).catch(() => 0), sleep(1500).then(() => 0)])));
+          since = Math.max(since, ...ts.filter(t => typeof t === 'number'));
+        }
+        if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
+        // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
+        try { await cdp.send('Page.startScreencast', SCREENCAST); } catch { await sleep(200); continue; }
+        if (g !== rec.epoch) continue;
+        rec.since = since; rec.liveGen = g; return;
+      }
+      log(`screencast not started for ${rec.tabId}`);
+    } finally { rec.casting = false; }
   }
 
   const emitNode = (rec, type, d = {}) => {
@@ -164,9 +188,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (evt.type === 'doc-start' && evt.top) rec.topDocs++;
     let frameUrl = ''; try { frameUrl = src.frame.url(); } catch {}
     if (rec.blocked || isBlocked(frameUrl)) return;
-    for (const k of ['u', 'src', 'to']) if (evt[k]) {
+    for (const k of URL_KEYS) if (evt[k]) {
       let abs = evt[k]; try { abs = new URL(evt[k], frameUrl).href; } catch {}
-      if (isBlocked(abs)) return; evt[k] = clean(abs);
+      if (isBlocked(abs)) return; evt[k] = clean(abs).slice(0, 300);
     }
     if ('value' in evt && !values) { delete evt.value; evt.masked = true; }
     evt.url = clean(frameUrl);
@@ -178,42 +202,61 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   async function attach(rec) {
     const { page, tabId } = rec;
     const on = (ev, fn) => { page.on(ev, fn); rec.offs.push(() => page.off(ev, fn)); };
-    const later = (ms, fn) => { const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); rec.timers.add(t); };
+    const later = (ms, fn) => { if (detached || rec.closed) return; const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); t.unref?.(); rec.timers.add(t); };
     // Re-install the tap if the new top document sent no doc-start within 50 ms (same-origin window.open reuses the
-    // Window). `all` also covers frames that were already loaded when the context was attached.
-    const ensure = async (all = false) => {
+    // Window).
+    const ensure = async () => {
       if (detached || rec.closed || page.isClosed()) return;
       const before = rec.topDocs; await sleep(50);
       if (detached || rec.closed || page.isClosed()) return;
-      if (all) await Promise.all(page.frames().map(f => f.evaluate(TAP_LATE).catch(() => false)));
-      else if (rec.topDocs === before) await page.evaluate(TAP_LATE).catch(() => false);
+      if (rec.topDocs === before) await page.evaluate(TAP_LATE).catch(() => false);
       pubMeta(rec, true);
     };
 
     rec.blocked = rec.hadBlock = page.frames().some(f => isBlocked(f.url()));
     if (rec.blocked) live.block(tabId, true); else live.update(tabId, { url: clean(page.url()) });
 
-    // A blocked navigation request holds the tab back until it fails, or until it finished and its frame committed
-    // (or 1 s later: a 204 or a download never commits). Only that request releases its own hold.
-    const release = r => { rec.done.delete(r); if (rec.pending.delete(r)) recompute(rec); };
-    on('request', r => { if (isNavFrame(r, page) && isBlocked(r.url())) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); } });
-    on('requestfinished', r => { if (rec.pending.has(r)) { rec.done.add(r); later(1000, () => release(r)); } });
+    // A blocked navigation request holds the tab back until it fails, or until its frame commits that URL (a
+    // same-document change such as pushState does not count): the frame's own URL decides the block from then on. A response that never commits (204/205, an
+    // attachment) ends it at once; anything else that never commits (superseded by another navigation) after 5 s.
+    // Only that request releases its own hold.
+    // Ending a request also ends the holds of the requests that redirected to it.
+    const drop = r => { let hit = false; for (let x = r; x; x = (() => { try { return x.redirectedFrom(); } catch { return null; } })()) { rec.done.delete(x); hit = rec.pending.delete(x) || hit; } return hit; };
+    const release = r => { if (drop(r)) recompute(rec); };
+    // A redirect from a held request is held too, until it ends the same way (a blocked login redirecting to a slow
+    // allowed page stays held until that page commits).
+    const heldBefore = r => { try { for (let p = r.redirectedFrom(); p; p = p.redirectedFrom()) if (rec.pending.has(p)) return true; } catch {} return false; };
+    on('request', r => { if (isNavFrame(r, page) && (isBlocked(r.url()) || heldBefore(r))) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); } });
+    on('requestfinished', r => {
+      if (!rec.pending.has(r)) return;
+      let redirected = false; try { redirected = !!r.redirectedTo(); } catch {}
+      if (redirected) return; // its redirect is held now; the hold ends with it (or with a failure, a detach, a close)
+      rec.done.add(r);
+      r.response().then(async res => {
+        const st = res?.status() ?? 0, cd = (await res?.headerValue('content-disposition').catch(() => null)) ?? '';
+        later(st === 204 || st === 205 || /^\s*attachment/i.test(cd) ? 0 : 5000, () => release(r));
+      }, () => later(5000, () => release(r)));
+    });
     on('requestfailed', r => {
       release(r);
       emitNode(rec, 'requestfailed', { url: r.url(), err: r.failure()?.errorText });
     });
     on('framenavigated', f => {
-      for (const r of rec.done) if (frameOf(r) === f) { rec.done.delete(r); rec.pending.delete(r); }
+      let at = ''; try { at = f.url().split('#')[0]; } catch {}
+      for (const r of [...rec.pending]) if (frameOf(r) === f && r.url() === at) drop(r); // committed (often before requestfinished)
       recompute(rec);
       if (f !== page.mainFrame()) return;
       if (!rec.blocked) { live.update(tabId, { url: clean(f.url()) }); emitNode(rec, 'navigated', { url: f.url() }); }
       ensure();
     });
-    on('framedetached', f => { for (const r of rec.pending) if (frameOf(r) === f) { rec.pending.delete(r); rec.done.delete(r); } recompute(rec); });
+    on('framedetached', f => { for (const r of [...rec.pending]) if (frameOf(r) === f) drop(r); recompute(rec); });
     on('response', r => { if (r.status() >= 400) emitNode(rec, 'http' + r.status(), { url: r.url() }); });
     on('popup', p => { const pr = tabOf(p); if (pr) emitNode(rec, 'popup', { opened: pr.tabId }); });
     on('close', () => { emitNode(rec, 'close'); dispose(rec); });
-    later(0, () => ensure(true));
+    // Frames already loaded when the context was attached get the tap now: attach() resolves only after this.
+    const open = page.frames().filter(f => !isBlocked(f.url()));
+    await Promise.race([Promise.all(open.map(f => f.evaluate(TAP_LATE).catch(() => false))), sleep(2000)]); // a dialog stalls evaluate
+    pubMeta(rec, true);
     for (const d of [400, 1500]) later(d, ensure); // initial document of popups
 
     if (!chromium) return;
@@ -231,12 +274,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         cdp.on('Page.screencastFrame', fm => {
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
           if (rec.liveGen !== rec.epoch) return; // from before the last block/unblock
+          const ts = fm.metadata?.timestamp; if (rec.since && typeof ts === 'number' && ts * 1000 < rec.since) return; // painted before
           rec.lastAny = Date.now(); if (rec.lastAny - last < 100) return; last = rec.lastAny;
           send(rec, fm.data, rec.epoch);
         });
-        const g = rec.epoch;
-        if (!rec.blocked) { await cdp.send('Page.startScreencast', SCREENCAST); if (g === rec.epoch && !rec.blocked) rec.liveGen = g; }
         if (rec.closed) return; // dispose() stops and detaches rec.cdp
+        await cast(rec); // returns at once if blocked: the unblock starts it
         break;
       } catch (e) {
         if (attempt >= 2) log(`cdp not ready ${tabId} (attempt ${attempt + 1}/10): ${e.message.split('\n')[0]}`);
@@ -257,7 +300,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       (async () => {
         const m = await cdp.send('Page.getLayoutMetrics');
         const v = m.cssVisualViewport || m.visualViewport;
-        const scale = Math.min(1, SCREENCAST.maxWidth / v.clientWidth, SCREENCAST.maxHeight / v.clientHeight);
+        // The output is clip × scale × devicePixelRatio pixels: keep it within the screencast's size.
+        const dpr = Number(await page.evaluate('devicePixelRatio').catch(() => 1)) || 1;
+        const scale = Math.min(1 / dpr, SCREENCAST.maxWidth / (v.clientWidth * dpr), SCREENCAST.maxHeight / (v.clientHeight * dpr));
         const r = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST.quality, clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale } });
         send(rec, r.data, g);
       })().catch(() => {}).finally(() => { rec.shooting = false; });

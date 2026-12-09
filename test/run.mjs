@@ -28,7 +28,9 @@ const PAGES = {
   '/host': html('<h1>host</h1><div id=c></div><iframe id=f src="/ok"></iframe>', '<script>setInterval(()=>c.textContent=Date.now(),50)</script>'),
   '/form': html(`<input id=t type=text><input id=p type=password><input id=tok name=api_token type=text>
 <input id=otp autocomplete=one-time-code><input id=sp type=password><button id=show onclick="sp.type='text'">show</button>
-<input id=pinc name=pinCode><input id=ph placeholder="Access token">`),
+<input id=pinc name=pinCode><input id=ph placeholder="Access token">
+<label for=lab>Access token</label><input id=lab><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
+  '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x"</script>',
   '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
@@ -36,6 +38,8 @@ before(async () => {
     const u = q.url.split('?')[0];
     if (u === '/redirect') return r.writeHead(302, { location: '/login' }).end();
     if (u === '/nocontent') return r.writeHead(204).end();
+    if (u === '/sso-redirect') return r.writeHead(302, { location: '/slow-ok' }).end();
+    if (u === '/slow-ok') return void setTimeout(() => { if (!r.destroyed) r.writeHead(200, { 'content-type': 'text/html' }).end(html('<h1>slow ok</h1>')); }, 2000);
     if (u === '/slow-login') return void setTimeout(() => { if (!r.destroyed) r.writeHead(200, { 'content-type': 'text/html' }).end(html('slow')); }, 2500);
     if (!PAGES[u]) return r.writeHead(404).end('nf');
     r.writeHead(200, { 'content-type': 'text/html' }).end(PAGES[u]);
@@ -110,6 +114,8 @@ test('blockMatcher: prefixes, paths, case, normalisation, regexp, function', () 
 test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.equal(cleanUrl('https://u:p@a.test/x?code=1#access_token=2'), 'https://a.test/x?…#…');
   assert.equal(cleanUrl('https://a.test/x#section'), 'https://a.test/x#section');
+  assert.equal(cleanUrl('mailto:bob@a.test?subject=x'), 'mailto:…'); assert.equal(cleanUrl('tel:+3212345'), 'tel:…');
+  assert.equal(cleanUrl('blob:https://a.test/0a1b'), 'blob:https://a.test/0a1b');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');
   assert.equal(cleanUrl('not a url#t=1'), 'not a url#…');
@@ -158,6 +164,7 @@ test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRIN
   assert.ok(!/LEAK-|huge|circ|"big"/.test(v.text()), 'blocked tab metadata, oversized and unserialisable events dropped');
   assert.equal(live.closed, true);
   assert.equal(createLive({ port: 8787 }).dashboardUrl, ORIGIN + '/');
+  assert.equal(createLive({ port: 8787, dashboardUrl: ORIGIN + '/?port=9000' }).dashboardUrl, ORIGIN + '/', 'the bound port wins');
   const a = createLive({ port: 9001, origins: 'https://dash.test' }); assert.equal(a.dashboardUrl, 'https://dash.test/?port=9001');
 });
 
@@ -170,6 +177,10 @@ test('live server: JSONL log written once per message, mode 600', async () => {
   assert.equal(lines.filter(l => l.type === 'event').length, 1);
   assert.ok(!lines.some(l => l.type === 'snapshot'), 'snapshots are not logged');
   assert.equal(fs.statSync(f).mode & 0o777, 0o600); fs.unlinkSync(f);
+  // A symlink is not followed: nothing is written through it.
+  const target = f + '.target', link = f + '.link'; fs.writeFileSync(target, ''); fs.symlinkSync(target, link);
+  const l2 = createLive({ port: 0, logFile: link }); await l2.listen(); l2.event('t1', { type: 'x' }); await sleep(50); await l2.close();
+  assert.equal(fs.readFileSync(target, 'utf8'), ''); fs.unlinkSync(link); fs.unlinkSync(target);
 });
 
 // ---- streaming and blocking --------------------------------------------------------------------------------------
@@ -189,7 +200,7 @@ test('streams frames and events; tab ids are unique; close removes the tab', asy
 
 test('fallback screenshots of a static page are scaled like the screencast', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
-  const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
+  const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
   const att = await attachLive(ctx, { live });
   const p = await ctx.newPage(); await p.goto(BASE + '/static'); const id = att.tabIdOf(p);
   await until(() => v.frames.get(id) > 0, 8000, 'first frame'); const f0 = v.frames.get(id);
@@ -259,7 +270,7 @@ test('blocked: iframe on a blocked URL blocks the whole tab', async () => {
 });
 
 test('blocked: superseded and 204 navigations release the hold', async () => {
-  const s = await setup({ block: ['/slow-login', '/nocontent'] });
+  const s = await setup({ block: ['/slow-login', '/nocontent', '/sso-redirect'] });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   await until(() => s.v.frames.get(id) > 0, 8000, 'first frames');
   const state = () => s.v.msgs.filter(m => (m.type === 'blocked' && m.tabId === id) || (m.type === 'tab' && m.tab.tabId === id)).at(-1);
@@ -274,6 +285,13 @@ test('blocked: superseded and 204 navigations release the hold', async () => {
   await until(() => s.v.msgs.slice(n).some(m => m.type === 'blocked' && m.tabId === id), 3000, 'held by the 204');
   await until(isOpen, 5000, 'released after the 204');
   assert.ok(!s.v.text().includes('slow'), 'slow login never streamed');
+  // A blocked URL redirecting to a slow allowed page stays held until that page commits (not 1 s after the redirect).
+  const m0 = s.v.msgs.length; const t0 = Date.now();
+  const nav2 = p.goto(BASE + '/sso-redirect').catch(() => {});
+  await until(() => s.v.msgs.slice(m0).some(m => m.type === 'blocked' && m.tabId === id), 3000, 'held by the redirect');
+  await sleep(1500); assert.equal(state()?.type, 'blocked', 'still held while the destination loads');
+  await nav2; await until(isOpen, 5000, 'released after the destination commits');
+  assert.ok(Date.now() - t0 >= 1900, 'released only after the slow page');
   await s.done();
 });
 
@@ -289,17 +307,24 @@ test('blocked: page already on a blocked URL before attach', async () => {
 // ---- events: masking, values, URLs -------------------------------------------------------------------------------
 test('field values: secrets masked in page, others dropped unless values', async () => {
   for (const values of [false, true]) {
-    const s = await setup({ values });
+    const s = await setup({ values, block: ['/secret-login', /auth-1/] });
     const p = await s.ctx.newPage(); await p.goto(BASE + '/form?session=abc#id_token=zzz'); const id = s.att.tabIdOf(p);
+    await p.fill('#lab', 'lab-SECRET-6'); await p.fill('#al', 'al-SECRET-7');
+    // A block rule that matches only past the first 300 characters still applies.
+    await p.evaluate(() => fetch('/' + 'a'.repeat(400) + '/auth-1').catch(() => {}));
     await p.fill('#t', 'plain-text-value'); await p.fill('#p', 'pw-SECRET-1'); await p.fill('#tok', 'tok-SECRET-2');
     await p.fill('#otp', '123987'); await p.click('#show'); await p.fill('#sp', 'shown-SECRET-3');
     await p.fill('#pinc', 'pin-SECRET-4'); await p.fill('#ph', 'ph-SECRET-5');
     await sleep(500);
     const t = s.v.text();
-    for (const secret of ['pw-SECRET-1', 'tok-SECRET-2', '123987', 'shown-SECRET-3', 'pin-SECRET-4', 'ph-SECRET-5', 'session=abc', 'id_token=zzz']) assert.ok(!t.includes(secret), `${secret} leaked (values=${values})`);
+    for (const secret of ['pw-SECRET-1', 'tok-SECRET-2', '123987', 'shown-SECRET-3', 'pin-SECRET-4', 'ph-SECRET-5', 'lab-SECRET-6', 'al-SECRET-7', 'session=abc', 'id_token=zzz', 'a'.repeat(50)]) assert.ok(!t.includes(secret), `${secret} leaked (values=${values})`);
     assert.equal(t.includes('plain-text-value'), values, 'plain value only with values');
     assert.ok(s.v.eventsOf(id).some(e => e.masked), 'masked marker present');
     assert.ok(t.includes('/form?…'), 'query redacted');
+    // URLs inside titles: query hidden, blocked URL replaced.
+    await p.goto(BASE + '/titled');
+    await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.title.startsWith('Go ')), 5000, 'title');
+    const t2 = s.v.text(); assert.ok(!t2.includes('t-SECRET-8') && !t2.includes('/secret-login'), 'title cleaned'); assert.ok(t2.includes('[blocked]'));
     await s.done();
   }
 });
@@ -366,7 +391,7 @@ test('CLI: help, version, errors', async () => {
   for (const [args, re] of [[['nope'], /unknown command/], [['demo', '--bogus'], /unknown option/], [['demo', 'x'], /no arguments/],
     [['open'], /at least one URL/], [['open', 'not a url'], /not a URL/], [['run'], /needs a script/], [['run', 'missing.mjs'], /not readable/],
     [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /invalid port/], [['demo', '--port'], /needs a value/], [['demo', '--port='], /needs a value/],
-    [['demo', '--block', '--no-open'], /needs a value/], [['demo', '--no-open=1'], /unknown option/]]) {
+    [['demo', '--block', '--no-open'], /needs a value/], [['demo', '--block', ' , '], /at least one rule/], [['demo', '--no-open=1'], /unknown option/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
   }
   r = await cli(['demo'], { E2E_BOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /invalid port/);

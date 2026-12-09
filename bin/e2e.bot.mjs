@@ -47,7 +47,7 @@ function parse(argv) {
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) fail(`${k} needs a value`);
       return argv[++i];
     };
-    if (k === '--block') o.block.push(...splitList(val()));
+    if (k === '--block') { const r = splitList(val()); if (!r.length) fail('--block needs at least one rule'); o.block.push(...r); }
     else if (k === '--port') { try { o.port = parsePort(val()); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); } }
     else if (k === '--no-open' && inline === undefined) o.open = false;
     else if (k === '--values' && inline === undefined) o.values = true;
@@ -81,12 +81,14 @@ if (cmd === 'run') {
 const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
 
 // Resources are released in reverse order; the live view closes first so the dashboard leaves at once.
-let demo = null, browser = null, view = null, closing = null;
+let demo = null, browser = null, view = null, viewStart = null, closing = null;
+const startup = new AbortController(); // a signal during liveView() start-up makes it close its server itself
 function shutdown(code) {
   if (closing) { if (code >= 128) { console.error('[e2e.bot] forced exit'); process.exit(code); } return closing; }
   closing = (async () => {
     const force = setTimeout(() => { console.error('[e2e.bot] cleanup timed out'); process.exit(code); }, 8000); force.unref();
-    await view?.close().catch(() => {});
+    startup.abort();
+    await (view ?? await viewStart?.catch(() => null))?.close().catch(() => {});
     await browser?.close().catch(() => {});
     await demo?.stop().catch(() => {});
     process.exit(code);
@@ -103,7 +105,8 @@ try {
   if (closing) await closing;
   const context = await browser.newContext();
   // liveView() adds E2E_BOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  view = await liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block: [...o.block, ...(demo ? demo.block : [])] });
+  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  view = await viewStart;
   if (closing) await closing;
 
   if (cmd === 'demo') await demo.scenario(context);

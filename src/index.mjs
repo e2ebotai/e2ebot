@@ -49,15 +49,16 @@ export async function liveView(context, opts = {}) {
   await live.listen();
   const attached = []; const inflight = new Set();
   let closing = null;
+  // `inflight` holds whole attach operations, including the detach of one that finished after close() started.
   const attach = async ctx => {
     if (closing) throw new Error('e2e.bot: this live view is closed');
-    const p = attachLive(ctx, { live, block: o.block, values: o.values, fullUrls: o.fullUrls, fallbackShots: o.fallbackShots, emulateFocus: o.emulateFocus, log });
-    inflight.add(p);
-    try {
-      const a = await p;
+    const run = (async () => {
+      const a = await attachLive(ctx, { live, block: o.block, values: o.values, fullUrls: o.fullUrls, fallbackShots: o.fallbackShots, emulateFocus: o.emulateFocus, log });
       if (closing) { await a.detach().catch(() => {}); throw new Error('e2e.bot: this live view is closed'); }
       attached.push(a); return a;
-    } finally { inflight.delete(p); }
+    })();
+    inflight.add(run);
+    try { return await run; } finally { inflight.delete(run); }
   };
   // The server closes first (viewers see the run end at once), then every attachment, including in-flight ones.
   const close = () => closing ||= (async () => {
@@ -68,8 +69,16 @@ export async function liveView(context, opts = {}) {
   })();
   try {
     log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
-    const attachment = context ? await attach(context) : null;
-    if (o.open !== false) await showDashboard(live, { log, waitMs: o.waitMs });
+    // opts.signal aborts the start-up (a Ctrl-C while waiting for the dashboard): everything is closed, then it throws.
+    const abort = new Promise((_, rej) => {
+      const s = opts.signal; if (!s) return;
+      const fire = () => rej(new Error('e2e.bot: live view start aborted'));
+      if (s.aborted) fire(); else s.addEventListener('abort', fire, { once: true });
+    });
+    abort.catch(() => {});
+    const attachment = context ? await Promise.race([attach(context), abort]) : null;
+    if (o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs }), abort]);
+    if (opts.signal?.aborted) throw new Error('e2e.bot: live view start aborted');
     return { live, attachment, attach, close };
   } catch (e) { await close(); throw e; }
 }

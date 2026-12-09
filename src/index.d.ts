@@ -79,6 +79,8 @@ export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 
   open?: boolean;
   /** How long to wait for an already-open dashboard to reconnect before opening a new tab (default 3000 ms). */
   waitMs?: number;
+  /** Aborts the start-up: the server is closed and liveView() rejects. */
+  signal?: AbortSignal;
 }
 
 export interface LiveView {
@@ -102,7 +104,7 @@ export function blockMatcher(rules?: BlockRule[]): (url: string) => boolean;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
 export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions>;
 /** Explicit options over E2E_BOT_* variables (undefined ones do not count); block rules from both are combined. */
-export function mergeOptions<T extends Partial<LiveViewOptions>>(opts?: T, env?: Record<string, string | undefined>): T & Partial<LiveViewOptions> & { block: BlockRule[] };
+export function mergeOptions<T extends object = {}>(opts?: T, env?: Record<string, string | undefined>): Omit<T, keyof LiveViewOptions> & Omit<LiveViewOptions, 'block'> & { block: BlockRule[] };
 export function splitList(s: string | undefined): string[];
 export function parsePort(v: unknown, fallback?: number): number;
 export function parseOrigins(v: string | string[]): string[];
