@@ -22,16 +22,17 @@
       const ids = attr0(t, 'aria-labelledby'); const root = t.getRootNode ? t.getRootNode() : document;
       for (const id of ids.split(/\s+/).filter(Boolean)) { const el = root.getElementById ? root.getElementById(id) : document.getElementById(id); if (el) parts.push(el.textContent); }
       return parts.map(x => String(x || ''));
-    } catch { return []; }
+    } catch { return null; } // unreadable: the caller treats the field as secret
   };
   const attr0 = (t, n) => String((t.getAttribute && t.getAttribute(n)) || '');
   const isSecret = t => {
     if (!t || secrets.has(t)) return true;
     const ac = String(t.autocomplete || (t.getAttribute && t.getAttribute('autocomplete')) || '');
     const attr = n => String((t.getAttribute && t.getAttribute(n)) || '');
-    let masked = false; try { const ts = getComputedStyle(t).webkitTextSecurity; masked = !!ts && ts !== 'none'; } catch {}
-    const s = t.type === 'password' || masked || /password|one-time-code|cc-/i.test(ac)
-      || [t.name, t.id, attr('placeholder'), attr('aria-label'), ...labelTexts(t)].some(x => x && SECRET_NAME.test(String(x)));
+    let masked = true; try { const ts = getComputedStyle(t).webkitTextSecurity; masked = !!ts && ts !== 'none'; } catch {} // unreadable style: secret
+    const labels = labelTexts(t);
+    const s = t.type === 'password' || masked || labels === null || /password|one-time-code|cc-/i.test(ac)
+      || [t.name, t.id, attr('placeholder'), attr('aria-label'), ...(labels || [])].some(x => x && SECRET_NAME.test(String(x)));
     if (s) secrets.add(t); // stays secret if a "show password" toggle later turns it into type=text
     return s;
   };

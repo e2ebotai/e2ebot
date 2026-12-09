@@ -24,31 +24,34 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
   opens a browser tab on their machine. `CI` also turns it off, unless `E2E_BOT_OPEN=1`.
 - Pass `--port 0` when another run may use the default port 8787. The port is in the line
   `[e2e.bot] live view on ws://127.0.0.1:<port>/live (run-…)`; the person watches `https://e2e.bot/?port=<port>`
-  in Chrome **on the same machine** (the page connects to its own `127.0.0.1`) and must allow its access to local
+  (the first origin of `E2E_BOT_ORIGINS` if that is set) in Chrome **on the same machine** (the page connects to its own `127.0.0.1`) and must allow its access to local
   apps the first time. A short `run` may end before anyone connects.
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
-  (`/login` also matches `/login-help`; use `/login/` for the subtree only). A tab is held back from the request for a blocked URL until a
-  non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
+  (`/login` also matches `/login-help`; use `/login/` for the subtree only). While a tab's request for a blocked URL is pending, or the tab is
+  on a blocked URL, nothing of it is streamed; its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
   basis, so block the whole login host when you can.
-- What reaches the stream and the log file: screencast frames, URLs (credentials removed; query strings and
-  token-like fragments removed unless `--full-urls`), and console and error text **as is** (first 200 characters).
-  Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns `--values` on for its own pages.
+- What reaches the stream: screencast frames (what the page shows, typed text included, whatever `--values` says), and
+  the events and tab data that also go to the log file: URLs (credentials removed; query strings and fragments
+  containing `=` removed unless `--full-urls`, so a bare `#token` stays), and console and error text **as is**
+  (first 200 characters). Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns
+  `--values` on for its own pages.
   Check the environment too: an inherited `E2E_BOT_VALUES=1`, `E2E_BOT_FULL_URLS=1` or `E2E_BOT_BLOCK` applies.
   Do not turn on `--values` or `--full-urls` unless asked.
 
 **While it runs**
 - `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
   Its line `[e2e.bot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
-- To see what happened without screenshots, set `E2E_BOT_LOG` to a **new file per run** (it appends, and tab ids
+- To see what happened without looking at the video (frames are not logged), set `E2E_BOT_LOG` to a **new file per run** (it appends, and tab ids
   restart at `tab1` each run). One JSON object per line:
-  - `{"type":"tab","tab":{"tabId","url","title","status"}}` (status `open`, `blocked` or `closed`)
+  - `{"type":"tab","tab":{"tabId","url","title","status":"open"}}` (a new tab, or a change of its URL or title)
   - `{"type":"event","tabId","ev":{"type",…}}`. Page events: `click`, `console.log`/`console.error`/…, `error`,
     `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
     `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
     `node:popup`, `node:close`.
   - `{"type":"blocked","tabId"}` and `{"type":"closed","tabId"}`
-  Filter it with `grep`/`jq` (for example `select(.ev.type == "error" or (.ev.type | startswith("node:http")))`)
+  Filter it with `grep`/`jq` (for example
+  `jq -c 'select(.type == "event" and (.ev.type == "error" or (.ev.type | startswith("node:http"))))'`)
   instead of reading it whole. Warnings about the log file (not writable, falling behind) go to stderr.
 
 **Exit codes**: `0` done; `1` the script or the runner failed (stack on stderr); `2` bad usage (message on stderr;
@@ -79,12 +82,14 @@ npm pack --dry-run       # what would be published (files: bin, src, demo, site,
 ```
 
 Rules:
-- Never launch a headed browser or open the person's browser in tests: use `--no-open` or `E2E_BOT_OPEN=0`.
+- Tests run headless (`launchChromium()`) and never open the person's browser: `open: false` in the library,
+  `--no-open` or `E2E_BOT_OPEN=0` for the CLI.
 - This package is independent of any user project: no project-specific hosts, users or credentials in code, tests,
   docs or commit messages.
 - Keep `README.md`, `bin/e2e.bot.mjs` (`--help`), `src/index.d.ts`, `src/test.mjs`, `src/test.d.ts` and this file in
   step when options change.
 - Security-sensitive code (`attach.mjs` blocking and URL cleaning, `live-server.mjs` origin checks, `tap.js` masking)
-  fails closed: when unsure, hide the tab or drop the value. Add a test for each case.
+  must fail closed: when something cannot be read or checked, hide the tab, drop the event or mask the value.
+  Add a test for each case.
 - Site deploys (`scripts/deploy-site.sh`, needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) and npm publishes
   are done only when the person asks; a publish needs the person's npm two-factor approval.

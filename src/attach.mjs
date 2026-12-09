@@ -267,7 +267,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const rec = tabOf(src.page); if (!rec || rec.closed) return;
     const evt = sanitize(raw); if (!evt) return;
     if (evt.type === 'doc-start' && evt.top) rec.topDocs++;
-    let frameUrl = ''; try { frameUrl = src.frame.url(); } catch {}
+    let frameUrl; try { frameUrl = src.frame.url(); } catch { return; } // unknown frame URL: cannot check blocks, drop it
     if (rec.blocked || isBlocked(frameUrl)) return;
     for (const k of URL_KEYS) if (evt[k]) {
       let abs = evt[k]; try { abs = new URL(evt[k], frameUrl).href; } catch {}

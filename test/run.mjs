@@ -26,7 +26,7 @@ const PAGES = {
   '/login': html('<h1>login</h1><input id=u><div id=c></div>', '<script>console.log("SECRET-LOGIN-LOG");setInterval(()=>c.textContent=Date.now(),50)</script>'),
   '/Login': html('<h1>Login caps</h1>'),
   '/host': html('<h1>host</h1><div id=c></div><iframe id=f src="/ok"></iframe>', '<script>setInterval(()=>c.textContent=Date.now(),50)</script>'),
-  '/form': html(`<input id=t type=text><input id=p type=password><input id=tok name=api_token type=text>
+  '/form': html(`<input id=t type=text><input id=u1><input id=u2><input id=p type=password><input id=tok name=api_token type=text>
 <input id=otp autocomplete=one-time-code><input id=sp type=password><button id=show onclick="sp.type='text'">show</button>
 <input id=pinc name=pinCode><input id=ph placeholder="Access token">
 <label for=lab>Access token</label><input id=lab><span id=lbl3>${'help '.repeat(120)}</span><span id=lbl4>Access token</span><input id=al2 aria-labelledby="lbl3 lbl4"><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
@@ -333,6 +333,36 @@ test('blocked: page already on a blocked URL before attach', async () => {
   await sleep(1500);
   assert.equal(v.frames.get(id) || 0, 0); assert.ok(!v.text().includes('/login'));
   await att.detach(); await ctx.close(); await live.close();
+});
+
+test('events: a frame whose URL cannot be read is dropped (fail closed)', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext(); let tap, att;
+  try {
+    const expose = ctx.exposeBinding.bind(ctx); ctx.exposeBinding = (n, fn) => { tap = fn; return expose(n, fn); };
+    att = await attachLive(ctx, { live, block: ['/login'] });
+    const p = await ctx.newPage(); await p.goto(BASE + '/form'); await sleep(300);
+    tap({ page: p, frame: { url() { return BASE + '/form'; } } }, { type: 'click', tag: 'B', text: 'readable-frame-marker' });
+    tap({ page: p, frame: { url() { throw new Error('detached'); } } }, { type: 'click', tag: 'B', text: 'unreadable-frame-marker' });
+    await sleep(500);
+    assert.ok(v.text().includes('readable-frame-marker'), 'control event streamed');
+    assert.ok(!v.text().includes('unreadable-frame-marker'));
+  } finally { await att?.detach(); await ctx.close(); await live.close(); }
+});
+
+test('field values: a field whose style or labels cannot be read is masked (fail closed)', async () => {
+  const s = await setup({ values: true });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/form'); await sleep(300);
+  await p.fill('#t', 'plain-VALUE-0');
+  await p.evaluate(() => { window.getComputedStyle = () => { throw new Error('x'); }; });
+  await p.fill('#u1', 'style-VALUE-1');
+  await p.evaluate(() => { Object.defineProperty(HTMLInputElement.prototype, 'labels', { get() { throw new Error('x'); } }); });
+  await p.fill('#u2', 'label-VALUE-2');
+  await sleep(500); const t = s.v.text();
+  assert.ok(t.includes('plain-VALUE-0'), 'control value streamed with values on');
+  assert.ok(!t.includes('style-VALUE-1'), 'style unreadable: masked');
+  assert.ok(!t.includes('label-VALUE-2'), 'labels unreadable: masked');
+  await s.done();
 });
 
 // ---- events: masking, values, URLs -------------------------------------------------------------------------------
