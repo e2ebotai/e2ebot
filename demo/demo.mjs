@@ -4,7 +4,7 @@ import http from 'node:http';
 
 let base = ''; // http://127.0.0.1:<port>, set by start()
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-export const block = [u => !!base && u.startsWith(base + '/test/login')];
+export const block = ['/test/login']; // the demo only visits its own pages
 
 const page = (body, script = '') => `<!doctype html><meta charset=utf-8><title>e2e.bot demo</title><body>${body}${script}`;
 const PAGES = {

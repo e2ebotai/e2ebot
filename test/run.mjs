@@ -9,7 +9,6 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { createLive, attachLive, liveView, launchChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
-import { blockedUrlView } from '../src/attach.mjs';
 
 process.env.E2E_BOT_OPEN = '0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -247,28 +246,55 @@ test('page cannot break the server through the binding', async () => {
   v2.ws.close(); await s.done();
 });
 
-test('blockedUrlView: origin and path only, token-like segments hidden', () => {
-  assert.equal(blockedUrlView('https://u:p@a.test/login?next=/x&sid=S#code=1'), 'https://a.test/login?…#…');
-  assert.equal(blockedUrlView('https://a.test/reset/AbC123dEf456GhI789'), 'https://a.test/reset/…');
-  assert.equal(blockedUrlView('https://a.test/auth/' + 'x'.repeat(41) + '/done'), 'https://a.test/auth/…/done');
-  assert.equal(blockedUrlView('https://a.test/forgot-password-confirmation'), 'https://a.test/forgot-password-confirmation');
-  assert.equal(blockedUrlView('https://a.test/p#'), 'https://a.test/p');
-  assert.equal(blockedUrlView('javascript:alert(1)'), '');
-  assert.equal(blockedUrlView('not a url'), '');
+test('blockMatcher.view: origin plus the matching rule, never the page path, query or fragment', () => {
+  const m = blockMatcher(['/mfa', 'https://a.test/reset/', 'https://Login.Example.com', /secret/, () => { throw new Error('x'); }]);
+  assert.equal(m.view('https://a.test/mfa/482913'), 'https://a.test/mfa…');
+  assert.equal(m.view('https://a.test/mfa'), 'https://a.test/mfa');
+  assert.equal(m.view('https://a.test/MFA?code=1'), 'https://a.test/mfa…', 'the rule as written, not the page path');
+  assert.equal(m.view('https://u:p@a.test/reset/AbCdEfGhIjKlMnOp'), 'https://a.test/reset/…');
+  assert.equal(m.view('https://login.example.com/'), 'https://login.example.com');
+  assert.equal(m.view('https://login.example.com/x?y=1#z'), 'https://login.example.com/…');
+  assert.equal(m.view('https://b.test/secret-482913'), 'https://b.test/…', 'a RegExp rule shows the origin only');
+  assert.equal(m.view('https://c.test/other/482913'), 'https://c.test/…', 'a throwing rule shows the origin only');
+  assert.equal(m.view('javascript:alert(1)'), '');
+  assert.equal(m.view('not a url'), '');
+  assert.equal(blockMatcher([]).view('https://a.test/x'), '');
 });
 
-test('blocked: the header URL hides query, fragment and token-like path segments', async () => {
-  const s = await setup({ block: ['/login', '/reset/'] });
+test('blocked: the header names the origin and the rule, and follows the tab while blocked', async () => {
+  const s = await setup({ block: ['/login', '/slow-login'] });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
-  await p.goto(BASE + '/login?sid=SECRET-SID-1#tok=SECRET-TOK-1');
-  await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
-  assert.equal(s.v.msgs.find(m => m.type === 'blocked' && m.tabId === id).url, BASE + '/login?…'); // a request URL has no fragment
-  await p.goto(BASE + '/ok'); await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.url === BASE + '/ok'), 8000, 'unblocked');
-  await p.goto(BASE + '/reset/SECRET9token9abcdef').catch(() => {});
-  await until(() => s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).length === 2, 3000, 'blocked again');
-  assert.equal(s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id)[1].url, BASE + '/reset/…');
-  assert.ok(!s.v.text().includes('SECRET'), 'no query, fragment or token segment sent');
+  const urls = () => s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).map(m => m.url);
+  await p.goto(BASE + '/login/482913?sid=SECRET-SID-1#tok=SECRET-TOK-1').catch(() => {});
+  await until(() => urls().length, 3000, 'blocked');
+  assert.equal(urls()[0], BASE + '/login…');
+  const nav = p.goto(BASE + '/slow-login').catch(() => {});
+  await until(() => urls().includes(BASE + '/slow-login'), 3000, 'header follows a blocked-to-blocked navigation');
+  await nav;
+  assert.ok(!s.v.text().includes('SECRET') && !s.v.text().includes('482913'), 'no page path, query or fragment sent');
+  await p.goto(BASE + '/ok');
+  await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.status === 'open' && m.tab.url === BASE + '/ok'), 8000, 'unblocked');
   await s.done();
+});
+
+test('blocked: --full-urls does not widen the header of a blocked tab', async () => {
+  const s = await setup({ block: ['/login'], fullUrls: true });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  await p.goto(BASE + '/login/482913?sid=SECRET-SID-2').catch(() => {});
+  await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  assert.equal(s.v.msgs.find(m => m.type === 'blocked' && m.tabId === id).url, BASE + '/login…');
+  assert.ok(!s.v.text().includes('SECRET') && !s.v.text().includes('482913'));
+  await s.done();
+});
+
+test('live.block: an unblock without a URL goes back to the URL from before the block', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const id = live.newTabId(); live.update(id, { url: 'https://a.test/before' });
+  live.block(id, true, 'https://a.test/login'); live.block(id, true, 'https://a.test/mfa'); live.block(id, false);
+  await until(() => v.msgs.some(m => m.type === 'tab' && m.tab.status === 'open' && m.tab.tabId === id && v.msgs.indexOf(m) > 1), 3000, 'unblock');
+  assert.deepEqual(v.msgs.filter(m => m.type === 'blocked').map(m => m.url), ['https://a.test/login', 'https://a.test/mfa']);
+  assert.equal(v.msgs.at(-1).tab.url, 'https://a.test/before');
+  await live.close();
 });
 
 async function assertBlockedOnly(s, id, ms = 1500) {
@@ -299,7 +325,7 @@ test('blocked: redirect into blocked URL, case-insensitive rule, path rule', asy
   const p = await s.ctx.newPage(); await p.goto(BASE + '/redirect'); const id = s.att.tabIdOf(p);
   assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id));
   await assertBlockedOnly(s, id, 1000);
-  assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/login'), 'the redirect target is named');
+  assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/LOGIN'), 'the redirect target is named by its rule, as written');
   assert.ok(!s.v.textBut('blocked').includes('/login'));
   await s.done();
 });
@@ -310,6 +336,8 @@ test('blocked: iframe on a blocked URL blocks the whole tab', async () => {
   await until(() => s.v.frames.get(id) > 0, 8000, 'host frames');
   await p.evaluate(() => { document.getElementById('f').src = '/login'; });
   await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 5000, 'iframe block');
+  assert.ok(s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).every(m => m.url === BASE + '/host'), 'the header keeps the page URL');
+  assert.ok(!s.v.text().includes('/login'), 'the blocked iframe URL is not named');
   await assertBlockedOnly(s, id);
   await p.evaluate(() => { document.getElementById('f').src = '/ok'; });
   await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.status === 'open' && s.v.msgs.indexOf(m) > s.v.msgs.findIndex(x => x.type === 'blocked')), 5000, 'unblock');

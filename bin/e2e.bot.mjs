@@ -16,8 +16,9 @@ Usage:
         Everything after <script.mjs> goes to the script.
 
 Options:
-  --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) that are never streamed,
-                     e.g. login pages. Added to E2E_BOT_BLOCK.
+  --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
+                     streamed, e.g. login pages; the card header only names the origin and the rule.
+                     Added to E2E_BOT_BLOCK.
   --no-open          Do not open the dashboard.                          Env: E2E_BOT_OPEN=0 (or CI set)
   --port <n>         Live server port (default 8787; 0 = any free port). Env: E2E_BOT_PORT
   --values           Show typed field values in the event log (secret-looking fields stay masked).

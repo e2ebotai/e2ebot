@@ -47,7 +47,7 @@ Options:
 
 | Option | Env | Meaning |
 |---|---|---|
-| `--block <rules>` | `E2E_BOT_BLOCK` | Comma-separated URL prefixes never streamed (e.g. your login page). `/path` matches that path on any host. |
+| `--block <rules>` | `E2E_BOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
 | `--no-open` | `E2E_BOT_OPEN=0` | Do not open the dashboard. Also off when `CI` is set. |
 | `--port <n>` | `E2E_BOT_PORT` | Live server port (default 8787; 0 = any free port). The dashboard URL then carries `?port=<n>`. |
 | `--values` | `E2E_BOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
@@ -120,9 +120,10 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   commits, and streaming resumes only once the new document (and any visible iframe that left a blocked page) has
   painted. Client-side route changes (`pushState`/`replaceState`) into or out of a blocked path are caught on a
   best-effort basis only: block the login host when you can. With `page.clock` paused, an iframe that left a blocked
-  page cannot confirm its paint, so that tab stays hidden until the clock runs again. The card header names the
-  blocked URL by origin and path only, whatever `--full-urls` says: its query and fragment become `?…`/`#…`, and a
-  path segment that looks like a token (16+ characters with a digit, or over 40) becomes `…`.
+  page cannot confirm its paint, so that tab stays hidden until the clock runs again. The card header of a blocked
+  tab names only the origin and the rule that matched, as you wrote it, with `…` when the URL goes on
+  (`https://app.test/login…` for rule `/login`); a RegExp or function rule shows the origin only. Nothing from the
+  page's own path, query or fragment is shown, whatever `--full-urls` says.
 - **Event log**: password fields and fields that look like secrets (`autocomplete` hints, names, ids, placeholders,
   `aria-label`, `<label>` or `aria-labelledby` text such as `token`, `otp`, `card`, `pin`) are masked inside the page
   and never leave it. Other field values are dropped in Node unless `--values` is on. URL credentials are always

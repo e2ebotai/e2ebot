@@ -18,21 +18,31 @@ const normUrl = u => { try { const x = new URL(u); x.username = ''; x.password =
  * credentials removed). A RegExp or a function receives the normalised URL. A rule that throws counts as a match.
  * @param {Array<string|RegExp|((url: string) => boolean)>} rules
  */
+// Header text for a blocked URL: the origin plus what the matching rule itself says (never a path, query or
+// fragment taken from the page), and "…" when the URL goes on past it.
+const more = x => x.pathname !== '/' || !!x.search || !!x.hash;
+const originView = (x, n) => x.origin + (more(x) ? '/…' : '');
 export function blockMatcher(rules = []) {
-  const fns = rules.map(p => {
-    if (typeof p === 'function') return p;
-    if (p instanceof RegExp) return u => { p.lastIndex = 0; return p.test(u); };
+  const entries = rules.map(p => {
+    if (typeof p === 'function') return { fn: p, view: originView };
+    if (p instanceof RegExp) return { fn: u => { p.lastIndex = 0; return p.test(u); }, view: originView };
     if (typeof p !== 'string' || !p.trim()) return null;
     const s = p.trim();
-    if (s.startsWith('/')) { const lp = s.toLowerCase(); return u => { try { return new URL(u).pathname.toLowerCase().startsWith(lp); } catch { return false; } }; }
+    if (s.startsWith('/')) {
+      const lp = s.toLowerCase();
+      return { fn: u => { try { return new URL(u).pathname.toLowerCase().startsWith(lp); } catch { return false; } },
+        view: x => x.origin + s + (x.pathname.length > s.length || x.search || x.hash ? '…' : '') };
+    }
     const lp = normUrl(s).toLowerCase();
     // An origin-only rule ("https://login.example.com") covers that whole origin, and only that origin.
     try {
       const x = new URL(lp);
-      if (x.pathname === '/' && !x.search && !x.hash && !s.endsWith('/')) { const o = x.origin; return u => { try { return new URL(u).origin.toLowerCase() === o; } catch { return false; } }; }
+      if (x.pathname === '/' && !x.search && !x.hash && !s.endsWith('/')) { const o = x.origin; return { fn: u => { try { return new URL(u).origin.toLowerCase() === o; } catch { return false; } }, view: originView }; }
     } catch {}
-    return u => u.toLowerCase().startsWith(lp);
+    const shown = normUrl(s);
+    return { fn: u => u.toLowerCase().startsWith(lp), view: (x, n) => shown + (n.length > shown.length ? '…' : '') };
   }).filter(Boolean);
+  const fns = entries.map(e => e.fn);
   // A rule that throws counts as a match (fail closed); lenient() (internal) does not count it.
   const test = (u, onThrow) => {
     if (!u || !fns.length) return false;
@@ -42,6 +52,14 @@ export function blockMatcher(rules = []) {
   const match = u => test(u, true);
   match.lenient = u => test(u, false);
   match.size = fns.length;
+  // Header text for a blocked http(s) URL (see originView); '' when it is not blocked, not http(s) or unparseable.
+  match.view = u => {
+    if (!u || !fns.length) return '';
+    const n = normUrl(u); let x; try { x = new URL(n); } catch { return ''; }
+    if (x.protocol !== 'http:' && x.protocol !== 'https:') return '';
+    for (const e of entries) { let hit; try { hit = !!e.fn(n); } catch { hit = true; } if (hit) return e.view(x, n); }
+    return '';
+  };
   return match;
 }
 
@@ -94,16 +112,6 @@ function sanitize(evt) {
     }
   } catch { return null; }
   return o.type ? o : null;
-}
-
-// How a blocked URL is shown in the tab header: origin and path only, whatever fullUrls says. The query and fragment
-// become "?…"/"#…", and a path segment that looks like a token (16+ characters with a digit, or over 40) becomes "…".
-// An unparseable URL, or one that is not http(s), shows nothing.
-export function blockedUrlView(u) {
-  let x; try { x = new URL(u); } catch { return ''; }
-  if (x.protocol !== 'http:' && x.protocol !== 'https:') return '';
-  const path = x.pathname.split('/').map(seg => (seg.length >= 16 && /\d/.test(seg)) || seg.length > 40 ? '…' : seg).join('/');
-  return x.origin + path + (x.search ? '?…' : '') + (x.hash && x.hash !== '#' ? '#…' : '');
 }
 
 const isNavFrame = (r, page) => { try { return r.isNavigationRequest() && r.frame().page() === page; } catch { return true; } }; // unknown: may be, hold it
@@ -177,17 +185,17 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     }
     return b;
   };
-  // The blocked URL the tab is going to or showing in its main frame (a pending navigation, through its redirect
-  // chain, or the committed URL), for the header. Undefined when only an iframe is blocked, or when it cannot be read:
-  // the header then keeps its last URL.
+  // Header URL of a blocked tab: the blocked URL its main frame is going to (a pending navigation, through its
+  // redirect chain) or showing, as isBlocked.view() shows it; else (only an iframe is blocked) the main frame's own
+  // URL, cleaned. Undefined when it cannot be read: the header keeps its last URL.
   const blockedAt = rec => {
     try {
       const main = rec.page.mainFrame();
       for (const r of rec.pending) {
         if (frameOf(r) !== main) continue;
-        try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return blockedUrlView(x.url()); } catch {}
+        try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return isBlocked.view(x.url()); } catch {}
       }
-      const u = main.url(); if (isBlocked(u)) return blockedUrlView(u);
+      const u = main.url(); return isBlocked(u) ? isBlocked.view(u) : clean(u);
     } catch {}
     return undefined;
   };
@@ -217,7 +225,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     rec.recheck = setTimeout(() => { rec.timers.delete(rec.recheck); rec.recheck = null; recompute(rec); }, 1000);
     rec.recheck.unref?.(); rec.timers.add(rec.recheck);
   };
-  const recompute = rec => { if (detached || rec.closed) return; const b = framesBlocked(rec); if (b !== rec.blocked) setBlocked(rec, b); };
+  // Still blocked: the header follows the tab (a blocked page navigating to another blocked page).
+  const recompute = rec => { if (detached || rec.closed) return; const b = framesBlocked(rec); if (b !== rec.blocked) setBlocked(rec, b); else if (b) live.block(rec.tabId, true, blockedAt(rec)); };
 
   // The only place a screencast starts. After a block, the compositor can still hold the blocked document: the
   // screencast starts only once the current document has painted (two animation frames, confirmed), and frames
@@ -343,7 +352,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     // A redirect from a held request is held too, until it ends the same way (a blocked login redirecting to a slow
     // allowed page stays held until that page commits).
     const heldBefore = r => { try { for (let p = r.redirectedFrom(); p; p = p.redirectedFrom()) if (rec.pending.has(p)) return true; } catch { return isBlocked.size > 0; } return false; }; // unknown chain: hold it while rules exist
-    on('request', r => { if (isNavFrame(r, page) && (isBlocked(r.url()) || heldBefore(r))) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); } });
+    on('request', r => { if (isNavFrame(r, page) && (isBlocked(r.url()) || heldBefore(r))) { rec.pending.add(r); if (!rec.blocked) setBlocked(rec, true); else live.block(tabId, true, blockedAt(rec)); } });
     on('requestfinished', r => {
       if (!rec.pending.has(r)) return;
       let redirected = false; try { redirected = !!r.redirectedTo(); } catch {}

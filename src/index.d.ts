@@ -45,7 +45,10 @@ export interface LiveServer {
   newTabId(): string;
   update(tabId: string, patch: { url?: string; title?: string }): void;
   event(tabId: string, ev: Record<string, unknown>): void;
-  /** `url` replaces the URL shown for the tab (when blocking: the blocked URL, origin and path only); undefined keeps it. */
+  /**
+   * `url` replaces the URL shown for the tab. Without it, a block keeps the URL shown and an unblock goes back to the
+   * URL from before the block. Blocking a blocked tab again with a new `url` only updates its header.
+   */
   block(tabId: string, on: boolean, url?: string): void;
   isBlocked(tabId: string): boolean;
   frame(tabId: string, jpeg: Uint8Array): void;
