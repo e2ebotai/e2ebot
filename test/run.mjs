@@ -122,6 +122,11 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.ok(!cleanUrl('custom://alice:sec\\ret@a.test:99999/x').includes('sec'), 'unparseable custom URL with a backslash');
   assert.ok(!cleanUrl('blob:null/id#RESET-SECRET?mode=preview').includes('RESET'), 'opaque blob: token fragment');
   assert.ok(!cleanUrl('blob://alice:secret@a.test/id').includes('secret'), 'blob: with an authority');
+  assert.ok(!cleanUrl('blob:https://alice:secret@a.test:99999/id').includes('secret'), 'blob: with a malformed inner URL');
+  assert.equal(cleanUrl('https://a.test:99999\\users\\alice@example.test'), 'https://a.test:99999\\users\\alice@example.test', 'special scheme: \\ ends the authority');
+  const thrower = blockMatcher([u => new URL(u).pathname.startsWith('/login')]);
+  assert.equal(thrower('https://a.test]'), true, 'a throwing rule fails closed');
+  assert.equal(thrower('https://a.test]', false), false, 'unless told otherwise');
   assert.ok(!cleanUrl('https://a.test:99999/x#tok=1?a').includes('tok'), 'unparseable URL: fragment before query');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');

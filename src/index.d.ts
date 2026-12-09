@@ -100,7 +100,8 @@ export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promis
 export function showDashboard(live: LiveServer, opts?: { waitMs?: number; log?: (msg: string) => void; signal?: AbortSignal }): Promise<void>;
 export function openUrl(url: string, log?: (msg: string) => void): void;
 export function launchChromium(opts?: LaunchOptions): Promise<Browser>;
-export function blockMatcher(rules?: BlockRule[]): (url: string) => boolean;
+/** A rule that throws counts as a match unless `onThrow` is false. */
+export function blockMatcher(rules?: BlockRule[]): (url: string, onThrow?: boolean) => boolean;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
 export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions>;
 /** Explicit options over E2E_BOT_* variables (undefined ones do not count); block rules from both are combined. */
