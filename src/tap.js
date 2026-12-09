@@ -21,7 +21,7 @@
       const parts = [...(t.labels || [])].map(l => l.textContent);
       const ids = attr0(t, 'aria-labelledby'); const root = t.getRootNode ? t.getRootNode() : document;
       for (const id of ids.split(/\s+/).filter(Boolean)) { const el = root.getElementById ? root.getElementById(id) : document.getElementById(id); if (el) parts.push(el.textContent); }
-      return parts.map(x => String(x || '').slice(0, 2000));
+      return parts.map(x => String(x || ''));
     } catch { return []; }
   };
   const attr0 = (t, n) => String((t.getAttribute && t.getAttribute(n)) || '');

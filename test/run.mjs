@@ -30,7 +30,7 @@ const PAGES = {
 <input id=otp autocomplete=one-time-code><input id=sp type=password><button id=show onclick="sp.type='text'">show</button>
 <input id=pinc name=pinCode><input id=ph placeholder="Access token">
 <label for=lab>Access token</label><input id=lab><span id=lbl3>${'help '.repeat(120)}</span><span id=lbl4>Access token</span><input id=al2 aria-labelledby="lbl3 lbl4"><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
-  '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x or about:blank?sid=t-SECRET-9 (" + location.origin + "/secret-login)."</script>',
+  '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x or about:blank?sid=t-SECRET-9 (" + location.origin + "/secret-login). blob:" + location.origin + "/secret-login/z"</script>',
   '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
@@ -117,6 +117,8 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.equal(cleanUrl('mailto:bob@a.test?subject=x'), 'mailto:…'); assert.equal(cleanUrl('tel:+3212345'), 'tel:…');
   assert.equal(cleanUrl('blob:https://a.test/0a1b'), 'blob:https://a.test/0a1b');
   assert.ok(!cleanUrl('custom://alice:secret@a.test/x', true).includes('secret'), 'credentials go even with fullUrls');
+  assert.equal(cleanUrl('blob:https://alice:secret@a.test/0a1b?sid=1'), 'blob:https://a.test/0a1b?…');
+  assert.ok(!cleanUrl('https://u:p@ss@a.test:99999/x').includes('ss@'), 'unparseable URL: credentials up to the last @');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');
   assert.equal(cleanUrl('not a url#t=1'), 'not a url#…');

@@ -48,7 +48,8 @@ const PATH_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:', 'file:',
  */
 export function cleanUrl(u, fullUrls = false) {
   if (typeof u !== 'string' || !u) return u;
-  let x; try { x = new URL(u); } catch { u = u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#@]*@/i, '$1'); return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
+  if (/^blob:/i.test(u)) return 'blob:' + cleanUrl(u.slice(5), fullUrls); // the inner URL carries the origin
+  let x; try { x = new URL(u); } catch { u = u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#\\]*@/i, '$1'); return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
   x.username = ''; x.password = ''; // no-op for URLs without an authority (mailto:...)
   if (!PATH_SCHEMES.has(x.protocol)) return fullUrls ? x.href : x.protocol + '…';
   if (fullUrls) return x.href;
@@ -90,9 +91,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   const clean = u => cleanUrl(u, fullUrls);
   // Titles can carry URLs too (Chromium shows "Loading <url>" before the first title): every URL in a title is
   // cleaned like any other, and a blocked one is hidden.
-  const cleanTitle = t => (typeof t !== 'string' ? '' : t.replace(/\b(?:blob:)?(?:[a-z][a-z0-9+.-]*:\/\/|(?:about|data|javascript|mailto|tel|sms):)\S+/gi, m => {
+  const cleanTitle = t => (typeof t !== 'string' ? '' : t.replace(/\b(?:blob:)?(?:[a-z][a-z0-9+.-]*:\/\/|(?:about|blob|data|javascript|mailto|tel|sms):)\S+/gi, m => {
     const tail = /[)\]}>"'.,;:!?]*$/.exec(m)[0]; const u = m.slice(0, m.length - tail.length) || m; // "(https://x.test/a)."
-    return (isBlocked(u) ? '[blocked]' : clean(u)) + (u === m ? '' : tail);
+    const hit = [u, m, u.replace(/^blob:/i, '')].some(x => isBlocked(x));
+    return (hit ? '[blocked]' : clean(u)) + (u === m ? '' : tail);
   }));
   let st = contexts.get(ctx);
   if (st?.handler) throw new Error('attachLive: this context is already attached (detach() it first)');
@@ -153,7 +155,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // The only place a screencast starts. After a block, the compositor can still hold the blocked document: the
   // screencast starts only once the current document has painted (two animation frames, confirmed), and frames
   // captured before that confirmation are dropped (rec.since, wall clock in ms, the screencast's own clock).
-  const PAINTED = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(devicePixelRatio))))';
+  const PAINTED = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r([devicePixelRatio, Date.now()]))))';
   // Main-frame evaluation in an isolated world: page scripts and page.clock (fake Date and rAF) cannot touch it.
   const isolated = async (cdp, expression) => {
     const { frameTree } = await cdp.send('Page.getFrameTree');
@@ -166,34 +168,40 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   async function cast(rec) {
     const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
     rec.casting = true; rec.castDead = null;
+    let fails = 0;
     const dead = e => { if (/closed/i.test(String(e?.message))) rec.castDead = e; return null; };
     try {
-      for (let i = 0; i < 40; i++) {
+      for (let i = 0; ; i++) { // until it starts, the tab is hidden or closed, or the session changes
+        if (i === 40) log(`screencast not started yet for ${rec.tabId}: still waiting for a confirmed paint`);
         const g = rec.epoch;
         if (!visible(rec) || rec.cdp !== cdp) return;
         let since = 0;
         if (rec.hadBlock) {
           const url = rec.page.url();
           await Promise.race([rec.page.waitForLoadState('load').catch(() => {}), sleep(3000)]);
-          const dpr = await Promise.race([isolated(cdp, PAINTED).catch(dead), sleep(3000).then(() => null)]);
+          const p = await Promise.race([isolated(cdp, PAINTED).catch(dead), sleep(3000).then(() => null)]);
           if (rec.castDead) return;
           // No confirmed paint of this document (navigating, hidden, slow): try again, never start blind.
-          if (typeof dpr !== 'number' || rec.page.url() !== url) { await sleep(200); continue; }
-          rec.dpr = dpr || 1;
+          if (!Array.isArray(p) || rec.page.url() !== url) { await sleep(i < 40 ? 200 : 2000); continue; }
+          rec.dpr = Number(p[0]) || 1;
+          const skew = (Number(p[1]) || Date.now()) - Date.now(); // browser clock (the screencast's) minus ours
           // Iframes paint on their own: a visible one the block touched (it left a blocked page) must paint too.
           const kids = [...rec.dirty].filter(f => f !== rec.page.mainFrame() && !f.isDetached());
           const ok = await Promise.all(kids.map(async f => !(await shown(f))
             || Promise.race([f.evaluate(PAINTED).then(() => true, () => false), sleep(1500).then(() => false)])));
-          if (ok.includes(false)) { await sleep(200); continue; }
-          since = Date.now();
+          if (ok.includes(false)) { await sleep(i < 40 ? 200 : 2000); continue; }
+          since = Date.now() + skew;
         }
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
-        try { await cdp.send('Page.startScreencast', SCREENCAST); } catch (e) { if (dead(e), rec.castDead) return; await sleep(200); continue; }
+        try { await cdp.send('Page.startScreencast', SCREENCAST); } catch (e) {
+          if (dead(e), rec.castDead) return;
+          if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
+          await sleep(200); continue;
+        }
         if (g !== rec.epoch) continue;
         rec.since = since; rec.liveGen = g; rec.dirty.clear(); return;
       }
-      log(`screencast not started for ${rec.tabId}`);
     } finally { rec.casting = false; }
   }
 
@@ -235,7 +243,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       pubMeta(rec, true);
     };
 
-    rec.blocked = rec.hadBlock = page.frames().some(f => isBlocked(f.url()));
+    rec.blocked = rec.hadBlock = framesBlocked(rec); // also records the blocked frames in rec.dirty
     if (rec.blocked) live.block(tabId, true); else live.update(tabId, { url: clean(page.url()) });
 
     // A blocked navigation request holds the tab back until it fails, or until its frame commits that URL (a
