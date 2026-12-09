@@ -43,6 +43,7 @@
     "demo",
     "site",
     "README.md",
+    "AGENTS.md",
     "LICENSE"
   ],
   "engines": {

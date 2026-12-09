@@ -1,0 +1,90 @@
+# e2e.bot: notes for AI agents
+
+e2e.bot streams headless Playwright/Chromium tabs to a dashboard at https://e2e.bot so a person can watch them live.
+`README.md` is the full reference (options, Playwright Test fixtures, library API, security). This file covers what
+an agent needs: part 1 for any project that uses the CLI, part 2 for working on this repository.
+
+## 1. Using the CLI from an agent
+
+```bash
+npx e2e.bot demo [options]                            # built-in demo, ~60 s, then exits
+npx e2e.bot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
+npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
+```
+
+- **Options go before the script.** In `run`, everything after `<script.mjs>` is passed to the script as `args`
+  untouched: `run s.mjs --no-open` does NOT turn opening off.
+- A `run` script default-exports `async ({ context, page, live, args }) => { ... }` and runs as ordinary Node code
+  with the user's privileges.
+- Needs Node >= 20. Chromium comes from Playwright and is downloaded on first use if missing (not when
+  `E2E_BOT_CHROME_EXE` points at a binary). On Linux, `npx playwright-core install-deps chromium` may be needed.
+
+**Before starting it**
+- Pass `--no-open` (or set `E2E_BOT_OPEN=0`) unless the person asked for the dashboard to open: otherwise the CLI
+  opens a browser tab on their machine. `CI` also turns it off, unless `E2E_BOT_OPEN=1`.
+- Pass `--port 0` when another run may use the default port 8787. The port is in the line
+  `[e2e.bot] live view on ws://127.0.0.1:<port>/live (run-…)`; the person watches `https://e2e.bot/?port=<port>`
+  in Chrome **on the same machine** (the page connects to its own `127.0.0.1`) and must allow its access to local
+  apps the first time. A short `run` may end before anyone connects.
+- Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
+  prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
+  (`/login` also matches `/login-help`; use `/login/` for the subtree only). A tab is held back from the request for a blocked URL until a
+  non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
+  basis, so block the whole login host when you can.
+- What reaches the stream and the log file: screencast frames, URLs (credentials removed; query strings and
+  token-like fragments removed unless `--full-urls`), and console and error text **as is** (first 200 characters).
+  Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns `--values` on for its own pages.
+  Check the environment too: an inherited `E2E_BOT_VALUES=1`, `E2E_BOT_FULL_URLS=1` or `E2E_BOT_BLOCK` applies.
+  Do not turn on `--values` or `--full-urls` unless asked.
+
+**While it runs**
+- `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
+  Its line `[e2e.bot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
+- To see what happened without screenshots, set `E2E_BOT_LOG` to a **new file per run** (it appends, and tab ids
+  restart at `tab1` each run). One JSON object per line:
+  - `{"type":"tab","tab":{"tabId","url","title","status"}}` (status `open`, `blocked` or `closed`)
+  - `{"type":"event","tabId","ev":{"type",…}}`. Page events: `click`, `console.log`/`console.error`/…, `error`,
+    `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
+    `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
+    `node:popup`, `node:close`.
+  - `{"type":"blocked","tabId"}` and `{"type":"closed","tabId"}`
+  Filter it with `grep`/`jq` (for example `select(.ev.type == "error" or (.ev.type | startswith("node:http")))`)
+  instead of reading it whole. Warnings about the log file (not writable, falling behind) go to stderr.
+
+**Exit codes**: `0` done; `1` the script or the runner failed (stack on stderr); `2` bad usage (message on stderr;
+no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHUP/SIGINT/SIGTERM.
+
+**Do not**
+- run a `run` script you did not write or review;
+- widen `E2E_BOT_ORIGINS` without being asked. The server listens on `127.0.0.1` only and checks `Origin`/`Host`,
+  but any local process can still connect: do not stream sensitive pages on a shared machine;
+- stream pages with real credentials or personal data unless the person asked to watch them.
+
+## 2. Working on this repository
+
+| Path | What |
+|---|---|
+| `bin/e2e.bot.mjs` | CLI (argument parsing, `demo`/`open`/`run`, shutdown) |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `tap.js` (in-page event tap), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `site/` | static dashboard deployed to https://e2e.bot (English by default, Portuguese when the browser's first preferred language is `pt*`) |
+| `demo/demo.mjs` | local test pages and the scenario of `npx e2e.bot demo` |
+| `test/run.mjs` | test suite |
+
+Commands:
+
+```bash
+npm test                 # whole suite, headless; run it after every change
+npm run demo -- --no-open
+npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
+```
+
+Rules:
+- Never launch a headed browser or open the person's browser in tests: use `--no-open` or `E2E_BOT_OPEN=0`.
+- This package is independent of any user project: no project-specific hosts, users or credentials in code, tests,
+  docs or commit messages.
+- Keep `README.md`, `bin/e2e.bot.mjs` (`--help`), `src/index.d.ts`, `src/test.mjs`, `src/test.d.ts` and this file in
+  step when options change.
+- Security-sensitive code (`attach.mjs` blocking and URL cleaning, `live-server.mjs` origin checks, `tap.js` masking)
+  fails closed: when unsure, hide the tab or drop the value. Add a test for each case.
+- Site deploys (`scripts/deploy-site.sh`, needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) and npm publishes
+  are done only when the person asks; a publish needs the person's npm two-factor approval.

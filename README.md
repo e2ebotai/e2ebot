@@ -140,6 +140,11 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
 `site/` is the whole dashboard (static files). Serve it from your own origin and allow that origin:
 `E2E_BOT_ORIGINS=https://dash.example.com`. `scripts/deploy-site.sh` deploys it to Cloudflare Pages.
 
+## AI agents
+
+`AGENTS.md` (also in the npm package, at `node_modules/e2e.bot/AGENTS.md`) tells coding agents how to drive the CLI:
+`--no-open`, `--port 0`, blocking secret pages, reading the run from an `E2E_BOT_LOG` JSONL file, and exit codes.
+
 ## License
 
 MIT, see `LICENSE`.
