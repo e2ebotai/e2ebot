@@ -61,7 +61,10 @@ shapes is dropped (`parseInput`: unknown `type`, wrong field types, NaN, out-of-
 | message | fields |
 |---|---|
 | `hello` | `control`: claim or session token |
-| `take` / `release` | `tabId` |
+| `take` | `tabId`, optional `w`,`h` (integers, both or neither, clamped to 320..2560 × 240..1600): the device-pixel size of the dashboard's picture area |
+| `release` | `tabId` |
+| `view` | `tabId`, `w`, `h` (as in `take`): the controlled card was resized (owner only) |
+| `reload` | `tabId` (owner only; `page.reload({ waitUntil: 'commit' })`) |
 | `mouse` | `tabId`, `action`: `move`\|`down`\|`up`, `x`,`y` in [0,1] (fraction of the frame), `seq`, `button`: `left`\|`middle`\|`right`\|`none`, `clicks`: 1..3 |
 | `wheel` | `tabId`, `x`,`y`, `seq`, `dx`,`dy` (clamped to ±2000 CSS px) |
 | `key` | `tabId`, `action`: `down`\|`up`, `key` (KeyboardEvent.key, ≤ 32 chars) |
@@ -72,7 +75,7 @@ frames are type 2: `[2][u16 len][tabId][u32 seq][jpeg]` (type 1, without `seq`, 
 
 **Coordinates are fractions of a given frame.** Every pointer message names the `seq` of the frame the person was
 looking at. The runner keeps the geometry of the last 64 frames per tab (`{epoch, w, h}` in CSS px, from the
-screencast's `metadata.deviceWidth/deviceHeight`, or the fallback screenshot's `cssVisualViewport`) and maps
+screencast's `metadata.deviceWidth/deviceHeight`) and maps
 `x*w`, `y*h` with that frame's geometry. Input for an unknown `seq`, or a frame of an earlier document epoch (the page
 navigated, or was blocked meanwhile), is dropped: a click aimed at an old page never lands on the new one. A frame with
 pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot be clicked.
@@ -83,7 +86,10 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
   non-owner is dropped. One tab per dashboard: taking a second card releases the first.
 - Control ends on `release`, when the owner socket closes, when the tab is blocked or closes, and when the attachment
   goes away. Each end releases held mouse buttons and keys in the page (no stuck Shift or pressed button).
-- A blocked tab (`--block`) can never be taken.
+- A blocked tab (`--block`) can never be taken: the runner answers `{"type":"owner","tabId","mine":false}`.
+- While an owner has sent a size, the tab's screencast runs as JPEG q85 at up to `w`×`h` (restarted; the viewport and
+  device scale factor are untouched). It returns to the default (q55, 900×700) on release, owner gone, block, close,
+  detach or queue overflow, and is never restarted while blocked.
 
 ## Runner side
 
@@ -93,7 +99,8 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
 - Per-tab queue: in order, except that a pending mouse `move` is replaced by a newer one; 256 items at most (overflow
   empties it and releases held input); each dispatch has a 2 s timeout so a hung page does not block the queue.
   `stats.inputsDropped` counts dropped input.
-- Events (dashboard and JSONL log): `node:input` with `kind` only (`take`, `release`, `click`, `text`, `key` for
+- Tab messages carry `win` (one id per attached context, `win1`, `win2`…) and `opener` (tab id of the opener, when known); ids only, never URLs.
+- Events (dashboard and JSONL log): `node:input` with `kind` only (`take`, `release`, `reload`, `click`, `text`, `key` for
   named keys), never keys, text or coordinates. Tokens are never logged.
 
 `attach.mjs`
@@ -107,12 +114,27 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
   These go through Chromium's input pipeline (CDP `Input.*`): events are trusted, focus, selection and default
   actions work as for a person, and hit testing reaches cross-origin iframes (CAPTCHA widgets). A key outside
   Playwright's US layout (`ç`, `é` typed directly) falls back to `insertText`. A key or button `up` without its `down`
-  is ignored. No `Runtime.evaluate`, no navigation, no arbitrary CDP from the dashboard.
+  is ignored. No `Runtime.evaluate`, no arbitrary CDP from the dashboard; the only navigation is `reload` (owner only).
 
 ## Dashboard side (`site/`)
 
-- After `control on:true`, each open card shows **Take control**; while controlled, **Give back to the bot**. The
-  controlled card is the only one shown, large, with an amber border.
+- One card per window (`win` of the tab and snapshot messages; a tab without it is a window of its own). Top to bottom:
+  a tab strip (a badge with the first letter of the host and the title, truncated; the active one highlighted; blocked
+  tabs show `host · blocked`; closed tabs fade and leave after the grace period), the toolbar (reload button, the one
+  `h2` with `tabId · status · url` of the active tab, Take control / Give back), the picture, the active tab's event
+  log. Every tab keeps its own canvas, frame state, `seq` and log; the visible canvas has class `active`, the others
+  `hidden`. Clicking a strip tab activates it. A new tab becomes active (Chrome focuses new tabs and popups); when the
+  active tab closes, the active one becomes its opener if still open, else the tab to its right, else to its left.
+- Control is per window: **Take control** sets `win.ctl` and sends `take{tabId: active, w, h}` (`w`,`h`: the picture
+  area in device pixels, clamped like the runner does); **Give back** clears it and sends `release`. While `win.ctl`,
+  whenever the active tab changes (click, new tab, closed tab) the dashboard sends the key ups held on the old tab,
+  `release` for it (the runner lets go of held buttons) and then `take` for the new one, so control follows a popup
+  and comes back to the opener. A tab that cannot be taken (blocked) stays active without control and is taken again
+  when it opens. `owner mine:false` for the active open tab clears `win.ctl` (taken elsewhere or refused); the
+  `mine:false` answering the dashboard's own `release` is counted and ignored. Taking another window gives the first
+  back. Input goes only to the owned, active, open tab; a stale `mine:true` is answered with `release`.
+- While controlled, the card is the only one shown, large, with an amber border; a resize of the picture area sends
+  `view{tabId,w,h}` (debounced 300 ms). The reload button (shown only while controlled) sends `reload{tabId: active}`.
 - Pointer: `pointerdown` captures the pointer; `mousedown` sends `down` with `e.detail` as click count (double/triple
   click); moves are throttled to one per animation frame. The canvas uses `object-fit: contain; object-position: top
   center`, so the image rectangle is computed from `canvas.width/height` and `getBoundingClientRect`; a press outside
@@ -155,8 +177,8 @@ real mouse movement; the bot fails it, then waits 5 minutes for a person.
    pairing code confirmed in the terminal, or a dashboard served from `127.0.0.1` by the runner, would close it.
 2. Bot checks may still fail because the browser is headless (fingerprint), whatever the input quality. A headed or
    the person's own Chrome over CDP is a separate track.
-3. Latency: frames are throttled to 10 fps, JPEG q55, 900 px. Fine for clicks and typing; a slider CAPTCHA may want a
-   higher rate while a card is controlled.
+3. Latency: frames come as the page changes, at most 10 per second (30 while a tab is controlled with a size), JPEG q55 up to 900×700 (q85 at the card's size
+   while controlled). Fine for clicks and typing and for a slider CAPTCHA.
 4. JavaScript dialogs (`alert`, `confirm`) are not shown; the script handles them as before.
 5. AltGr on Windows arrives as Ctrl+Alt; HTML5 drag-and-drop and file pickers do not work.
 6. A `live.ask(page, 'Solve the check')` banner on the card, resolved on `release`, would let the script ask for help.

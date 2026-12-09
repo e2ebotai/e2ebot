@@ -1,4 +1,5 @@
 // Library entry: liveView() for any Playwright BrowserContext, plus the building blocks.
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -23,6 +24,7 @@ export function envOptions(env = process.env) {
   if (flag(env.E2E_BOT_VALUES)) o.values = true;
   if (flag(env.E2E_BOT_FULL_URLS)) o.fullUrls = true;
   if (flag(env.E2E_BOT_INTERACTIVE)) o.interactive = true;
+  if (env.E2E_BOT_PROFILE) o.profile = env.E2E_BOT_PROFILE; // used by the CLI only
   return o;
 }
 
@@ -115,5 +117,59 @@ export async function launchChromium(opts = {}) {
     if (o.executablePath || o.channel || !/Executable doesn't exist|playwright install/i.test(e.message)) throw e;
     await installChromium();
     return chromium.launch(o);
+  }
+}
+
+/**
+ * Launches headless Chromium with a persistent profile in `dir` (created if missing; cookies and logins stay on disk) and
+ * returns its BrowserContext (its first page is a blank one). Same binary and install-on-missing rules as launchChromium.
+ * Rejects with `err.code === 'PROFILE_IN_USE'` when another browser holds the profile.
+ */
+export async function launchPersistentChromium(dir, opts = {}) {
+  if (typeof dir !== 'string' || !dir) throw new Error('e2e.bot: a profile directory is required');
+  const { chromium } = await import('playwright-core');
+  dir = path.resolve(dir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const o = { headless: true, ...opts };
+  if (!o.executablePath && process.env.E2E_BOT_CHROME_EXE) o.executablePath = process.env.E2E_BOT_CHROME_EXE;
+  // Another browser holds the profile when Chromium's SingletonLock (Linux, Windows: a symlink "<host>-<pid>") or our own
+  // lock file names a live pid. Chromium on macOS keeps its lock elsewhere, hence the second file, which also makes two
+  // e2e.bot runs refuse each other. A stale lock (dead pid) is ignored.
+  const alive = pid => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  const ours = path.join(dir, '.e2e-bot.lock');
+  const busy = () => Object.assign(new Error(`profile ${dir} is in use by another browser`), { code: 'PROFILE_IN_USE' });
+  try { if (alive(Number(/-(\d+)$/.exec(fs.readlinkSync(path.join(dir, 'SingletonLock')))?.[1]))) throw busy(); } catch (e) { if (e.code === 'PROFILE_IN_USE') throw e; }
+  // Our lock is published atomically WITH its content: the pid is written to a unique temp file, which is hard-linked to the
+  // lock name (EEXIST: held). So the lock never exists empty. An existing lock is taken over only when it is a regular file
+  // naming a dead pid (re-read right before unlinking, one retry); anything else (live pid, symlink, empty or unreadable
+  // content, a second race) refuses. The residual race of two takeovers is covered by Chromium's own profile singleton.
+  let locked = false;
+  const unlock = () => { if (!locked) return; locked = false; try { if (Number(fs.readFileSync(ours, 'utf8')) === process.pid) fs.unlinkSync(ours); } catch {} };
+  const tmp = path.join(dir, `.e2e-bot.lock.${process.pid}.${Math.random().toString(36).slice(2)}`);
+  try {
+    fs.writeFileSync(tmp, String(process.pid), { flag: 'wx', mode: 0o600 });
+    for (let attempt = 0; !locked; attempt++) {
+      try { fs.linkSync(tmp, ours); locked = true; } catch (e) {
+        if (e.code !== 'EEXIST' || attempt) throw e.code === 'EEXIST' ? busy() : e;
+        let st; try { st = fs.lstatSync(ours); } catch { continue; } // vanished meanwhile: retry once
+        if (!st.isFile()) throw busy();
+        const read = () => { try { return fs.readFileSync(ours, 'utf8'); } catch { return null; } };
+        const text = read(), pid = text !== null && /^\d+$/.test(text) ? Number(text) : 0;
+        if (!pid || alive(pid)) throw busy(); // empty, unparseable or live: in use
+        if (read() !== text) throw busy();
+        try { fs.unlinkSync(ours); } catch {}
+      }
+    }
+  } finally { try { fs.unlinkSync(tmp); } catch {} }
+  const inUse = e => /SingletonLock|ProcessSingleton|profile appears to be in use/i.test(e?.message || '');
+  const start = async () => ctxOf(await chromium.launchPersistentContext(dir, o));
+  const ctxOf = ctx => {
+    const close = ctx.close.bind(ctx); ctx.close = async (...a) => { try { return await close(...a); } finally { unlock(); } };
+    process.once('exit', unlock);
+    return ctx;
+  };
+  try { return await start(); } catch (e) {
+    if (o.executablePath || o.channel || !/Executable doesn't exist|playwright install/i.test(e.message)) { unlock(); throw inUse(e) ? busy() : e; }
+    try { await installChromium(); return await start(); } catch (e2) { unlock(); throw inUse(e2) ? busy() : e2; }
   }
 }

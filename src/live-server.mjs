@@ -20,6 +20,7 @@ const MAX_PRE_HELLO = 1024; // bytes a socket may send before it holds control
 const MAX_INPUT_QUEUE = 256; // per tab; overflow drops the queue and releases held buttons and keys
 const INPUT_TIMEOUT = 2000; // ms a single dispatch may take before the queue moves on
 const FRAME_METAS = 64; // geometry of the last frames sent per tab, looked up by the seq an input names
+const MIN_VIEW = [320, 240], MAX_VIEW = [2560, 1600]; // device pixels of the controlled card's picture
 const MOUSE_ACTIONS = new Set(['move', 'down', 'up']);
 const BUTTONS = new Set(['left', 'middle', 'right', 'none']);
 const digest = s => crypto.createHash('sha256').update(String(s)).digest();
@@ -27,13 +28,21 @@ const sameSecret = (a, b) => typeof a === 'string' && typeof b === 'string' && c
 const token = () => crypto.randomBytes(16).toString('base64url');
 const frac = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
 const short = (v, n) => typeof v === 'string' && v.length > 0 && v.length <= n;
+// Size of the dashboard's picture area: both w and h integers (clamped), or neither (undefined); null = invalid.
+const viewSize = (m, required) => {
+  if (m.w === undefined && m.h === undefined) return required ? null : undefined;
+  if (!Number.isInteger(m.w) || !Number.isInteger(m.h)) return null;
+  return { w: Math.max(MIN_VIEW[0], Math.min(MAX_VIEW[0], m.w)), h: Math.max(MIN_VIEW[1], Math.min(MAX_VIEW[1], m.h)) };
+};
 /** Validates one input message; returns a normalised copy, or null (dropped). */
 export function parseInput(m) {
   if (!m || typeof m !== 'object' || Array.isArray(m) || !short(m.tabId, 64)) return null;
   const seq = m.seq;
   const at = () => frac(m.x) && frac(m.y) && Number.isInteger(seq) && seq >= 0;
   switch (m.type) {
-    case 'take': case 'release': return { kind: m.type, tabId: m.tabId };
+    case 'release': case 'reload': return { kind: m.type, tabId: m.tabId };
+    case 'take': { const v = viewSize(m, false); return v === null ? null : v ? { kind: 'take', tabId: m.tabId, ...v } : { kind: 'take', tabId: m.tabId }; }
+    case 'view': { const v = viewSize(m, true); return v ? { kind: 'view', tabId: m.tabId, ...v } : null; }
     case 'mouse':
       if (!at() || !MOUSE_ACTIONS.has(m.action)) return null;
       if (m.action !== 'move' && (!BUTTONS.has(m.button) || m.button === 'none')) return null;
@@ -82,7 +91,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const allowedSet = new Set(allowed);
   const dash = new URL(dashboardUrl || allowed[0] + '/');
   if (!allowedSet.has(dash.origin)) throw new Error(`e2e.bot: dashboardUrl ${dash.href} is not on an allowed origin`);
-  let boundPort = null, closed = false, closing = null, nextTab = 1, logStream = null, logBroken = false, logDropped = 0;
+  let boundPort = null, closed = false, closing = null, nextTab = 1, nextWin = 1, logStream = null, logBroken = false, logDropped = 0;
   const tabs = new Map(); const gone = new Set(); const events = []; const clients = new Set(); const waiters = new Set();
   const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0, inputs: 0, inputsDropped: 0 };
   // Interactive mode: a single-use claim token (in the dashboard URL fragment), exchanged on the first hello for a
@@ -141,7 +150,10 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   };
   const bcastText = t => { log(t); for (const c of clients) sendText(c, t); };
   const bcast = o => bcastText(JSON.stringify(o));
-  const tabInfo = t => ({ tabId: t.tabId, url: t.url, title: t.title, status: t.status });
+  // win and opener are ids only (never URLs); opener only when known.
+  const where = t => ({ ...(t.win ? { win: t.win } : {}), ...(t.opener ? { opener: t.opener } : {}) });
+  const tabInfo = t => ({ tabId: t.tabId, url: t.url, title: t.title, status: t.status, ...where(t) });
+  const blockedMsg = t => ({ type: 'blocked', tabId: t.tabId, url: t.url, ...where(t) });
   const tab = id => { let t = tabs.get(id); if (!t) tabs.set(id, t = { tabId: id, url: '', title: '', status: 'open', frame: null }); return t; };
   const isBlocked = id => tabs.get(id)?.status === 'blocked';
   function flush(ws) {
@@ -204,6 +216,15 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     },
     /** New tab id, unique for the life of this server (never reused, so late messages cannot hit a newer tab). */
     newTabId: () => 'tab' + nextTab++,
+    /** New window id ('win1', 'win2'...): one per attached BrowserContext, never reused. */
+    newWinId: () => 'win' + nextWin++,
+    /** Creates the tab record with its window and opener (a tab id or null). Call once, before update/event/frame. */
+    open(tabId, { win, opener } = {}) {
+      if (closed || gone.has(tabId)) return;
+      const t = tab(tabId);
+      t.win = typeof win === 'string' && win ? win.slice(0, 64) : undefined;
+      t.opener = typeof opener === 'string' && opener ? opener.slice(0, 64) : undefined;
+    },
     /** Tab metadata. Ignored while the tab is blocked. */
     update(tabId, patch = {}) {
       if (closed || gone.has(tabId) || isBlocked(tabId)) return;
@@ -230,13 +251,13 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       const t = tab(tabId);
       if ((t.status === 'blocked') === !!on) {
         if (on && url === null) url = t.openUrl ?? '';
-        if (on && typeof url === 'string' && str(url) !== t.url) { t.url = str(url); bcast({ type: 'blocked', tabId, url: t.url }); }
+        if (on && typeof url === 'string' && str(url) !== t.url) { t.url = str(url); bcast(blockedMsg(t)); }
         return;
       }
       t.status = on ? 'blocked' : 'open';
       if (on) { t.frame = null; t.views?.clear(); for (const c of clients) c.pending.delete(tabId); t.openUrl = t.url; const o = owners.get(tabId); if (o) release(tabId, o); }
       if (typeof url === 'string') t.url = str(url); else if (!on) t.url = t.openUrl ?? t.url;
-      bcast(on ? { type: 'blocked', tabId, url: t.url } : { type: 'tab', tab: tabInfo(t) });
+      bcast(on ? blockedMsg(t) : { type: 'tab', tab: tabInfo(t) });
     },
     isBlocked,
     /**
@@ -345,17 +366,18 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       const prev = owners.get(tabId); if (prev && prev !== ws) release(tabId, prev);
       owners.set(tabId, ws); sendJson(ws, { type: 'owner', tabId, mine: true });
       event(tabId, { type: 'node:input', ts: Date.now(), kind: 'take' });
+      if (ev.w) enqueue(tabId, { kind: 'view', tabId, w: ev.w, h: ev.h }); // sharper picture while controlled
       return;
     }
-    if (ev.kind === 'release') return void release(tabId, ws);
+    if (ev.kind === 'release') { if (owners.get(tabId) !== ws) return void sendJson(ws, { type: 'owner', tabId, mine: false }); return void release(tabId, ws); }
     if (owners.get(tabId) !== ws || isBlocked(tabId)) { stats.inputsDropped++; return; }
     if (ev.seq !== undefined) {
       const view = tabs.get(tabId).views?.get(ev.seq);
       if (!view) { stats.inputsDropped++; return; } // unknown frame, or a frame without geometry: never guess
       ev.view = view;
     }
-    if ((ev.kind === 'mouse' && ev.action === 'down') || ev.kind === 'text' || (ev.kind === 'key' && ev.action === 'down' && ev.key.length > 1))
-      event(tabId, { type: 'node:input', ts: Date.now(), kind: ev.kind === 'mouse' ? 'click' : ev.kind === 'text' ? 'text' : 'key' }); // kind only: never keys, text or coordinates
+    if ((ev.kind === 'mouse' && ev.action === 'down') || ev.kind === 'text' || ev.kind === 'reload' || (ev.kind === 'key' && ev.action === 'down' && ev.key.length > 1))
+      event(tabId, { type: 'node:input', ts: Date.now(), kind: ev.kind === 'mouse' ? 'click' : ev.kind === 'text' ? 'text' : ev.kind === 'reload' ? 'reload' : 'key' }); // kind only: never keys, text or coordinates
     enqueue(tabId, ev);
   }
 

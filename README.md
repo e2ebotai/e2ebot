@@ -4,7 +4,7 @@ Watch headless Playwright/Chromium tabs live in your browser.
 
 Your tests keep running headless. e2e.bot streams each tab (screencast frames, plus a short event log of clicks,
 inputs, navigations, console messages and requests) to a WebSocket on `127.0.0.1`. The dashboard at
-**https://e2e.bot** shows every tab as a card. Nothing leaves your machine: the dashboard is a static page, and your
+**https://e2e.bot** shows every window (browser context) as a card with a strip of its tabs. Nothing leaves your machine: the dashboard is a static page, and your
 browser connects straight to the local runner.
 
 ```bash
@@ -53,6 +53,7 @@ Options:
 | `--values` | `E2E_BOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2E_BOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | `--interactive` | `E2E_BOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). |
+| `--profile <dir>` | `E2E_BOT_PROFILE` | Headless persistent Chromium profile in this folder (created if missing): cookies and logins stay on disk between runs, and its first blank tab is the first page. It keeps logins on disk: use a dedicated folder, never your everyday Chrome profile. A profile another browser holds is refused (exit 1). CLI and `launchPersistentChromium(dir)` only, not the Playwright Test fixtures. |
 | | `E2E_BOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
 | | `E2E_BOT_LOG` | Append the run's text messages to this JSONL file (see below). |
 | | `E2E_BOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
@@ -69,9 +70,9 @@ folder's permissions, so point it at a private folder. Lines are dropped, with a
 
 Some pages need a person: a "prove you are human" check, a consent wall, a form only you can fill. With
 `--interactive` the runner prints a **control link** (`…/?port=<n>#control=<run>.<token>`) and opens it instead of the
-plain dashboard. On that dashboard each open card has a **Take control** button: the card grows, and your clicks,
+plain dashboard. On that dashboard each card has a **Take control** button: the card grows, and your clicks,
 scrolls and typing on it go to that headless tab as trusted input (`isTrusted`, through Playwright's mouse and
-keyboard, cross-origin iframes included). **Give back to the bot** ends it. Your script waits for the result as usual,
+keyboard, cross-origin iframes included). Take control is available for an open active tab (not while it is blocked). Control follows new tabs and popups of the controlled window only (they become the active tab); while controlled, a ↻ button reloads the active tab. **Give back to the bot** ends it. Your script waits for the result as usual,
 e.g. `await page.waitForURL('**/welcome', { timeout: 0 })`. `npx e2e.bot demo --interactive` ends with such a check.
 
 - The link is single use: the first dashboard that opens it gets a session (kept in that browser tab's

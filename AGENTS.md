@@ -45,20 +45,23 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
   Use it only when the person asked to take over. The line `[e2e.bot] interactive: control link (single use) <url>`
   holds a token: give that URL to the person only, never log it elsewhere. Wait for the effect of their action in
   the script (`page.waitForURL`, `locator.waitFor`); the JSONL log shows `node:input` events (`take`, `release`,
-  `click`, `text`, `key`; kind only).
+  `click`, `text`, `key`, `reload`; kind only).
+- `--profile <dir>` (or `E2E_BOT_PROFILE`) keeps cookies and logins in that folder between runs (first page reused).
+  Use a dedicated folder, never the person's everyday Chrome profile; do not pass one unless asked.
 
 **While it runs**
 - `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
   Its line `[e2e.bot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
 - To see what happened without looking at the video (frames are not logged), set `E2E_BOT_LOG` to a **new file per run** (it appends, and tab ids
   restart at `tab1` each run). One JSON object per line:
-  - `{"type":"tab","tab":{"tabId","url","title","status":"open"}}` (a new tab, a change of its URL or title, or the tab shown
+  - `{"type":"tab","tab":{"tabId","url","title","status":"open","win","opener"?}}` (`win`: one id per browser context, tabs
+    of a context are one window; `opener`: tab id of the page that opened it; a new tab, a change of its URL or title, or the tab shown
     again after a block; may repeat)
   - `{"type":"event","tabId","ev":{"type",…}}`. Page events: `click`, `console.log`/`console.error`/…, `error`,
     `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
     `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
     `node:popup`, `node:close`, `node:input` (`--interactive` only).
-  - `{"type":"blocked","tabId","url"}` (`url`: the header text above; when only an iframe is blocked, the URL
+  - `{"type":"blocked","tabId","url","win","opener"?}` (`url`: the header text above; when only an iframe is blocked, the URL
     already shown, or the origin only for a tab blocked when attached; repeats when a blocked tab moves to another
     blocked URL) and `{"type":"closed","tabId"}`
   Filter it with `grep`/`jq` (for example
@@ -79,7 +82,7 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 | Path | What |
 |---|---|
 | `bin/e2e.bot.mjs` | CLI (argument parsing, `demo`/`open`/`run`, shutdown) |
-| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `tap.js` (in-page event tap), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `tap.js` (in-page event tap), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `site/` | static dashboard deployed to https://e2e.bot (English by default, Portuguese when the browser's first preferred language is `pt*`) |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2e.bot demo` |
 | `test/run.mjs` | test suite |
@@ -89,6 +92,7 @@ Commands:
 ```bash
 npm test                 # whole suite, headless; run it after every change
 npm run demo -- --no-open
+npm run e2e             # headless end-to-end run of the CLI and the dashboard (test/e2e.mjs)
 npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
 ```
 
@@ -102,5 +106,13 @@ Rules:
 - Security-sensitive code (`attach.mjs` blocking and URL cleaning, `live-server.mjs` origin checks, `tap.js` masking)
   must fail closed: when something cannot be read or checked, hide the tab, drop the event or mask the value.
   Add a test for each case.
+- `npm test` is not enough to call a change done. Before saying it works, and before any merge or publish, run
+  `npm run e2e` (`node test/e2e.mjs [<repo dir>]`): the real CLI from the working tree (`demo`, `open`, `run`) with the
+  dashboard from `site/` served locally and opened in a headless browser on the live server's port. It checks that
+  windows, tabs, frames and events show up, blocked tabs show only the origin and the rule, the exit leaves nothing
+  running, and the dashboard and pages log no console errors. Run the same on `master` (`node test/e2e.mjs <master
+  checkout>`) and compare, so a regression shows up as a difference. Headless only: never open the person's browser
+  (`--no-open`/`E2E_BOT_OPEN=0`); any Chrome for Testing it starts needs `--headless=new --use-mock-keychain` (on macOS
+  Chrome waits for the Keychain before any network request, so headless it would load no page).
 - Site deploys (`scripts/deploy-site.sh`, needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) and npm publishes
   are done only when the person asks; a publish needs the person's npm two-factor approval.

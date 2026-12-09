@@ -66,7 +66,8 @@
   },
   "scripts": {
     "demo": "node bin/e2e.bot.mjs demo",
-    "test": "node test/run.mjs",
+    "test": "node --test-force-exit test/run.mjs",
+    "e2e": "node test/e2e.mjs",
     "deploy:site": "scripts/deploy-site.sh"
   }
 }

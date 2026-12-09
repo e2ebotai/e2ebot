@@ -44,10 +44,10 @@ export function stop() {
   return new Promise(r => { if (!server?.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
 }
 
-export async function scenario(ctx, { durationMs = 60000, interactive = false, log = console.log } = {}) {
+export async function scenario(ctx, { durationMs = 60000, interactive = false, firstPage, log = console.log } = {}) {
   if (!base) throw new Error('demo: start() first');
   const t0 = Date.now();
-  const p1 = await ctx.newPage(); await p1.goto(base + '/test/a');
+  const p1 = firstPage || await ctx.newPage(); await p1.goto(base + '/test/a');
   for (let i = 0; i < 2; i++) await (await ctx.newPage()).goto(base + '/test/clock');
   const login = await ctx.newPage(); await login.goto(base + '/test/login'); await login.fill('#u', 'demo-user');
   await p1.bringToFront(); await sleep(1500);
