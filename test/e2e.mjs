@@ -18,8 +18,8 @@ let failures = 0;
 const check = (name, ok, detail = '') => { if (!ok) failures++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); return ok; };
 
 async function waitFor(fn, ms = 15000, step = 200) {
-  const t0 = Date.now(); let last;
-  while (Date.now() - t0 < ms) { try { last = await fn(); if (last) return last; } catch (e) { last = null; } await sleep(step); }
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) { try { const last = await fn(); if (last) return last; } catch {} await sleep(step); }
   return false;
 }
 

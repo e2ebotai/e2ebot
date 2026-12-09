@@ -90,10 +90,10 @@ let browser;
 before(async () => { browser = await launchChromium(); });
 after(async () => { await browser?.close(); });
 
-async function setup(opts = {}) {
-  const live = createLive({ port: 0 }); await live.listen();
+async function setup(opts = {}, liveOpts = {}, ctxOpts = {}) {
+  const live = createLive({ port: 0, ...liveOpts }); await live.listen();
   const v = viewer(live.port); await v.open();
-  const ctx = await browser.newContext();
+  const ctx = await browser.newContext(ctxOpts);
   const att = await attachLive(ctx, { live, ...opts });
   const s = { live, v, ctx, att, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
   unclosed.add(s); return s;
@@ -216,13 +216,12 @@ test('live server: JSONL log written once per message, mode 600', async () => {
 const claimOf = live => decodeURIComponent(new URL(live.controlUrl).hash.slice('#control='.length)).split('.').pop();
 const sendj = (v, o) => v.ws.send(JSON.stringify(o));
 const lastOf = (v, type, f = () => true) => [...v.msgs].reverse().find(m => m.type === type && f(m));
-async function setupInteractive(opts = {}, ctxOpts = {}) {
-  const live = createLive({ port: 0, interactive: true }); await live.listen();
-  const v = viewer(live.port); await v.open();
-  const ctx = await browser.newContext({ viewport: { width: 800, height: 600 }, ...ctxOpts });
-  const att = await attachLive(ctx, { live, ...opts });
-  const s = { live, v, ctx, att, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
-  unclosed.add(s); return s;
+const setupInteractive = (opts = {}, ctxOpts = {}) => setup(opts, { interactive: true }, { viewport: { width: 800, height: 600 }, ...ctxOpts });
+// A second socket of the same dashboard session as s.v (it holds the claim but is not the owner).
+async function joinControl(s) {
+  const other = viewer(s.live.port); await other.open();
+  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  return other;
 }
 // Claims control on viewer v, takes the page's tab and waits for a frame of it; returns its tab id.
 async function control(s, page, v = s.v) {
@@ -322,8 +321,7 @@ test('remote input: held keys go up when control ends (release, detach); only th
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
   const id = await control(s, p);
   // Another socket of the same dashboard session is not the owner: its input is dropped.
-  const other = viewer(s.live.port); await other.open();
-  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  const other = await joinControl(s);
   await until(() => other.seq.has(id), 5000, 'frame on other');
   click(other, id, 420, 320); await sleep(400);
   assert.equal(await p.locator('#cb').isChecked(), false, 'non-owner input dropped');
@@ -477,8 +475,7 @@ test('remote input: a non-owner release is answered mine:false and leaves the ow
   const s = await setupInteractive();
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
   const id = await control(s, p);
-  const other = viewer(s.live.port); await other.open();
-  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  const other = await joinControl(s);
   sendj(other, { type: 'release', tabId: id }); await until(() => lastOf(other, 'owner', m => m.tabId === id && m.mine === false), 3000, 'non-owner reply');
   assert.equal(other.msgs.filter(m => m.type === 'owner').length, 1, 'exactly one reply');
   await sleep(300);

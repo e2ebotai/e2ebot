@@ -68,7 +68,7 @@
   addEventListener('beforeunload', () => emit('beforeunload'));
   const abs = u => { try { return new URL(u, document.baseURI).href; } catch { return str(u); } };
   const of = window.fetch;
-  if (of) window.fetch = function (i, init) {
+  if (of) window.fetch = function (i) {
     let u = ''; try { u = abs(i && i.url || i); } catch {}
     if (!u) return of.apply(this, arguments); // URL unknown: it cannot be checked against block rules, so no event
     emit('fetch-start', { u });

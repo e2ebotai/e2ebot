@@ -35,7 +35,7 @@ const FOCUS_SCRIPT = `on run argv
   end tell
   return "none"
 end run`;
-export function focusChromeTab(url, log = console.log) {
+function focusChromeTab(url) {
   return new Promise(res => {
     // The default port also matches a dashboard opened with an explicit ?port=8787.
     let alt = url; try { const u = new URL(url); if (!u.searchParams.has('port')) { u.searchParams.set('port', '8787'); alt = u.href; } } catch {}
@@ -60,6 +60,6 @@ export async function showDashboard(live, { waitMs = 3000, log = console.log, si
   if (live.closed || signal?.aborted) return; // the run ended while waiting: do not open a tab for a server that is gone
   if (seen) {
     log('dashboard connected');
-    if (process.platform === 'darwin') await focusChromeTab(url, log);
+    if (process.platform === 'darwin') await focusChromeTab(url);
   } else { openUrl(url, log); log('opened dashboard ' + url); }
 }

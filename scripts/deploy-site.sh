@@ -8,17 +8,33 @@ set +x
 set -euo pipefail
 WRANGLER=wrangler@4.172.0
 cd "$(dirname "$0")/.."
-secret() { [ -f ".secrets/$1" ] && tr -d '\n\r' < ".secrets/$1"; }
-if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then CLOUDFLARE_API_TOKEN=$(secret cloudflare-token || true); export CLOUDFLARE_API_TOKEN; fi
-if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then CLOUDFLARE_ACCOUNT_ID=$(secret cloudflare-account-id || true); export CLOUDFLARE_ACCOUNT_ID; fi
-[ -n "${CLOUDFLARE_API_TOKEN:-}" ] || { echo "set CLOUDFLARE_API_TOKEN (or .secrets/cloudflare-token)" >&2; exit 1; }
-[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || { echo "set CLOUDFLARE_ACCOUNT_ID (or .secrets/cloudflare-account-id)" >&2; exit 1; }
-out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+secret() { [ -f ".secrets/$1" ] && tr -d '\n\r' <".secrets/$1"; }
+if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+  CLOUDFLARE_API_TOKEN=$(secret cloudflare-token || true)
+  export CLOUDFLARE_API_TOKEN
+fi
+if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+  CLOUDFLARE_ACCOUNT_ID=$(secret cloudflare-account-id || true)
+  export CLOUDFLARE_ACCOUNT_ID
+fi
+[ -n "${CLOUDFLARE_API_TOKEN:-}" ] || {
+  echo "set CLOUDFLARE_API_TOKEN (or .secrets/cloudflare-token)" >&2
+  exit 1
+}
+[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || {
+  echo "set CLOUDFLARE_ACCOUNT_ID (or .secrets/cloudflare-account-id)" >&2
+  exit 1
+}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
 cp site/index.html site/dashboard.js site/dashboard.css site/_headers "$out/"
 for f in dashboard.js dashboard.css; do
   v=$(shasum "site/$f" | cut -c1-8)
   sed -i.bak "s#\"$f\"#\"$f?v=$v\"#" "$out/index.html"
 done
 rm -f "$out/index.html.bak"
-grep -q 'dashboard.js?v=' "$out/index.html" && grep -q 'dashboard.css?v=' "$out/index.html" || { echo "cache-bust failed" >&2; exit 1; }
+if ! { grep -q 'dashboard.js?v=' "$out/index.html" && grep -q 'dashboard.css?v=' "$out/index.html"; }; then
+  echo "cache-bust failed" >&2
+  exit 1
+fi
 npx --yes "$WRANGLER" pages deploy "$out" --project-name "${CF_PAGES_PROJECT:-e2e-bot}" --branch "${CF_PAGES_BRANCH:-main}" --commit-dirty=true

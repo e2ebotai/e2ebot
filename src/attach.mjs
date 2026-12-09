@@ -21,7 +21,7 @@ const normUrl = u => { try { const x = new URL(u); x.username = ''; x.password =
 // Header text for a blocked URL: the origin plus what the matching rule itself says (never a path, query or
 // fragment taken from the page), and "…" when the URL goes on past it.
 const more = x => x.pathname !== '/' || !!x.search || !!x.hash;
-const originView = (x, n) => x.origin + (more(x) ? '/…' : '');
+const originView = x => x.origin + (more(x) ? '/…' : '');
 // An http(s) URL, or the creator's URL of a blob: URL; null otherwise.
 const httpUrl = u => {
   let x; try { x = new URL(u); if (x.protocol === 'blob:') x = new URL(x.pathname); } catch { return null; }
@@ -106,7 +106,7 @@ export function cleanUrl(u, fullUrls = false) {
 const EVT_KEYS = ['type', 'docId', 'seq', 'ts', 'readyState', 'top', 'late', 'tag', 'id', 'text', 'masked', 'value', 'message', 'src', 'line', 'reason', 'to', 'state', 'u', 'status', 'error'];
 // URL fields are kept whole so block rules see the complete URL; they are shortened only after cleaning. An event
 // with a URL too long to inspect is dropped.
-export const URL_KEYS = ['u', 'src', 'to'];
+const URL_KEYS = ['u', 'src', 'to'];
 const MAX_URL = 16384;
 function sanitize(evt) {
   const o = {};

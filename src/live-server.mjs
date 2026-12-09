@@ -127,7 +127,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
           if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');
           fs.fchmodSync(fd, 0o600);
           logStream = fs.createWriteStream(logFile, { fd });
-        } catch (e) { fs.closeSync(fd); throw new Error(`${logFile} cannot be made private (0600): ${e.message}`); }
+        } catch (e) { fs.closeSync(fd); throw new Error(`${logFile} cannot be made private (0600): ${e.message}`, { cause: e }); }
         logStream.on('error', e => disableLog(e.message));
       } catch (e) { return disableLog(e.message); }
     }
