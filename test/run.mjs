@@ -77,6 +77,7 @@ function viewer(port, origin = ORIGIN) {
 
 // Width and height from a JPEG's SOF marker.
 function jpegSize(b) {
+  if (!b) return null; // no frame yet
   for (let i = 2; i + 9 < b.length;) {
     if (b[i] !== 0xff) return null;
     const m = b[i + 1];
