@@ -16,7 +16,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "e2e.bot": "./bin/e2e.bot.mjs"
+    "e2e.bot": "bin/e2e.bot.mjs"
   },
   "exports": {
     ".": {
