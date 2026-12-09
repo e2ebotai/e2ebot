@@ -186,20 +186,20 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     }
     return b;
   };
-  // Header URL of a blocked tab: the newest blocked URL its main frame is going to (a pending navigation, through its
-  // redirect chain) or showing, as isBlocked.view() shows it (origin and rule only). Never a URL read from the page
-  // itself: undefined otherwise (only an iframe is blocked, a rule that matched no longer does, a URL cannot be read),
-  // and the header keeps the URL it shows, which was already streamed.
+  // Header URL of a blocked tab. When its main frame is going to (a pending navigation, newest first, through its
+  // redirect chain) or showing a blocked URL: isBlocked.view() of it (origin and rule only; '' for a URL that is not
+  // http(s), or a rule that no longer matches). Otherwise (only an iframe is blocked, a URL cannot be read): null, the
+  // URL shown before the block. Never a URL read from the page itself.
   const blockedAt = rec => {
     try {
       const main = rec.page.mainFrame();
       for (const r of [...rec.pending].reverse()) {
         if (frameOf(r) !== main) continue;
-        try { for (let x = r; x; x = x.redirectedFrom()) { const v = isBlocked.view(x.url()); if (v) return v; } } catch {}
+        try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return isBlocked.view(x.url()); } catch {}
       }
-      return isBlocked.view(main.url()) || undefined;
+      const u = main.url(); if (isBlocked(u)) return isBlocked.view(u);
     } catch {}
-    return undefined;
+    return null;
   };
   const visible = rec => !detached && !rec.closed && !rec.blocked && !framesBlocked(rec);
   // Title (and URL) are read asynchronously: publish them only if no block/unblock and no navigation happened meanwhile.
@@ -342,8 +342,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     };
 
     rec.blocked = rec.hadBlock = framesBlocked(rec); // also records the blocked frames in rec.dirty
-    // Blocked at attach: nothing of it was streamed yet, so without a header from blockedAt() it shows the origin only.
-    if (rec.blocked) { let u = ''; try { u = page.url(); } catch {} live.block(tabId, true, blockedAt(rec) ?? originOf(u)); }
+    // Blocked at attach: nothing of it was streamed yet, so its URL before the block is its origin only.
+    if (rec.blocked) { let u = ''; try { u = page.url(); } catch {} live.update(tabId, { url: originOf(u) }); live.block(tabId, true, blockedAt(rec)); }
     else live.update(tabId, { url: clean(page.url()) });
 
     // A blocked navigation request holds the tab back until it fails, or until its frame commits that URL (a

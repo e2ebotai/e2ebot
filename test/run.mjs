@@ -290,6 +290,21 @@ test('blocked: the header names the newest URL of a blocked-to-blocked redirect'
   await nav; await s.done();
 });
 
+test('blocked: the header clears for a non-http URL and goes back when a blocked main-frame request does not commit', async () => {
+  const s = await setup({ block: ['/login', '/nocontent', /^data:/] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/host'); const id = s.att.tabIdOf(p);
+  const last = () => s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).at(-1)?.url;
+  await p.evaluate(() => new Promise(res => { const f = document.getElementById('f'); f.onload = res; f.src = '/login'; }));
+  await until(() => last() === BASE + '/host', 3000, 'iframe block keeps the page URL');
+  await p.goto(BASE + '/nocontent').catch(() => {});
+  await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/nocontent'), 3000, 'pending 204');
+  await until(() => last() === BASE + '/host', 5000, 'back to the page URL after the 204');
+  await p.goto('data:text/html,<p>SECRET-DATA</p>').catch(() => {});
+  await until(() => last() === '', 5000, 'a blocked data: URL clears the header');
+  assert.ok(!s.v.text().includes('SECRET-DATA'));
+  await s.done();
+});
+
 test('blocked: --full-urls does not widen the header of a blocked tab', async () => {
   const s = await setup({ block: ['/login'], fullUrls: true });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);

@@ -46,10 +46,11 @@ export interface LiveServer {
   update(tabId: string, patch: { url?: string; title?: string }): void;
   event(tabId: string, ev: Record<string, unknown>): void;
   /**
-   * `url` replaces the URL shown for the tab. Without it, a block keeps the URL shown and an unblock goes back to the
-   * URL from before the block. Blocking a blocked tab again with a new `url` only updates its header.
+   * `url` replaces the URL shown for the tab; null is the URL from before the block. Without it, a block keeps the URL
+   * shown and an unblock goes back to the URL from before the block. Blocking a blocked tab again with a new `url` only
+   * updates its header.
    */
-  block(tabId: string, on: boolean, url?: string): void;
+  block(tabId: string, on: boolean, url?: string | null): void;
   isBlocked(tabId: string): boolean;
   frame(tabId: string, jpeg: Uint8Array): void;
   closeTab(tabId: string): void;
@@ -109,7 +110,8 @@ export function launchChromium(opts?: LaunchOptions): Promise<Browser>;
 export interface BlockMatch {
   (url: string): boolean;
   /**
-   * Header text of a blocked tab on `url`: its origin plus the matching rule as written ("…" when the URL goes on), or
+   * Header text of a blocked tab on `url`: its origin plus the matching rule as written (a URL rule normalized, "…"
+   * when the URL goes on), or
    * the origin only for an origin, RegExp or function rule. '' when not blocked, not http(s) or unparseable.
    */
   view(url: string): string;
