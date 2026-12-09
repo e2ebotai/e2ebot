@@ -131,6 +131,7 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.ok(!cleanUrl('blob:https:///u:p@a.test:99999/id').includes('p@'), 'special scheme: extra slashes');
   assert.ok(!cleanUrl('blob:blob:https://alice:secret@a.test/id').includes('secret'), 'nested blob:');
   assert.ok(!cleanUrl('blob:blob://alice:secret@a.test/id').includes('secret'), 'nested blob: with an authority');
+  assert.ok(!cleanUrl('blob:blob://a.test:99999/id#token%3\tdemo').includes('demo'), 'fallback drops tabs like the URL parser');
   const deep = 'blob:'.repeat(20000) + 'https://a.test/x?q=1'; const t0 = Date.now();
   assert.ok(cleanUrl(deep).endsWith('https://a.test/x?…') && Date.now() - t0 < 1000, 'nested blob: is linear');
   assert.ok(!cleanUrl('https://a.test:99999/x#tok=1?a').includes('tok'), 'unparseable URL: fragment before query');

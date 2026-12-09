@@ -61,6 +61,7 @@ export function cleanUrl(u, fullUrls = false) {
     if (wrap.length > 5) return wrap.slice(5) + cleanUrl('blob:' + inner, fullUrls); // blob:blob://u:p@h: the last blob: owns the authority
   }
   let x; try { x = new URL(u); } catch { // unparseable: credentials up to the last '@' of the authority, then query/fragment
+    u = u.replace(/[\t\r\n]/g, ''); // as the URL parser does
     // Special schemes end the authority at '\' too (as browsers do); other schemes keep it in the userinfo.
     // Special schemes also skip any run of slashes after the colon ("https:///u:p@h"), as browsers do.
     u = /^(?:https?|wss?|ftp|file):/i.test(u) ? u.replace(/^([a-z][a-z0-9+.-]*:[/\\]*)[^/?#\\]*@/i, '$1') : u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
