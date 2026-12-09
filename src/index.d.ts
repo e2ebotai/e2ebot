@@ -112,7 +112,8 @@ export interface BlockMatch {
   /**
    * Header text of a blocked tab on `url`: its origin plus the matching rule as written (a URL rule normalized, "…"
    * when the URL goes on), or
-   * the origin only for an origin, RegExp or function rule. '' when not blocked, not http(s) or unparseable.
+   * the origin only for an origin, RegExp or function rule (a blob: URL: its creator's origin). '' when not blocked, neither
+   * http(s) nor blob:, or unparseable.
    */
   view(url: string): string;
   /** Number of rules. */

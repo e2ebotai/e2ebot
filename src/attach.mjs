@@ -22,7 +22,12 @@ const normUrl = u => { try { const x = new URL(u); x.username = ''; x.password =
 // fragment taken from the page), and "…" when the URL goes on past it.
 const more = x => x.pathname !== '/' || !!x.search || !!x.hash;
 const originView = (x, n) => x.origin + (more(x) ? '/…' : '');
-const originOf = u => { try { const x = new URL(u); return x.protocol === 'http:' || x.protocol === 'https:' ? originView(x) : ''; } catch { return ''; } };
+// An http(s) URL, or the creator's URL of a blob: URL; null otherwise.
+const httpUrl = u => {
+  let x; try { x = new URL(u); if (x.protocol === 'blob:') x = new URL(x.pathname); } catch { return null; }
+  return x.protocol === 'http:' || x.protocol === 'https:' ? x : null;
+};
+const originOf = u => { const x = httpUrl(u); return x ? originView(x) : ''; };
 export function blockMatcher(rules = []) {
   const entries = rules.map(p => {
     if (typeof p === 'function') return { fn: p, view: originView };
@@ -53,11 +58,10 @@ export function blockMatcher(rules = []) {
   const match = u => test(u, true);
   match.lenient = u => test(u, false);
   match.size = fns.length;
-  // Header text for a blocked http(s) URL (see originView); '' when it is not blocked, not http(s) or unparseable.
+  // Header text for a blocked http(s) or blob: URL (see originView); '' when it is not blocked, neither of those or unparseable.
   match.view = u => {
     if (!u || !fns.length) return '';
-    const n = normUrl(u); let x; try { x = new URL(n); } catch { return ''; }
-    if (x.protocol !== 'http:' && x.protocol !== 'https:') return '';
+    const n = normUrl(u); const x = httpUrl(n); if (!x) return '';
     for (const e of entries) { let hit; try { hit = !!e.fn(n); } catch { hit = true; } if (hit) return e.view(x, n); }
     return '';
   };
@@ -187,17 +191,17 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     return b;
   };
   // Header URL of a blocked tab. When its main frame is going to (a pending navigation, newest first, through its
-  // redirect chain) or showing a blocked URL: isBlocked.view() of it (origin and rule only; '' for a URL that is not
-  // http(s), or a rule that no longer matches). Otherwise (only an iframe is blocked, a URL cannot be read): null, the
+  // redirect chain) or showing a blocked URL: isBlocked.view() of it (origin and rule only), else its origin (a rule
+  // that no longer matches); '' for a URL that is neither http(s) nor blob:. Otherwise (only an iframe is blocked, a URL cannot be read): null, the
   // URL shown before the block, or the origin for a tab blocked since attach. Never a URL read from the page itself.
   const blockedAt = rec => {
     try {
       const main = rec.page.mainFrame();
       for (const r of [...rec.pending].reverse()) {
         if (frameOf(r) !== main) continue;
-        try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return isBlocked.view(x.url()); } catch {}
+        try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return isBlocked.view(x.url()) || originOf(x.url()); } catch {}
       }
-      const u = main.url(); if (isBlocked(u)) return isBlocked.view(u);
+      const u = main.url(); if (isBlocked(u)) return isBlocked.view(u) || originOf(u);
     } catch {}
     return rec.attachOrigin ?? null;
   };

@@ -305,6 +305,28 @@ test('blocked: the header clears for a non-http URL and goes back when a blocked
   await s.done();
 });
 
+test('blocked at attach: a blob: tab shows the origin of its creator', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/ok');
+  const blob = await p.evaluate(() => URL.createObjectURL(new Blob(['<p>SECRET-BLOB</p>'], { type: 'text/html' })));
+  await p.goto(blob);
+  const att = await attachLive(ctx, { live, block: [/^blob:/] }); const id = att.tabIdOf(p);
+  await until(() => v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  assert.equal(v.msgs.find(m => m.type === 'blocked' && m.tabId === id).url, BASE + '/…');
+  assert.ok(!v.text().includes('SECRET-BLOB'));
+  await att.detach(); await ctx.close(); await live.close();
+});
+
+test('blocked at attach: a rule that stops matching while the header is computed still shows the origin', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/titled?sid=SECRET-FLAKY2');
+  let n = 0; const flaky = u => u.includes('/titled') && ++n <= 2;
+  const att = await attachLive(ctx, { live, block: [flaky] }); const id = att.tabIdOf(p);
+  await until(() => v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  assert.equal(v.msgs.find(m => m.type === 'blocked' && m.tabId === id).url, BASE + '/…');
+  await att.detach(); await ctx.close(); await live.close();
+});
+
 test('blocked: --full-urls does not widen the header of a blocked tab', async () => {
   const s = await setup({ block: ['/login'], fullUrls: true });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
