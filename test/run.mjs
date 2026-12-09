@@ -438,16 +438,18 @@ for (const [name, patch] of [
   ['whether a request is a navigation', R => { const o = R.isNavigationRequest; R.isNavigationRequest = () => { throw new Error('x'); }; return () => { R.isNavigationRequest = o; }; }],
   ['a redirect chain', R => { const o = R.redirectedFrom; R.redirectedFrom = () => { throw new Error('x'); }; return () => { R.redirectedFrom = o; }; }],
 ]) test(`blocked: a tab is held back when ${name} cannot be read (fail closed)`, async () => {
-  const s = await setup({ block: [BASE + '/login', '/slow-login', '/sso-redirect'] });
+  const s = await setup({ block: [BASE + '/login', '/slow-login'] });
   const p = await s.ctx.newPage(); const res = await p.goto(BASE + '/host'); const id = s.att.tabIdOf(p);
   await until(() => s.v.frames.get(id) > 0, 8000, 'host frames');
   const undo = patch(Object.getPrototypeOf(res.request()), Object.getPrototypeOf(p.mainFrame()), p);
   try {
     const n = s.v.msgs.length;
     if (name === 'a frame URL') await p.evaluate(() => { document.getElementById('f').src = '/other'; });
-    else p.goto(BASE + (name === 'a redirect chain' ? '/sso-redirect' : '/slow-login')).catch(() => {});
+    else p.goto(BASE + (name === 'a redirect chain' ? '/slow-ok' : '/slow-login')).catch(() => {}); // /slow-ok matches no rule
     // /slow-login answers after 2.5 s, /slow-ok after 2 s: the hold must come from the request, before anything commits
     await until(() => s.v.msgs.slice(n).some(m => m.type === 'blocked' && m.tabId === id), 2000, 'held back');
+    // the iframe has committed before reads recover: no navigation is left to lift the block, only the recheck
+    if (name === 'a frame URL') await p.waitForFunction(() => document.getElementById('f').contentWindow.location.pathname === '/other');
     if (name === 'a redirect chain') { // the allowed page commits: the hold must still end, not strand the tab
       const b = s.v.msgs.length; await p.waitForURL('**/slow-ok', { timeout: 8000 });
       await until(() => s.v.msgs.slice(b).some(m => m.type === 'tab' && m.tab.tabId === id), 12000, 'released');

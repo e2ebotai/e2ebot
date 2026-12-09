@@ -295,12 +295,14 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const later = (ms, fn) => { if (detached || rec.closed) return; const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); t.unref?.(); rec.timers.add(t); };
     // Re-install the tap if the new top document sent no doc-start within 50 ms (same-origin window.open reuses the
     // Window).
-    const ensure = async () => {
-      if (detached || rec.closed || page.isClosed()) return;
-      const before = rec.topDocs; await sleep(50);
-      if (detached || rec.closed || page.isClosed()) return;
-      if (rec.topDocs === before && !isBlocked(page.url())) await page.evaluate(TAP_LATE).catch(() => false);
-      pubMeta(rec, true);
+    const ensure = async () => { // runs from timers: it must never reject
+      try {
+        if (detached || rec.closed || page.isClosed()) return;
+        const before = rec.topDocs; await sleep(50);
+        if (detached || rec.closed || page.isClosed()) return;
+        if (rec.topDocs === before && !isBlocked(page.url())) await page.evaluate(TAP_LATE).catch(() => false);
+        pubMeta(rec, true);
+      } catch {}
     };
 
     rec.blocked = rec.hadBlock = framesBlocked(rec); // also records the blocked frames in rec.dirty
