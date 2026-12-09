@@ -53,8 +53,9 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
     `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
     `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
     `node:popup`, `node:close`.
-  - `{"type":"blocked","tabId","url"}` (`url`: the header text above, or the page's own URL when only an iframe is
-    blocked; repeats when a blocked tab moves to another blocked URL) and `{"type":"closed","tabId"}`
+  - `{"type":"blocked","tabId","url"}` (`url`: the header text above; when only an iframe is blocked, the URL
+    already shown, or the origin only for a tab blocked when attached; repeats when a blocked tab moves to another
+    blocked URL) and `{"type":"closed","tabId"}`
   Filter it with `grep`/`jq` (for example
   `jq -c 'select(.type == "event" and (.ev.type == "error" or (.ev.type | tostring | startswith("node:http"))))'`)
   instead of reading it whole. Warnings about the log file (not writable, falling behind) go to stderr.

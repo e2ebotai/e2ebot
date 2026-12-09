@@ -39,6 +39,7 @@ before(async () => {
     if (u === '/redirect') return r.writeHead(302, { location: '/login' }).end();
     if (u === '/nocontent') return r.writeHead(204).end();
     if (u === '/sso-redirect') return r.writeHead(302, { location: '/slow-ok' }).end();
+    if (u === '/redirect-slow-login') return r.writeHead(302, { location: '/slow-login' }).end();
     if (u === '/slow-ok') return void setTimeout(() => { if (!r.destroyed) r.writeHead(200, { 'content-type': 'text/html' }).end(html('<h1>slow ok</h1>')); }, 2000);
     if (u === '/slow-login') return void setTimeout(() => { if (!r.destroyed) r.writeHead(200, { 'content-type': 'text/html' }).end(html('slow')); }, 2500);
     if (!PAGES[u]) return r.writeHead(404).end('nf');
@@ -269,12 +270,24 @@ test('blocked: the header names the origin and the rule, and follows the tab whi
   await until(() => urls().length, 3000, 'blocked');
   assert.equal(urls()[0], BASE + '/login…');
   const nav = p.goto(BASE + '/slow-login').catch(() => {});
-  await until(() => urls().includes(BASE + '/slow-login'), 3000, 'header follows a blocked-to-blocked navigation');
+  // /slow-login answers after 2.5 s: the header follows the request, not only the commit.
+  await until(() => urls().includes(BASE + '/slow-login'), 1500, 'header follows a blocked-to-blocked navigation');
   await nav;
+  await p.evaluate(() => history.pushState({}, '', '/login/482913'));
+  await until(() => urls().at(-1) === BASE + '/login…', 3000, 'header follows a same-document change');
   assert.ok(!s.v.text().includes('SECRET') && !s.v.text().includes('482913'), 'no page path, query or fragment sent');
   await p.goto(BASE + '/ok');
   await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.status === 'open' && m.tab.url === BASE + '/ok'), 8000, 'unblocked');
   await s.done();
+});
+
+test('blocked: the header names the newest URL of a blocked-to-blocked redirect', async () => {
+  const s = await setup({ block: ['/redirect-slow', '/slow-login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  const nav = p.goto(BASE + '/redirect-slow-login').catch(() => {});
+  // /slow-login answers after 2.5 s: the header names it while its request is still pending.
+  await until(() => s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).at(-1)?.url === BASE + '/slow-login', 1500, 'redirect target');
+  await nav; await s.done();
 });
 
 test('blocked: --full-urls does not widen the header of a blocked tab', async () => {
@@ -394,6 +407,23 @@ test('blocked: page already on a blocked URL before attach', async () => {
   const t = late.msgs[0].tabs.find(x => x.tabId === id);
   assert.equal(t.status, 'blocked'); assert.equal(t.url, BASE + '/login', 'a viewer joining later sees the blocked URL too');
   late.ws.close();
+  await att.detach(); await ctx.close(); await live.close();
+});
+
+test('blocked at attach: the header shows the origin only when only an iframe is blocked or a rule stops matching', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext();
+  const p1 = await ctx.newPage(); await p1.goto(BASE + '/host?sid=SECRET-HOST');
+  await p1.evaluate(() => new Promise(res => { const f = document.getElementById('f'); f.onload = res; f.src = '/login'; }));
+  const p2 = await ctx.newPage(); await p2.goto(BASE + '/titled?sid=SECRET-FLAKY');
+  // A rule that throws once (counts as a match), then no longer matches: the header must not fall back to the page URL.
+  let thrown = false; const flaky = u => { if (!thrown && u.includes('/titled')) { thrown = true; throw new Error('flaky'); } return false; };
+  const att = await attachLive(ctx, { live, block: ['/login', flaky], fullUrls: true });
+  const first = id => v.msgs.find(m => m.type === 'blocked' && m.tabId === id);
+  await until(() => first(att.tabIdOf(p1)) && first(att.tabIdOf(p2)), 3000, 'both blocked');
+  assert.equal(first(att.tabIdOf(p1)).url, BASE + '/…', 'iframe-only block at attach: origin only');
+  assert.equal(first(att.tabIdOf(p2)).url, BASE + '/…', 'a rule that stopped matching: origin only');
+  assert.ok(!JSON.stringify(v.msgs.filter(m => m.type === 'blocked')).match(/SECRET|host|titled/));
   await att.detach(); await ctx.close(); await live.close();
 });
 

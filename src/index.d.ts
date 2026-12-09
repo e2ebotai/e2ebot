@@ -105,7 +105,18 @@ export function showDashboard(live: LiveServer, opts?: { waitMs?: number; log?: 
 export function openUrl(url: string, log?: (msg: string) => void): void;
 export function launchChromium(opts?: LaunchOptions): Promise<Browser>;
 /** A rule that throws counts as a match. */
-export function blockMatcher(rules?: BlockRule[]): (url: string) => boolean;
+/** Compiled block rules: true when a URL is blocked (a rule that throws counts as a match). */
+export interface BlockMatch {
+  (url: string): boolean;
+  /**
+   * Header text of a blocked tab on `url`: its origin plus the matching rule as written ("…" when the URL goes on), or
+   * the origin only for an origin, RegExp or function rule. '' when not blocked, not http(s) or unparseable.
+   */
+  view(url: string): string;
+  /** Number of rules. */
+  readonly size: number;
+}
+export function blockMatcher(rules?: BlockRule[]): BlockMatch;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
 export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions>;
 /** Explicit options over E2E_BOT_* variables (undefined ones do not count); block rules from both are combined. */

@@ -122,8 +122,9 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   best-effort basis only: block the login host when you can. With `page.clock` paused, an iframe that left a blocked
   page cannot confirm its paint, so that tab stays hidden until the clock runs again. The card header of a blocked
   tab names only the origin and the rule that matched, as you wrote it, with `…` when the URL goes on
-  (`https://app.test/login…` for rule `/login`); a RegExp or function rule shows the origin only. Nothing from the
-  page's own path, query or fragment is shown, whatever `--full-urls` says.
+  (`https://app.test/login…` for rule `/login`); a RegExp or function rule shows the origin only. When only an
+  iframe is blocked, the header keeps the URL it already showed (the origin only for a tab blocked when attached).
+  Nothing from a blocked page's own path, query or fragment is shown, whatever `--full-urls` says.
 - **Event log**: password fields and fields that look like secrets (`autocomplete` hints, names, ids, placeholders,
   `aria-label`, `<label>` or `aria-labelledby` text such as `token`, `otp`, `card`, `pin`) are masked inside the page
   and never leave it. Other field values are dropped in Node unless `--values` is on. URL credentials are always
