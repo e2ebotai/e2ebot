@@ -3,6 +3,7 @@
 # Usage: scripts/check.sh [stage...]   (default: all stages, in order)
 # The test suites (npm test, npm run e2e) are too slow for a hook: run them yourself.
 set -euo pipefail
+unset CDPATH
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
@@ -40,10 +41,19 @@ stage_playwright-version() {
 
 # Same policy as ESLint noInlineConfig: exceptions go in .shellcheckrc, with a reason.
 stage_shell-inline() {
-  if grep -nE '#[[:space:]]*shellcheck[[:space:]]+disable' "${SHELL_FILES[@]}"; then
-    echo 'Inline "shellcheck disable" is not allowed: fix the code or justify it in .shellcheckrc'
-    return 1
-  fi
+  local rc=0
+  grep -nE '#[[:space:]]*shellcheck[[:space:]].*disable=' "${SHELL_FILES[@]}" || rc=$?
+  case $rc in
+    0)
+      echo 'Inline "shellcheck disable" is not allowed: fix the code or justify it in .shellcheckrc'
+      return 1
+      ;;
+    1) ;;
+    *)
+      echo "shell-inline: grep failed (exit $rc)"
+      return 1
+      ;;
+  esac
 }
 
 stage_shellcheck() { tool shellcheck "$SHELLCHECK_IMAGE" -x -P SCRIPTDIR -S info "${SHELL_FILES[@]}"; }

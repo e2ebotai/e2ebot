@@ -97,6 +97,8 @@ npm run e2e             # headless end-to-end run of the CLI and the dashboard (
 npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
 ```
 
+The dev tools (`npm run check`) need Node ^20.19 || ^22.13 || >=24 (ESLint and knip floor). The package itself still runs on Node >= 20.
+
 Run `git config core.hooksPath .githooks` once per clone to enable the pre-commit hook. shellcheck and shfmt run
 natively when installed, else from pinned Docker images.
 
