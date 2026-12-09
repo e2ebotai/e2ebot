@@ -48,9 +48,9 @@ const PATH_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:', 'file:',
  */
 export function cleanUrl(u, fullUrls = false) {
   if (typeof u !== 'string' || !u) return u;
-  let x; try { x = new URL(u); } catch { return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
+  let x; try { x = new URL(u); } catch { u = u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#@]*@/i, '$1'); return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
+  x.username = ''; x.password = ''; // no-op for URLs without an authority (mailto:...)
   if (!PATH_SCHEMES.has(x.protocol)) return fullUrls ? x.href : x.protocol + '…';
-  x.username = ''; x.password = '';
   if (fullUrls) return x.href;
   if (x.search) x.search = '?…';
   if (/=|%3d/i.test(x.hash)) x.hash = '#…';
@@ -90,7 +90,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   const clean = u => cleanUrl(u, fullUrls);
   // Titles can carry URLs too (Chromium shows "Loading <url>" before the first title): every URL in a title is
   // cleaned like any other, and a blocked one is hidden.
-  const cleanTitle = t => (typeof t !== 'string' ? '' : t.replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|(?:data|javascript|mailto|tel|sms):)\S+/gi, m => (isBlocked(m) ? '[blocked]' : clean(m))));
+  const cleanTitle = t => (typeof t !== 'string' ? '' : t.replace(/\b(?:blob:)?(?:[a-z][a-z0-9+.-]*:\/\/|(?:about|data|javascript|mailto|tel|sms):)\S+/gi, m => {
+    const tail = /[)\]}>"'.,;:!?]*$/.exec(m)[0]; const u = m.slice(0, m.length - tail.length) || m; // "(https://x.test/a)."
+    return (isBlocked(u) ? '[blocked]' : clean(u)) + (u === m ? '' : tail);
+  }));
   let st = contexts.get(ctx);
   if (st?.handler) throw new Error('attachLive: this context is already attached (detach() it first)');
   if (!st) {
@@ -114,12 +117,18 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
+      rec = { tabId: live.newTabId(), page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), dpr: 1, blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
   };
-  const framesBlocked = rec => rec.pending.size > 0 || rec.page.frames().some(f => isBlocked(f.url()));
+  // Also remembers the frames a block touched (rec.dirty): cast() waits for their next paint.
+  const framesBlocked = rec => {
+    let b = rec.pending.size > 0;
+    for (const r of rec.pending) { const f = frameOf(r); if (f) rec.dirty.add(f); }
+    for (const f of rec.page.frames()) if (isBlocked(f.url())) { rec.dirty.add(f); b = true; }
+    return b;
+  };
   const visible = rec => !detached && !rec.closed && !rec.blocked && !framesBlocked(rec);
   // Title (and URL) are read asynchronously: publish them only if no block/unblock and no navigation happened meanwhile.
   const pubMeta = (rec, withUrl = false) => {
@@ -143,11 +152,21 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
 
   // The only place a screencast starts. After a block, the compositor can still hold the blocked document: the
   // screencast starts only once the current document has painted (two animation frames, confirmed), and frames
-  // captured before that paint are dropped (rec.since, browser wall clock in ms).
-  const PAINTED = 'new Promise(r => requestAnimationFrame(() => { const t = Date.now(); requestAnimationFrame(() => r(t)); }))';
+  // captured before that confirmation are dropped (rec.since, wall clock in ms, the screencast's own clock).
+  const PAINTED = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(devicePixelRatio))))';
+  // Main-frame evaluation in an isolated world: page scripts and page.clock (fake Date and rAF) cannot touch it.
+  const isolated = async (cdp, expression) => {
+    const { frameTree } = await cdp.send('Page.getFrameTree');
+    const { executionContextId: contextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'e2e.bot' });
+    const r = await cdp.send('Runtime.evaluate', { expression, contextId, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error('evaluate failed');
+    return r.result.value;
+  };
+  const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return false; } };
   async function cast(rec) {
     const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
-    rec.casting = true;
+    rec.casting = true; rec.castDead = null;
+    const dead = e => { if (/closed/i.test(String(e?.message))) rec.castDead = e; return null; };
     try {
       for (let i = 0; i < 40; i++) {
         const g = rec.epoch;
@@ -156,20 +175,23 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (rec.hadBlock) {
           const url = rec.page.url();
           await Promise.race([rec.page.waitForLoadState('load').catch(() => {}), sleep(3000)]);
-          since = await Promise.race([rec.page.evaluate(PAINTED).catch(() => null), sleep(3000).then(() => null)]);
+          const dpr = await Promise.race([isolated(cdp, PAINTED).catch(dead), sleep(3000).then(() => null)]);
+          if (rec.castDead) return;
           // No confirmed paint of this document (navigating, hidden, slow): try again, never start blind.
-          if (typeof since !== 'number' || rec.page.url() !== url) { await sleep(200); continue; }
-          // Iframes paint on their own (one that just left a blocked page): wait for theirs too, briefly each (a
-          // hidden iframe never paints), and drop frames captured before the latest of those paints.
-          const kids = rec.page.frames().filter(f => f !== rec.page.mainFrame() && !f.isDetached());
-          const ts = await Promise.all(kids.map(f => Promise.race([f.evaluate(PAINTED).catch(() => 0), sleep(1500).then(() => 0)])));
-          since = Math.max(since, ...ts.filter(t => typeof t === 'number'));
+          if (typeof dpr !== 'number' || rec.page.url() !== url) { await sleep(200); continue; }
+          rec.dpr = dpr || 1;
+          // Iframes paint on their own: a visible one the block touched (it left a blocked page) must paint too.
+          const kids = [...rec.dirty].filter(f => f !== rec.page.mainFrame() && !f.isDetached());
+          const ok = await Promise.all(kids.map(async f => !(await shown(f))
+            || Promise.race([f.evaluate(PAINTED).then(() => true, () => false), sleep(1500).then(() => false)])));
+          if (ok.includes(false)) { await sleep(200); continue; }
+          since = Date.now();
         }
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
-        try { await cdp.send('Page.startScreencast', SCREENCAST); } catch { await sleep(200); continue; }
+        try { await cdp.send('Page.startScreencast', SCREENCAST); } catch (e) { if (dead(e), rec.castDead) return; await sleep(200); continue; }
         if (g !== rec.epoch) continue;
-        rec.since = since; rec.liveGen = g; return;
+        rec.since = since; rec.liveGen = g; rec.dirty.clear(); return;
       }
       log(`screencast not started for ${rec.tabId}`);
     } finally { rec.casting = false; }
@@ -209,7 +231,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       if (detached || rec.closed || page.isClosed()) return;
       const before = rec.topDocs; await sleep(50);
       if (detached || rec.closed || page.isClosed()) return;
-      if (rec.topDocs === before) await page.evaluate(TAP_LATE).catch(() => false);
+      if (rec.topDocs === before && !isBlocked(page.url())) await page.evaluate(TAP_LATE).catch(() => false);
       pubMeta(rec, true);
     };
 
@@ -243,14 +265,16 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     });
     on('framenavigated', f => {
       let at = ''; try { at = f.url().split('#')[0]; } catch {}
-      for (const r of [...rec.pending]) if (frameOf(r) === f && r.url() === at) drop(r); // committed (often before requestfinished)
+      // Committed (often before requestfinished); a navigation cannot commit before its response, so a same-document
+      // URL change to the pending URL does not count.
+      for (const r of [...rec.pending]) if (frameOf(r) === f && r.url() === at && rec.responded.has(r)) drop(r);
       recompute(rec);
       if (f !== page.mainFrame()) return;
       if (!rec.blocked) { live.update(tabId, { url: clean(f.url()) }); emitNode(rec, 'navigated', { url: f.url() }); }
       ensure();
     });
     on('framedetached', f => { for (const r of [...rec.pending]) if (frameOf(r) === f) drop(r); recompute(rec); });
-    on('response', r => { if (r.status() >= 400) emitNode(rec, 'http' + r.status(), { url: r.url() }); });
+    on('response', r => { try { if (rec.pending.has(r.request())) rec.responded.add(r.request()); } catch {} if (r.status() >= 400) emitNode(rec, 'http' + r.status(), { url: r.url() }); });
     on('popup', p => { const pr = tabOf(p); if (pr) emitNode(rec, 'popup', { opened: pr.tabId }); });
     on('close', () => { emitNode(rec, 'close'); dispose(rec); });
     // Frames already loaded when the context was attached get the tap now: attach() resolves only after this.
@@ -264,22 +288,23 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       let cdp = null;
       try { // 'Not attached to an active page' is a startup race: retry
         cdp = await ctx.newCDPSession(page);
-        if (detached || rec.closed) { await cdp.detach().catch(() => {}); return; } // disposed meanwhile
-        rec.cdp = cdp;
-        if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
-          await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
-          await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
-        }
         let last = 0;
         cdp.on('Page.screencastFrame', fm => {
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
           if (rec.liveGen !== rec.epoch) return; // from before the last block/unblock
-          const ts = fm.metadata?.timestamp; if (rec.since && typeof ts === 'number' && ts * 1000 < rec.since) return; // painted before
+          const ts = fm.metadata?.timestamp; if (rec.since && !(typeof ts === 'number' && ts * 1000 >= rec.since)) return; // painted before (or unknown)
           rec.lastAny = Date.now(); if (rec.lastAny - last < 100) return; last = rec.lastAny;
           send(rec, fm.data, rec.epoch);
         });
-        if (rec.closed) return; // dispose() stops and detaches rec.cdp
+        if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
+          await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+          await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+        }
+        rec.dpr = Number(await isolated(cdp, 'devicePixelRatio').catch(() => 1)) || 1;
+        if (detached || rec.closed) { await cdp.detach().catch(() => {}); return; } // disposed meanwhile
+        rec.cdp = cdp; // published only now: cast() and the fallback use it
         await cast(rec); // returns at once if blocked: the unblock starts it
+        if (rec.castDead) { const e = rec.castDead; rec.castDead = null; throw e; } // session gone: open a new one
         break;
       } catch (e) {
         if (attempt >= 2) log(`cdp not ready ${tabId} (attempt ${attempt + 1}/10): ${e.message.split('\n')[0]}`);
@@ -300,8 +325,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       (async () => {
         const m = await cdp.send('Page.getLayoutMetrics');
         const v = m.cssVisualViewport || m.visualViewport;
-        // The output is clip × scale × devicePixelRatio pixels: keep it within the screencast's size.
-        const dpr = Number(await page.evaluate('devicePixelRatio').catch(() => 1)) || 1;
+        // The output is clip × scale × devicePixelRatio pixels: keep it within the screencast's size (rec.dpr is read
+        // in an isolated world, where a page script cannot fake it).
+        const dpr = rec.dpr;
         const scale = Math.min(1 / dpr, SCREENCAST.maxWidth / (v.clientWidth * dpr), SCREENCAST.maxHeight / (v.clientHeight * dpr));
         const r = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST.quality, clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale } });
         send(rec, r.data, g);

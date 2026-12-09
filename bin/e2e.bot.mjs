@@ -81,7 +81,7 @@ if (cmd === 'run') {
 const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
 
 // Resources are released in reverse order; the live view closes first so the dashboard leaves at once.
-let demo = null, browser = null, view = null, viewStart = null, closing = null;
+let demo = null, browser = null, browserStart = null, view = null, viewStart = null, closing = null;
 const startup = new AbortController(); // a signal during liveView() start-up makes it close its server itself
 function shutdown(code) {
   if (closing) { if (code >= 128) { console.error('[e2e.bot] forced exit'); process.exit(code); } return closing; }
@@ -89,7 +89,7 @@ function shutdown(code) {
     const force = setTimeout(() => { console.error('[e2e.bot] cleanup timed out'); process.exit(code); }, 8000); force.unref();
     startup.abort();
     await (view ?? await viewStart?.catch(() => null))?.close().catch(() => {});
-    await browser?.close().catch(() => {});
+    await (browser ?? await browserStart?.catch(() => null))?.close().catch(() => {});
     await demo?.stop().catch(() => {});
     process.exit(code);
   })();
@@ -97,11 +97,13 @@ function shutdown(code) {
 }
 process.on('SIGINT', () => shutdown(130));
 process.on('SIGTERM', () => shutdown(143));
+process.on('SIGHUP', () => shutdown(129));
 
 try {
   if (cmd === 'demo') { demo = await import('../demo/demo.mjs'); await demo.start(); } // any free port
   if (closing) await closing;
-  browser = await launchChromium();
+  browserStart = launchChromium({ handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }); // shutdown() closes it
+  browser = await browserStart;
   if (closing) await closing;
   const context = await browser.newContext();
   // liveView() adds E2E_BOT_BLOCK itself: pass only the CLI rules (and the demo's login page).

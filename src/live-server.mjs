@@ -65,6 +65,8 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
         // Non-blocking open (a FIFO with no reader must not stall the run), regular files only, and private or not at
         // all: a file that cannot be made 0600 (owned by someone else...) is not written.
         const C = fs.constants;
+        // Where O_NOFOLLOW does not exist (Windows), refuse a symlink up front.
+        if (!C.O_NOFOLLOW) { try { if (fs.lstatSync(logFile).isSymbolicLink()) throw new Error('is a symlink'); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
         const fd = fs.openSync(logFile, C.O_WRONLY | C.O_APPEND | C.O_CREAT | (C.O_NONBLOCK ?? 0) | (C.O_NOFOLLOW ?? 0), 0o600);
         try {
           if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');

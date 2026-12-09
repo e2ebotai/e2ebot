@@ -29,8 +29,8 @@ const PAGES = {
   '/form': html(`<input id=t type=text><input id=p type=password><input id=tok name=api_token type=text>
 <input id=otp autocomplete=one-time-code><input id=sp type=password><button id=show onclick="sp.type='text'">show</button>
 <input id=pinc name=pinCode><input id=ph placeholder="Access token">
-<label for=lab>Access token</label><input id=lab><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
-  '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x"</script>',
+<label for=lab>Access token</label><input id=lab><span id=lbl3>${'help '.repeat(120)}</span><span id=lbl4>Access token</span><input id=al2 aria-labelledby="lbl3 lbl4"><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
+  '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x or about:blank?sid=t-SECRET-9 (" + location.origin + "/secret-login)."</script>',
   '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
@@ -116,6 +116,7 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.equal(cleanUrl('https://a.test/x#section'), 'https://a.test/x#section');
   assert.equal(cleanUrl('mailto:bob@a.test?subject=x'), 'mailto:…'); assert.equal(cleanUrl('tel:+3212345'), 'tel:…');
   assert.equal(cleanUrl('blob:https://a.test/0a1b'), 'blob:https://a.test/0a1b');
+  assert.ok(!cleanUrl('custom://alice:secret@a.test/x', true).includes('secret'), 'credentials go even with fullUrls');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');
   assert.equal(cleanUrl('not a url#t=1'), 'not a url#…');
@@ -269,6 +270,18 @@ test('blocked: iframe on a blocked URL blocks the whole tab', async () => {
   await s.done();
 });
 
+test('blocked: frames resume after a block under page.clock (fixed in the future, then paused)', async () => {
+  const s = await setup({ block: ['/login'] });
+  const p = await s.ctx.newPage(); const id = s.att.tabIdOf(p);
+  for (const fake of [() => p.clock.setFixedTime(new Date('2099-01-01')), () => p.clock.pauseAt(new Date('2099-06-01'))]) {
+    await fake();
+    await p.goto(BASE + '/login'); await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 5000, 'blocked');
+    await p.goto(BASE + '/other'); const f = s.v.frames.get(id) || 0;
+    await until(() => (s.v.frames.get(id) || 0) > f, 8000, 'frames after the block');
+  }
+  await s.done();
+});
+
 test('blocked: superseded and 204 navigations release the hold', async () => {
   const s = await setup({ block: ['/slow-login', '/nocontent', '/sso-redirect'] });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
@@ -309,7 +322,7 @@ test('field values: secrets masked in page, others dropped unless values', async
   for (const values of [false, true]) {
     const s = await setup({ values, block: ['/secret-login', /auth-1/] });
     const p = await s.ctx.newPage(); await p.goto(BASE + '/form?session=abc#id_token=zzz'); const id = s.att.tabIdOf(p);
-    await p.fill('#lab', 'lab-SECRET-6'); await p.fill('#al', 'al-SECRET-7');
+    await p.fill('#lab', 'lab-SECRET-6'); await p.fill('#al', 'al-SECRET-7'); await p.fill('#al2', 'al2-SECRET-10');
     // A block rule that matches only past the first 300 characters still applies.
     await p.evaluate(() => fetch('/' + 'a'.repeat(400) + '/auth-1').catch(() => {}));
     await p.fill('#t', 'plain-text-value'); await p.fill('#p', 'pw-SECRET-1'); await p.fill('#tok', 'tok-SECRET-2');
@@ -317,14 +330,14 @@ test('field values: secrets masked in page, others dropped unless values', async
     await p.fill('#pinc', 'pin-SECRET-4'); await p.fill('#ph', 'ph-SECRET-5');
     await sleep(500);
     const t = s.v.text();
-    for (const secret of ['pw-SECRET-1', 'tok-SECRET-2', '123987', 'shown-SECRET-3', 'pin-SECRET-4', 'ph-SECRET-5', 'lab-SECRET-6', 'al-SECRET-7', 'session=abc', 'id_token=zzz', 'a'.repeat(50)]) assert.ok(!t.includes(secret), `${secret} leaked (values=${values})`);
+    for (const secret of ['pw-SECRET-1', 'tok-SECRET-2', '123987', 'shown-SECRET-3', 'pin-SECRET-4', 'ph-SECRET-5', 'lab-SECRET-6', 'al-SECRET-7', 'al2-SECRET-10', 'session=abc', 'id_token=zzz', 'a'.repeat(50)]) assert.ok(!t.includes(secret), `${secret} leaked (values=${values})`);
     assert.equal(t.includes('plain-text-value'), values, 'plain value only with values');
     assert.ok(s.v.eventsOf(id).some(e => e.masked), 'masked marker present');
     assert.ok(t.includes('/form?…'), 'query redacted');
     // URLs inside titles: query hidden, blocked URL replaced.
     await p.goto(BASE + '/titled');
     await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.title.startsWith('Go ')), 5000, 'title');
-    const t2 = s.v.text(); assert.ok(!t2.includes('t-SECRET-8') && !t2.includes('/secret-login'), 'title cleaned'); assert.ok(t2.includes('[blocked]'));
+    const t2 = s.v.text(); assert.ok(!t2.includes('t-SECRET-8') && !t2.includes('t-SECRET-9') && !t2.includes('/secret-login'), 'title cleaned'); assert.ok(t2.includes('[blocked]'));
     await s.done();
   }
 });

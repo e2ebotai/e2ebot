@@ -44,6 +44,7 @@ const defaultLog = m => console.log('[e2e.bot] ' + m);
  */
 export async function liveView(context, opts = {}) {
   const o = mergeOptions(opts);
+  if (opts.signal?.aborted) throw new Error('e2e.bot: live view start aborted');
   const log = o.log || defaultLog;
   const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId });
   await live.listen();
@@ -70,16 +71,19 @@ export async function liveView(context, opts = {}) {
   try {
     log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
     // opts.signal aborts the start-up (a Ctrl-C while waiting for the dashboard): everything is closed, then it throws.
+    const s = opts.signal; let fire;
     const abort = new Promise((_, rej) => {
-      const s = opts.signal; if (!s) return;
-      const fire = () => rej(new Error('e2e.bot: live view start aborted'));
+      if (!s) return;
+      fire = () => rej(new Error('e2e.bot: live view start aborted'));
       if (s.aborted) fire(); else s.addEventListener('abort', fire, { once: true });
     });
     abort.catch(() => {});
-    const attachment = context ? await Promise.race([attach(context), abort]) : null;
-    if (o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs }), abort]);
-    if (opts.signal?.aborted) throw new Error('e2e.bot: live view start aborted');
-    return { live, attachment, attach, close };
+    try {
+      const attachment = context ? await Promise.race([attach(context), abort]) : null;
+      if (o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs, signal: s }), abort]);
+      if (s?.aborted) throw new Error('e2e.bot: live view start aborted');
+      return { live, attachment, attach, close };
+    } finally { if (fire) s.removeEventListener('abort', fire); }
   } catch (e) { await close(); throw e; }
 }
 

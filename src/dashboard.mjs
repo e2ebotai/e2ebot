@@ -51,11 +51,11 @@ export function focusChromeTab(url, log = console.log) {
  * An open dashboard tab with the permission granted reconnects within ~2 s: then it is only brought to the front
  * (best effort, macOS + Google Chrome). Otherwise a new tab is opened.
  */
-export async function showDashboard(live, { waitMs = 3000, log = console.log } = {}) {
-  if (live.closed) return;
+export async function showDashboard(live, { waitMs = 3000, log = console.log, signal } = {}) {
+  if (live.closed || signal?.aborted) return;
   const url = live.dashboardUrl;
   const seen = await live.waitViewer(waitMs ?? 3000);
-  if (live.closed) return; // the run ended while waiting: do not open a tab for a server that is gone
+  if (live.closed || signal?.aborted) return; // the run ended while waiting: do not open a tab for a server that is gone
   if (seen) {
     log('dashboard connected');
     if (process.platform === 'darwin') await focusChromeTab(url, log);

@@ -15,14 +15,14 @@
   const emit = (type, d = {}) => { try { q.push({ type, docId, seq: seq++, ts: performance.timeOrigin + performance.now(), ...d }); if (q.length > 500) q.shift(); flush(); } catch {} };
   const SECRET_NAME = /pass|pwd|secret|token|otp|one-?time|2fa|mfa|totp|cvv|cvc|card|ccnum|iban|pin(?![a-z])|pin(?=code|_|-)|ssn|api.?key/i;
   const secrets = new WeakSet();
-  // Text of the field's <label>s and of the elements its aria-labelledby points to.
-  const labelText = t => {
+  // Texts of the field's <label>s and of the elements its aria-labelledby points to, each checked on its own.
+  const labelTexts = t => {
     try {
       const parts = [...(t.labels || [])].map(l => l.textContent);
       const ids = attr0(t, 'aria-labelledby'); const root = t.getRootNode ? t.getRootNode() : document;
       for (const id of ids.split(/\s+/).filter(Boolean)) { const el = root.getElementById ? root.getElementById(id) : document.getElementById(id); if (el) parts.push(el.textContent); }
-      return parts.join(' ').slice(0, 500);
-    } catch { return ''; }
+      return parts.map(x => String(x || '').slice(0, 2000));
+    } catch { return []; }
   };
   const attr0 = (t, n) => String((t.getAttribute && t.getAttribute(n)) || '');
   const isSecret = t => {
@@ -31,7 +31,7 @@
     const attr = n => String((t.getAttribute && t.getAttribute(n)) || '');
     let masked = false; try { const ts = getComputedStyle(t).webkitTextSecurity; masked = !!ts && ts !== 'none'; } catch {}
     const s = t.type === 'password' || masked || /password|one-time-code|cc-/i.test(ac)
-      || SECRET_NAME.test([t.name, t.id, attr('placeholder'), attr('aria-label'), labelText(t)].map(x => x || '').join(' '));
+      || [t.name, t.id, attr('placeholder'), attr('aria-label'), ...labelTexts(t)].some(x => x && SECRET_NAME.test(String(x)));
     if (s) secrets.add(t); // stays secret if a "show password" toggle later turns it into type=text
     return s;
   };
