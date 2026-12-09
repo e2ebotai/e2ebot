@@ -91,10 +91,14 @@ Commands:
 
 ```bash
 npm test                 # whole suite, headless; run it after every change
+npm run check            # eslint, tsc (.d.ts), jscpd, knip, shellcheck, shfmt; the pre-commit hook runs it
 npm run demo -- --no-open
 npm run e2e             # headless end-to-end run of the CLI and the dashboard (test/e2e.mjs)
 npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
 ```
+
+Run `git config core.hooksPath .githooks` once per clone to enable the pre-commit hook. shellcheck and shfmt run
+natively when installed, else from pinned Docker images.
 
 Rules:
 - Tests run headless (`launchChromium()`) and never open the person's browser: `open: false` in the library,
