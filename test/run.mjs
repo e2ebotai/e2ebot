@@ -119,6 +119,10 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
   assert.ok(!cleanUrl('custom://alice:secret@a.test/x', true).includes('secret'), 'credentials go even with fullUrls');
   assert.equal(cleanUrl('blob:https://alice:secret@a.test/0a1b?sid=1'), 'blob:https://a.test/0a1b?…');
   assert.ok(!cleanUrl('https://u:p@ss@a.test:99999/x').includes('ss@'), 'unparseable URL: credentials up to the last @');
+  assert.ok(!cleanUrl('custom://alice:sec\\ret@a.test:99999/x').includes('sec'), 'unparseable custom URL with a backslash');
+  assert.ok(!cleanUrl('blob:null/id#RESET-SECRET?mode=preview').includes('RESET'), 'opaque blob: token fragment');
+  assert.ok(!cleanUrl('blob://alice:secret@a.test/id').includes('secret'), 'blob: with an authority');
+  assert.ok(!cleanUrl('https://a.test:99999/x#tok=1?a').includes('tok'), 'unparseable URL: fragment before query');
   assert.equal(cleanUrl('https://a.test/x?q=1', true), 'https://a.test/x?q=1');
   assert.equal(cleanUrl('not a url?x=1'), 'not a url?…');
   assert.equal(cleanUrl('not a url#t=1'), 'not a url#…');

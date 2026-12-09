@@ -48,8 +48,16 @@ const PATH_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:', 'ftp:', 'file:',
  */
 export function cleanUrl(u, fullUrls = false) {
   if (typeof u !== 'string' || !u) return u;
-  if (/^blob:/i.test(u)) return 'blob:' + cleanUrl(u.slice(5), fullUrls); // the inner URL carries the origin
-  let x; try { x = new URL(u); } catch { u = u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#\\]*@/i, '$1'); return fullUrls ? u : u.replace(/\?.*$/s, '?…').replace(/#.*$/s, h => (/=|%3d/i.test(h) ? '#…' : h)); }
+  if (/^blob:/i.test(u)) { // blob:https://host/id: the inner URL carries the origin (and maybe credentials)
+    let abs = false; try { abs = !!new URL(u.slice(5)); } catch {}
+    if (abs) return 'blob:' + cleanUrl(u.slice(5), fullUrls);
+  }
+  let x; try { x = new URL(u); } catch { // unparseable: credentials up to the last '@' of the authority, then query/fragment
+    u = u.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
+    if (fullUrls) return u;
+    const i = u.indexOf('#'); const h = i < 0 ? '' : u.slice(i);
+    return (i < 0 ? u : u.slice(0, i)).replace(/\?.*$/s, '?…') + (/=|%3d/i.test(h) ? '#…' : h);
+  }
   x.username = ''; x.password = ''; // no-op for URLs without an authority (mailto:...)
   if (!PATH_SCHEMES.has(x.protocol)) return fullUrls ? x.href : x.protocol + '…';
   if (fullUrls) return x.href;
@@ -93,7 +101,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // cleaned like any other, and a blocked one is hidden.
   const cleanTitle = t => (typeof t !== 'string' ? '' : t.replace(/\b(?:blob:)?(?:[a-z][a-z0-9+.-]*:\/\/|(?:about|blob|data|javascript|mailto|tel|sms):)\S+/gi, m => {
     const tail = /[)\]}>"'.,;:!?]*$/.exec(m)[0]; const u = m.slice(0, m.length - tail.length) || m; // "(https://x.test/a)."
-    const hit = [u, m, u.replace(/^blob:/i, '')].some(x => isBlocked(x));
+    // Every candidate from the raw token down to the stripped one ("(https://a.test/reset.)" may mean ".../reset."),
+    // plus the inner URL of a blob:; only the parseable ones when there are any (a throwing rule counts as a block).
+    const all = [];
+    for (let s = m; ; s = s.slice(0, -1)) { all.push(s); if (/^blob:/i.test(s)) all.push(s.replace(/^(?:blob:)+/i, '')); if (s.length <= u.length) break; }
+    const ok = all.filter(s => { try { return !!new URL(s); } catch { return false; } });
+    const hit = (ok.length ? ok : all).some(x => isBlocked(x));
     return (hit ? '[blocked]' : clean(u)) + (u === m ? '' : tail);
   }));
   let st = contexts.get(ctx);
@@ -119,7 +132,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), dpr: 1, blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
+      rec = { tabId: live.newTabId(), page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, dpr: 1, blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
@@ -156,13 +169,27 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // screencast starts only once the current document has painted (two animation frames, confirmed), and frames
   // captured before that confirmation are dropped (rec.since, wall clock in ms, the screencast's own clock).
   const PAINTED = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r([devicePixelRatio, Date.now()]))))';
+  const RAF2 = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))'; // iframes: no clock read
   // Main-frame evaluation in an isolated world: page scripts and page.clock (fake Date and rAF) cannot touch it.
-  const isolated = async (cdp, expression) => {
-    const { frameTree } = await cdp.send('Page.getFrameTree');
-    const { executionContextId: contextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'e2e.bot' });
-    const r = await cdp.send('Runtime.evaluate', { expression, contextId, awaitPromise: true, returnByValue: true });
-    if (r.exceptionDetails) throw new Error('evaluate failed');
-    return r.result.value;
+  // One world per document (loaderId), reused across retries.
+  const isolated = async (rec, cdp, expression) => {
+    const { frameTree: { frame } } = await cdp.send('Page.getFrameTree');
+    let w = rec.world;
+    if (!w || w.cdp !== cdp || w.loaderId !== frame.loaderId) {
+      const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'e2e.bot' });
+      w = rec.world = { cdp, loaderId: frame.loaderId, contextId: executionContextId };
+    }
+    try {
+      const r = await cdp.send('Runtime.evaluate', { expression, contextId: w.contextId, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error('evaluate failed');
+      return r.result.value;
+    } catch (e) { if (rec.world === w) rec.world = null; throw e; }
+  };
+  // At most one paint probe in flight per frame: a page that holds its animation frames does not pile them up.
+  const probe = (rec, key, start) => {
+    let p = rec.probes.get(key);
+    if (!p) { p = start().finally(() => { if (rec.probes.get(key) === p) rec.probes.delete(key); }); p.catch(() => {}); rec.probes.set(key, p); }
+    return p;
   };
   const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return false; } };
   async function cast(rec) {
@@ -179,7 +206,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (rec.hadBlock) {
           const url = rec.page.url();
           await Promise.race([rec.page.waitForLoadState('load').catch(() => {}), sleep(3000)]);
-          const p = await Promise.race([isolated(cdp, PAINTED).catch(dead), sleep(3000).then(() => null)]);
+          const p = await Promise.race([probe(rec, cdp, () => isolated(rec, cdp, PAINTED)).catch(dead), sleep(3000).then(() => null)]);
           if (rec.castDead) return;
           // No confirmed paint of this document (navigating, hidden, slow): try again, never start blind.
           if (!Array.isArray(p) || rec.page.url() !== url) { await sleep(i < 40 ? 200 : 2000); continue; }
@@ -188,7 +215,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           // Iframes paint on their own: a visible one the block touched (it left a blocked page) must paint too.
           const kids = [...rec.dirty].filter(f => f !== rec.page.mainFrame() && !f.isDetached());
           const ok = await Promise.all(kids.map(async f => !(await shown(f))
-            || Promise.race([f.evaluate(PAINTED).then(() => true, () => false), sleep(1500).then(() => false)])));
+            || Promise.race([probe(rec, f, () => f.evaluate(RAF2)).then(() => true, () => false), sleep(1500).then(() => false)])));
           if (ok.includes(false)) { await sleep(i < 40 ? 200 : 2000); continue; }
           since = Date.now() + skew;
         }
@@ -308,10 +335,11 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
           await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
         }
-        rec.dpr = Number(await isolated(cdp, 'devicePixelRatio').catch(() => 1)) || 1;
+        rec.dpr = Number(await isolated(rec, cdp, 'devicePixelRatio').catch(() => 1)) || 1;
         if (detached || rec.closed) { await cdp.detach().catch(() => {}); return; } // disposed meanwhile
         rec.cdp = cdp; // published only now: cast() and the fallback use it
-        await cast(rec); // returns at once if blocked: the unblock starts it
+        // Returns at once if blocked (the unblock starts it); a slow paint confirmation goes on in the background.
+        await Promise.race([cast(rec), sleep(5000)]);
         if (rec.castDead) { const e = rec.castDead; rec.castDead = null; throw e; } // session gone: open a new one
         break;
       } catch (e) {
