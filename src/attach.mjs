@@ -335,6 +335,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   async function attach(rec) {
     const { page, tabId } = rec;
     const on = (ev, fn) => { page.on(ev, fn); rec.offs.push(() => page.off(ev, fn)); };
+    if (live.onInput) rec.offs.push(live.onInput(tabId, ev => input(rec, ev)));
     const later = (ms, fn) => { if (detached || rec.closed) return; const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); t.unref?.(); rec.timers.add(t); };
     // Re-install the tap if the new top document sent no doc-start within 50 ms (same-origin window.open reuses the
     // Window).
@@ -409,7 +410,11 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           if (rec.liveGen !== rec.epoch) return; // from before the last block/unblock
           const ts = fm.metadata?.timestamp; if (rec.since && !(typeof ts === 'number' && ts * 1000 >= rec.since)) return; // painted before (or unknown)
           rec.lastAny = Date.now(); if (rec.lastAny - last < 100) return; last = rec.lastAny;
-          send(rec, fm.data, rec.epoch);
+          // Geometry for remote input: the frame shows the whole viewport (deviceWidth × deviceHeight CSS px) only
+          // without a top offset or pinch zoom; otherwise input on it is dropped.
+          const md = fm.metadata || {};
+          const view = !md.offsetTop && (md.pageScaleFactor ?? 1) === 1 && md.deviceWidth > 0 && md.deviceHeight > 0 ? { w: md.deviceWidth, h: md.deviceHeight } : null;
+          send(rec, fm.data, rec.epoch, view);
         });
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
@@ -446,17 +451,55 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         const dpr = rec.dpr;
         const scale = Math.min(1 / dpr, SCREENCAST.maxWidth / (v.clientWidth * dpr), SCREENCAST.maxHeight / (v.clientHeight * dpr));
         const r = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST.quality, clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale } });
-        send(rec, r.data, g);
+        send(rec, r.data, g, (v.zoom && v.zoom !== 1) || (v.scale && v.scale !== 1) ? null : { w: v.clientWidth, h: v.clientHeight });
       })().catch(() => {}).finally(() => { rec.shooting = false; });
     }, 250);
   }
 
   // Frames are dropped when captured under an older epoch, or while the tab or any of its frames is blocked or has a
   // blocked navigation in flight.
-  function send(rec, b64, g) {
+  function send(rec, b64, g, view) {
     if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch) return;
     if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
-    live.frame(rec.tabId, Buffer.from(b64, 'base64'));
+    live.frame(rec.tabId, Buffer.from(b64, 'base64'), view ? { epoch: g, w: view.w, h: view.h } : null);
+  }
+
+  // Remote input from the dashboard (interactive mode; live-server.mjs validated it and checked control). Dispatched
+  // with Playwright's page.mouse/page.keyboard: trusted events through the browser's input pipeline (cross-origin
+  // iframes included), the keyboard layout (keyCode, text, Enter), and mouse/modifier state shared with the script.
+  // Fails closed: nothing reaches a tab that is closed, blocked (or has a blocked frame or navigation in flight), or
+  // whose frame was captured under an older block epoch.
+  async function input(rec, ev) {
+    const { page } = rec; const held = rec.held ||= { buttons: new Set(), keys: new Set() };
+    if (ev.kind === 'release') { // buttons and keys still down go up, even on a page that is now blocked
+      for (const b of held.buttons) await page.mouse.up({ button: b }).catch(() => {});
+      for (const k of [...held.keys].reverse()) await page.keyboard.up(k).catch(() => {});
+      held.buttons.clear(); held.keys.clear(); return;
+    }
+    if (detached || rec.closed || page.isClosed()) return;
+    if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
+    let x, y;
+    if (ev.kind === 'mouse' || ev.kind === 'wheel') {
+      const v = ev.view;
+      if (!v || v.epoch !== rec.epoch || rec.liveGen !== rec.epoch) return; // frame from before a block/unblock
+      x = Math.min(ev.x * v.w, v.w - 1); y = Math.min(ev.y * v.h, v.h - 1);
+    }
+    switch (ev.kind) {
+      case 'mouse':
+        if (ev.action === 'up' && !held.buttons.has(ev.button)) return; // its down was dropped
+        await page.mouse.move(x, y);
+        if (ev.action === 'down') { held.buttons.add(ev.button); await page.mouse.down({ button: ev.button, clickCount: ev.clicks }); }
+        else if (ev.action === 'up') { held.buttons.delete(ev.button); await page.mouse.up({ button: ev.button, clickCount: ev.clicks }); }
+        return;
+      case 'wheel': await page.mouse.move(x, y); await page.mouse.wheel(ev.dx, ev.dy); return;
+      case 'text': await page.keyboard.insertText(ev.text); return;
+      case 'key':
+        if (ev.action === 'up') { if (held.keys.delete(ev.key)) await page.keyboard.up(ev.key); return; }
+        try { await page.keyboard.down(ev.key); held.keys.add(ev.key); } catch (e) {
+          // A character outside Playwright's US layout (ç, é, €...): typed as text, like keyboard.type() does.
+          if (/Unknown key/.test(String(e?.message)) && [...ev.key].length === 1) await page.keyboard.insertText(ev.key);
+        }
+    }
   }
 
   function dispose(rec) {

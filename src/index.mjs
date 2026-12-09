@@ -22,6 +22,7 @@ export function envOptions(env = process.env) {
   if (env.E2E_BOT_OPEN === '1') o.open = true;
   if (flag(env.E2E_BOT_VALUES)) o.values = true;
   if (flag(env.E2E_BOT_FULL_URLS)) o.fullUrls = true;
+  if (flag(env.E2E_BOT_INTERACTIVE)) o.interactive = true;
   return o;
 }
 
@@ -46,7 +47,7 @@ export async function liveView(context, opts = {}) {
   const o = mergeOptions(opts);
   if (opts.signal?.aborted) throw new Error('e2e.bot: live view start aborted');
   const log = o.log || defaultLog;
-  const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId });
+  const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId, interactive: !!o.interactive });
   await live.listen();
   const attached = []; const inflight = new Set();
   let closing = null;
@@ -70,6 +71,8 @@ export async function liveView(context, opts = {}) {
   })();
   try {
     log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
+    // Single-use: the first dashboard that opens it gets control of the tabs (see docs/remote-input.md).
+    if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
     // opts.signal aborts the start-up (a Ctrl-C while waiting for the dashboard): everything is closed, then it throws.
     const s = opts.signal; let fire;
     const abort = new Promise((_, rej) => {

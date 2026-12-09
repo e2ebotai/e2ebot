@@ -41,6 +41,11 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
   `--values` on for its own pages.
   Check the environment too: an inherited `E2E_BOT_VALUES=1`, `E2E_BOT_FULL_URLS=1` or `E2E_BOT_BLOCK` applies.
   Do not turn on `--values` or `--full-urls` unless asked.
+- `--interactive` (or `E2E_BOT_INTERACTIVE=1`) lets the person drive a tab from the dashboard (human checks, forms).
+  Use it only when the person asked to take over. The line `[e2e.bot] interactive: control link (single use) <url>`
+  holds a token: give that URL to the person only, never log it elsewhere. Wait for the effect of their action in
+  the script (`page.waitForURL`, `locator.waitFor`); the JSONL log shows `node:input` events (`take`, `release`,
+  `click`, `text`, `key`; kind only).
 
 **While it runs**
 - `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
@@ -52,7 +57,7 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
   - `{"type":"event","tabId","ev":{"type",…}}`. Page events: `click`, `console.log`/`console.error`/…, `error`,
     `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
     `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
-    `node:popup`, `node:close`.
+    `node:popup`, `node:close`, `node:input` (`--interactive` only).
   - `{"type":"blocked","tabId","url"}` (`url`: the header text above; when only an iframe is blocked, the URL
     already shown, or the origin only for a tab blocked when attached; repeats when a blocked tab moves to another
     blocked URL) and `{"type":"closed","tabId"}`

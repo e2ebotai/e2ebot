@@ -24,6 +24,9 @@ Options:
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2E_BOT_VALUES=1
   --full-urls        Show query strings and URL fragments.               Env: E2E_BOT_FULL_URLS=1
+  --interactive      Let the dashboard opened with the printed control link click, scroll and type into the
+                     tabs (to fill forms or pass a human check). Blocked tabs stay out of reach.
+                                                                         Env: E2E_BOT_INTERACTIVE=1
   -v, --version
   -h, --help
 
@@ -53,6 +56,7 @@ function parse(argv) {
     else if (k === '--no-open' && inline === undefined) o.open = false;
     else if (k === '--values' && inline === undefined) o.values = true;
     else if (k === '--full-urls' && inline === undefined) o.fullUrls = true;
+    else if (k === '--interactive' && inline === undefined) o.interactive = true;
     else if ((k === '-h' || k === '--help') && inline === undefined) o.help = true;
     else if ((k === '-v' || k === '--version') && inline === undefined) o.version = true;
     else fail(`unknown option ${a}`);
@@ -70,7 +74,7 @@ if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2e.bot run <script.mjs> [args...]');
 // Options here plus E2E_BOT_* (validated now, so a bad env value fails before anything starts).
-let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, block: o.block }); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
+let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, block: o.block }); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
 
 let scriptUrl = null;
 if (cmd === 'run') {
@@ -108,11 +112,11 @@ try {
   if (closing) await closing;
   const context = await browser.newContext();
   // liveView() adds E2E_BOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive: o.interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
 
-  if (cmd === 'demo') await demo.scenario(context);
+  if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive });
   else if (cmd === 'open') {
     for (const url of urls) await (await context.newPage()).goto(url).catch(e => console.log('[e2e.bot] ' + url + ': ' + e.message.split('\n')[0]));
     console.log('[e2e.bot] streaming; Ctrl-C to stop');

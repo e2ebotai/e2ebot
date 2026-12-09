@@ -53,6 +53,8 @@ export function focusChromeTab(url, log = console.log) {
  */
 export async function showDashboard(live, { waitMs = 3000, log = console.log, signal } = {}) {
   if (live.closed || signal?.aborted) return;
+  // Interactive: always a new tab with the control link (a tab already open does not hold this run's claim).
+  if (live.controlUrl) { openUrl(live.controlUrl, log); log('opened dashboard with control'); return; }
   const url = live.dashboardUrl;
   const seen = await live.waitViewer(waitMs ?? 3000);
   if (live.closed || signal?.aborted) return; // the run ended while waiting: do not open a tab for a server that is gone

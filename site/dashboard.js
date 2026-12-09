@@ -7,12 +7,25 @@ const URL_WS = `ws://127.0.0.1:${PORT}/live`;
 const RUN_CMD = 'npx e2e.bot demo' + (PORT === 8787 ? '' : ' --port ' + PORT);
 const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, then goes away
 
+// Remote input (runner started with --interactive). The runner's control link carries a single-use claim in the
+// fragment (#control=<runId>.<token>): it is read once, removed from the address bar and kept in sessionStorage per
+// port; the first hello trades it for a session token (kept the same way) that reconnects reuse. Never in a frame.
+const KEY_CLAIM = 'e2e.bot.claim.' + PORT, KEY_SESSION = 'e2e.bot.session.' + PORT;
+const store = { get: k => { try { return sessionStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} }, del: k => { try { sessionStorage.removeItem(k); } catch {} } };
+{
+  const m = /^#control=([^&]+)$/.exec(location.hash);
+  if (m) { try { store.set(KEY_CLAIM, decodeURIComponent(m[1])); } catch {} history.replaceState(null, '', location.pathname + location.search); }
+}
+const TOP = window.top === window; // framed by another page: never take control (clickjacking)
+let control = false, helloKey = null;
+
 const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
 const T = PT ? {
   badport: 'Porta inválida', ok: '✓ Conectado',
   connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
+  take: 'Assumir controle', release: 'Devolver ao bot', controlling: 'você está no controle', kb: 'Teclado da aba controlada',
   html: {
     promptTitle: 'Autorize o acesso ao bot',
     promptText: 'O Chrome está perguntando se <b>e2e.bot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
@@ -36,6 +49,7 @@ const T = PT ? {
   connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
+  take: 'Take control', release: 'Give back to the bot', controlling: 'you are in control', kb: 'Keyboard of the controlled tab',
   html: null, // index.html is in English
 };
 
@@ -68,15 +82,21 @@ function layout() {
 function card(tabId) {
   let c = cards.get(tabId); if (c) return c;
   const el = document.createElement('div'); el.className = 'card noframe';
-  const h = document.createElement('h2'); const cv = document.createElement('canvas'); const ph = document.createElement('div'); ph.className = 'ph';
-  const log = document.createElement('div'); log.className = 'log'; el.append(h, cv, ph, log); $('grid').append(el);
-  c = { el, h, cv, ph, log, tabId, url: '', status: 'open', n: 0, next: null, decoding: false, gen: 0 }; cards.set(tabId, c); head(c); layout(); return c;
+  const bar = document.createElement('div'); bar.className = 'bar';
+  const h = document.createElement('h2'); const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'take'; bar.append(h, btn);
+  const cv = document.createElement('canvas'); const ph = document.createElement('div'); ph.className = 'ph';
+  const kb = document.createElement('textarea'); kb.className = 'kb'; kb.setAttribute('aria-label', T.kb); kb.autocomplete = 'off'; kb.spellcheck = false;
+  const log = document.createElement('div'); log.className = 'log'; el.append(bar, cv, ph, kb, log); $('grid').append(el);
+  c = { el, h, btn, cv, ph, kb, log, tabId, url: '', status: 'open', n: 0, next: null, decoding: false, gen: 0, seq: null, owned: false, down: new Set(), keys: new Set() };
+  cards.set(tabId, c); wireInput(c); head(c); layout(); return c;
 }
 const head = c => {
   c.h.textContent = c.tabId + ' · ' + (T.st[c.status] || c.status) + (c.url ? ' · ' + c.url : ''); c.h.title = c.url;
   if (c.status === 'blocked') { c.next = null; c.gen++; c.el.classList.add('noframe'); c.cv.width = 0; }
   c.el.classList.toggle('blocked', c.status === 'blocked'); c.el.classList.toggle('closed', c.status === 'closed');
   c.ph.textContent = c.status === 'blocked' ? T.blocked : T.waitingFrame;
+  if (c.status !== 'open' && c.owned) lose(c);
+  ctlUi(c);
 };
 function tabUpdate(t) { const c = card(t.tabId); if (c.status === 'closed') return; c.url = t.url || ''; c.status = t.status; head(c); }
 function closeCard(tabId) {
@@ -93,27 +113,113 @@ function addEvent(tabId, ev) {
   const atBottom = c.log.scrollHeight - c.log.scrollTop - c.log.clientHeight < 20;
   c.log.append(line); while (c.log.childElementCount > 50) c.log.firstChild.remove(); if (atBottom) c.log.scrollTop = c.log.scrollHeight;
 }
-function reset() { for (const c of cards.values()) c.el.remove(); cards.clear(); layout(); }
+function reset() { for (const c of cards.values()) c.el.remove(); cards.clear(); layout(); ctlLayout(); }
 // Runner gone (Ctrl-C, crash, permission revoked): drop its tabs so the empty state shows, as after a reload.
-function endRun() { reset(); runId = null; $('run').textContent = ''; }
+function endRun() { reset(); runId = null; control = false; $('run').textContent = ''; }
 function onFrame(buf) {
   if (buf.byteLength < 3) return;
-  const dv = new DataView(buf); const n = dv.getUint16(1); if (3 + n > buf.byteLength) return;
+  const dv = new DataView(buf); const kind = dv.getUint8(0), n = dv.getUint16(1);
+  const extra = kind === 2 ? 4 : kind === 1 ? 0 : -1; if (extra < 0 || 3 + n + extra > buf.byteLength) return;
   const tabId = new TextDecoder().decode(new Uint8Array(buf, 3, n));
   const c = card(tabId); if (c.status === 'blocked' || c.status === 'closed') return;
   // One decode at a time per card; frames that arrive meanwhile replace each other (only the newest is drawn).
-  c.next = new Uint8Array(buf, 3 + n);
+  c.next = new Uint8Array(buf, 3 + n + extra); c.nextSeq = extra ? dv.getUint32(3 + n) : null;
   if (!c.decoding) drain(c);
 }
 async function drain(c) {
   c.decoding = true;
   while (c.next) {
-    const jpeg = c.next, gen = c.gen; c.next = null;
+    const jpeg = c.next, seq = c.nextSeq, gen = c.gen; c.next = null;
     let bmp; try { bmp = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' })); } catch { continue; }
     if (gen !== c.gen || c.status !== 'open' || cards.get(c.tabId) !== c) { bmp.close(); continue; }
-    c.cv.width = bmp.width; c.cv.height = bmp.height; c.cv.getContext('2d').drawImage(bmp, 0, 0); bmp.close(); c.n++; c.el.classList.remove('noframe');
+    c.cv.width = bmp.width; c.cv.height = bmp.height; c.cv.getContext('2d').drawImage(bmp, 0, 0); bmp.close(); c.n++; c.seq = seq; c.el.classList.remove('noframe');
   }
   c.decoding = false;
+}
+
+// ---- remote input -------------------------------------------------------------------------------------------------
+const send = o => { if (ws && ws.readyState === WebSocket.OPEN && control) ws.send(JSON.stringify(o)); };
+// Sends the stored session token, or else the claim, but only for the run this page is looking at.
+function hello(sock) {
+  if (!TOP || typeof runId !== 'string') return;
+  const pick = k => { const v = store.get(k); if (!v) return null; const i = v.lastIndexOf('.'); if (v.slice(0, i) === runId) return v.slice(i + 1); store.del(k); return null; };
+  const s = pick(KEY_SESSION), cl = s ? null : pick(KEY_CLAIM); const tok = s || cl; if (!tok) return;
+  helloKey = s ? KEY_SESSION : KEY_CLAIM; sock.send(JSON.stringify({ type: 'hello', control: tok }));
+}
+function onControl(m) {
+  if (m.on === true) {
+    control = true;
+    if (typeof m.session === 'string') { store.set(KEY_SESSION, runId + '.' + m.session); store.del(KEY_CLAIM); }
+  } else { control = false; if (helloKey) store.del(helloKey); }
+  for (const c of cards.values()) ctlUi(c);
+}
+const owned = () => [...cards.values()].find(c => c.owned);
+function ctlUi(c) {
+  c.btn.hidden = !control || c.status !== 'open';
+  c.btn.textContent = c.owned ? T.release : T.take; c.btn.classList.toggle('on', c.owned);
+}
+function ctlLayout() { const o = owned(); document.body.classList.toggle('has-ctl', !!o); }
+function own(c) {
+  for (const o of cards.values()) if (o !== c && o.owned) { send({ type: 'release', tabId: o.tabId }); lose(o); }
+  c.owned = true; c.el.classList.add('ctl'); ctlUi(c); ctlLayout(); c.kb.focus({ preventScroll: true });
+}
+// Control ended (released, taken elsewhere, blocked, closed, run over): the runner lets go of held keys and buttons.
+function lose(c) { c.owned = false; c.down.clear(); c.keys.clear(); c.el.classList.remove('ctl'); ctlUi(c); ctlLayout(); }
+// Position in the frame as fractions; the canvas draws it with object-fit: contain, object-position: top center.
+function at(c, e, clamp) {
+  const W = c.cv.width, H = c.cv.height, r = c.cv.getBoundingClientRect(); if (!W || !H || !r.width || !r.height || c.seq === null) return null;
+  const k = Math.min(r.width / W, r.height / H), dw = W * k, dh = H * k;
+  let x = (e.clientX - r.left - (r.width - dw) / 2) / dw, y = (e.clientY - r.top) / dh;
+  if (clamp) { x = Math.min(1, Math.max(0, x)); y = Math.min(1, Math.max(0, y)); }
+  else if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+  return { x, y, seq: c.seq };
+}
+const BTN = ['left', 'middle', 'right'];
+const SKIP_KEYS = new Set(['Dead', 'Process', 'Unidentified', 'AltGraph']);
+function wireInput(c) {
+  const { cv, kb, btn } = c;
+  btn.addEventListener('click', () => { if (c.owned) { send({ type: 'release', tabId: c.tabId }); lose(c); } else send({ type: 'take', tabId: c.tabId }); });
+  let move = null, raf = 0;
+  cv.addEventListener('pointerdown', e => { if (c.owned) cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('mousedown', e => {
+    if (!c.owned) return; e.preventDefault(); kb.focus({ preventScroll: true }); // keep keyboard focus in the card
+    const p = at(c, e, false), b = BTN[e.button]; if (!p || !b) return;
+    c.down.add(b); send({ type: 'mouse', tabId: c.tabId, action: 'down', button: b, clicks: Math.min(3, Math.max(1, e.detail || 1)), ...p });
+  });
+  cv.addEventListener('mousemove', e => {
+    if (!c.owned) return; const p = at(c, e, c.down.size > 0); if (!p) return;
+    move = p; if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (move && c.owned) send({ type: 'mouse', tabId: c.tabId, action: 'move', button: 'none', ...move }); move = null; });
+  });
+  cv.addEventListener('mouseup', e => {
+    const b = BTN[e.button]; if (!c.owned || !c.down.delete(b)) return;
+    const p = at(c, e, true); if (p) send({ type: 'mouse', tabId: c.tabId, action: 'up', button: b, clicks: Math.min(3, Math.max(1, e.detail || 1)), ...p });
+  });
+  cv.addEventListener('contextmenu', e => { if (c.owned) e.preventDefault(); });
+  cv.addEventListener('wheel', e => {
+    if (!c.owned) return; e.preventDefault(); const p = at(c, e, false); if (!p) return;
+    const u = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? cv.getBoundingClientRect().height : 1;
+    send({ type: 'wheel', tabId: c.tabId, dx: e.deltaX * u, dy: e.deltaY * u, ...p });
+  }, { passive: false });
+  // Keys go as keys (Enter, Space, Backspace, shortcuts, letters: the page sees keydown/keypress/keyup); composed text
+  // (dead keys, IME) and paste go as text.
+  kb.addEventListener('keydown', e => {
+    if (!c.owned || e.isComposing || e.keyCode === 229 || SKIP_KEYS.has(e.key)) return;
+    if ((e.ctrlKey || e.metaKey) && !e.getModifierState('AltGraph') && /^v$/i.test(e.key)) return; // the paste event sends the text
+    if (e.key.length === 1 && e.getModifierState('AltGraph')) { e.preventDefault(); send({ type: 'text', tabId: c.tabId, text: e.key }); return; }
+    e.preventDefault(); c.keys.add(e.key); send({ type: 'key', tabId: c.tabId, action: 'down', key: e.key });
+  });
+  kb.addEventListener('keyup', e => {
+    if (!c.owned) return;
+    // macOS fires no keyup for keys pressed while Meta is down: release them with Meta.
+    if (e.key === 'Meta') for (const k of c.keys) if (k !== 'Meta') { c.keys.delete(k); send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); }
+    // A key released with another modifier state can report another key value (Shift+a down, a up): release both.
+    for (const k of [e.key, e.key.length === 1 ? (e.key === e.key.toLowerCase() ? e.key.toUpperCase() : e.key.toLowerCase()) : null])
+      if (k && c.keys.delete(k)) send({ type: 'key', tabId: c.tabId, action: 'up', key: k });
+  });
+  kb.addEventListener('compositionend', e => { if (c.owned && e.data) send({ type: 'text', tabId: c.tabId, text: e.data.slice(0, 4096) }); kb.value = ''; });
+  kb.addEventListener('input', e => { if (e.isComposing) return; if (c.owned && kb.value) send({ type: 'text', tabId: c.tabId, text: kb.value.slice(0, 4096) }); kb.value = ''; });
+  kb.addEventListener('paste', e => { e.preventDefault(); const t = e.clipboardData?.getData('text/plain') || ''; if (c.owned && t) send({ type: 'text', tabId: c.tabId, text: t.slice(0, 4096) }); });
+  kb.addEventListener('blur', () => { for (const k of c.keys) send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); c.keys.clear(); });
 }
 
 function connect() {
@@ -124,7 +230,9 @@ function connect() {
   sock.onmessage = e => {
     if (typeof e.data !== 'string') return void onFrame(e.data);
     let m; try { m = JSON.parse(e.data); } catch { return; }
-    if (m.type === 'snapshot') { reset(); runId = m.runId; $('run').textContent = runId || ''; (m.tabs || []).forEach(tabUpdate); (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); }
+    if (m.type === 'snapshot') { reset(); control = false; runId = m.runId; $('run').textContent = runId || ''; (m.tabs || []).forEach(tabUpdate); (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); hello(sock); }
+    else if (m.type === 'control') onControl(m);
+    else if (m.type === 'owner') { const c = cards.get(m.tabId); if (c) { if (m.mine === true && c.status === 'open') own(c); else if (c.owned) lose(c); } }
     else if (m.type === 'tab') tabUpdate(m.tab);
     else if (m.type === 'event') addEvent(m.tabId, m.ev);
     else if (m.type === 'blocked') { const c = card(m.tabId); if (c.status !== 'closed') { if (typeof m.url === 'string') c.url = m.url; c.status = 'blocked'; head(c); } }

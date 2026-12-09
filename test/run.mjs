@@ -32,6 +32,8 @@ const PAGES = {
 <label for=lab>Access token</label><input id=lab><span id=lbl3>${'help '.repeat(120)}</span><span id=lbl4>Access token</span><input id=al2 aria-labelledby="lbl3 lbl4"><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
   '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x or about:blank?sid=t-SECRET-9 (" + location.origin + "/secret-login). blob:" + location.origin + "/secret-login/z"</script>',
   '/login-host': html('<h1>login host</h1><iframe id=f src="/login"></iframe>'),
+  '/input': html(`<form id=f onsubmit="event.preventDefault();document.title='submitted:'+t.value"><input id=t style="position:absolute;left:20px;top:20px;width:300px;height:40px">
+<input type=checkbox id=cb style="position:absolute;left:400px;top:300px;width:40px;height:40px"></form>`, `<script>cb.addEventListener('click',e=>{window.trusted=e.isTrusted})</script>`),
   '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
@@ -54,9 +56,13 @@ after(() => site.close());
 // ---- viewer ------------------------------------------------------------------------------------------------------
 function viewer(port, origin = ORIGIN) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin });
-  const v = { ws, msgs: [], frames: new Map(), last: new Map(), closeCode: null, status: null };
+  const v = { ws, msgs: [], frames: new Map(), last: new Map(), seq: new Map(), closeCode: null, status: null };
   ws.on('message', (d, bin) => {
-    if (bin) { const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); v.frames.set(id, (v.frames.get(id) || 0) + 1); v.last.set(id, d.subarray(3 + n)); }
+    if (bin) {
+      const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); const x = d[0] === 2 ? 4 : 0;
+      if (x) v.seq.set(id, d.readUInt32BE(3 + n));
+      v.frames.set(id, (v.frames.get(id) || 0) + 1); v.last.set(id, d.subarray(3 + n + x));
+    }
     else v.msgs.push(JSON.parse(d.toString()));
   });
   ws.on('close', c => { v.closeCode = c; });
@@ -203,6 +209,117 @@ test('live server: JSONL log written once per message, mode 600', async () => {
   const target = f + '.target', link = f + '.link'; fs.writeFileSync(target, ''); fs.symlinkSync(target, link);
   const l2 = createLive({ port: 0, logFile: link }); await l2.listen(); l2.event('t1', { type: 'x' }); await sleep(50); await l2.close();
   assert.equal(fs.readFileSync(target, 'utf8'), ''); fs.unlinkSync(link); fs.unlinkSync(target);
+});
+
+// ---- remote input ------------------------------------------------------------------------------------------------
+const claimOf = live => decodeURIComponent(new URL(live.controlUrl).hash.slice('#control='.length)).split('.').pop();
+const sendj = (v, o) => v.ws.send(JSON.stringify(o));
+const lastOf = (v, type, f = () => true) => [...v.msgs].reverse().find(m => m.type === type && f(m));
+async function setupInteractive(opts = {}) {
+  const live = createLive({ port: 0, interactive: true }); await live.listen();
+  const v = viewer(live.port); await v.open();
+  const ctx = await browser.newContext({ viewport: { width: 800, height: 600 } });
+  const att = await attachLive(ctx, { live, ...opts });
+  const s = { live, v, ctx, att, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
+  unclosed.add(s); return s;
+}
+// Claims control on viewer v, takes the page's tab and waits for a frame of it; returns its tab id.
+async function control(s, page, v = s.v) {
+  const id = s.att.tabIdOf(page);
+  if (!lastOf(v, 'control', m => m.on)) { sendj(v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(v, 'control'), 3000, 'control'); }
+  sendj(v, { type: 'take', tabId: id }); await until(() => lastOf(v, 'owner', m => m.tabId === id), 3000, 'owner');
+  await until(() => v.seq.has(id), 8000, 'frame with seq');
+  return id;
+}
+const click = (v, id, x, y, seq = v.seq.get(id)) => {
+  for (const action of ['move', 'down', 'up']) sendj(v, { type: 'mouse', tabId: id, action, button: action === 'move' ? 'none' : 'left', clicks: 1, x: x / 800, y: y / 600, seq });
+};
+
+test('remote input: off by default (messages ignored, no control link, frames unchanged)', async () => {
+  const s = await setup();
+  assert.equal(s.live.controlUrl, null);
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
+  await until(() => s.v.frames.get(id) > 0, 8000, 'frame');
+  assert.equal(s.v.seq.size, 0, 'type 1 frames (no seq)');
+  sendj(s.v, { type: 'hello', control: 'x' }); sendj(s.v, { type: 'take', tabId: id }); click(s.v, id, 420, 320, 1);
+  await sleep(500);
+  assert.ok(!lastOf(s.v, 'control') && !lastOf(s.v, 'owner'));
+  assert.equal(await p.locator('#cb').isChecked(), false);
+  assert.equal(s.v.ws.readyState, 1);
+  await s.done();
+});
+
+test('remote input: claim is single use; a wrong token stays read-only, a second hello closes; junk never crashes', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
+  // Wrong token (another length too: the compare must not throw).
+  const bad = viewer(s.live.port); await bad.open();
+  sendj(bad, { type: 'hello', control: 'short' }); await until(() => lastOf(bad, 'control'), 3000, 'refusal');
+  assert.equal(lastOf(bad, 'control').on, false); assert.equal(bad.ws.readyState, 1, 'still watching');
+  sendj(bad, { type: 'take', tabId: id }); await sleep(200); assert.ok(!lastOf(bad, 'owner'), 'no control without a token');
+  sendj(bad, { type: 'hello', control: claimOf(s.live) }); await until(() => bad.closeCode !== null, 3000, 'closed');
+  assert.equal(bad.closeCode, 1008);
+  // Junk: binary, oversized before hello, bad JSON, bad shapes.
+  for (const junk of [Buffer.from([1, 2, 3]), 'x'.repeat(2000), '{', '[]', 'null', '{"type":"mouse","tabId":"' + id + '","x":2}']) {
+    const j = viewer(s.live.port); await j.open(); j.ws.send(junk); await sleep(100);
+  }
+  // The claim works once, and gives a session token that works on other sockets.
+  sendj(s.v, { type: 'hello', control: claimOf(s.live) });
+  await until(() => lastOf(s.v, 'control'), 3000, 'control');
+  const ok = lastOf(s.v, 'control'); assert.equal(ok.on, true); assert.ok(typeof ok.session === 'string' && ok.session.length >= 20);
+  assert.match(s.live.controlUrl, /#control=run-[^.]+\.used$/, 'claim spent');
+  const again = viewer(s.live.port); await again.open();
+  sendj(again, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(again, 'control'), 3000);
+  assert.equal(lastOf(again, 'control').on, false, 'spent claim refused');
+  const sess = viewer(s.live.port); await sess.open();
+  sendj(sess, { type: 'hello', control: ok.session }); await until(() => lastOf(sess, 'control'), 3000);
+  assert.equal(lastOf(sess, 'control').on, true);
+  assert.ok(!JSON.stringify(s.v.msgs.filter(m => m.type === 'event')).includes(ok.session), 'token never in events');
+  for (const x of [bad, again, sess]) x.ws.close();
+  await s.done();
+});
+
+test('remote input: trusted click, key presses, Enter submits, composed text', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  click(s.v, id, 420, 320);
+  await until(() => p.locator('#cb').isChecked(), 3000, 'checkbox checked');
+  assert.equal(await p.evaluate(() => window.trusted), true, 'isTrusted');
+  click(s.v, id, 170, 40);
+  for (const [action, key] of [['down', 'h'], ['up', 'h'], ['down', 'Shift'], ['down', 'I'], ['up', 'I'], ['up', 'Shift']]) sendj(s.v, { type: 'key', tabId: id, action, key });
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'ç' }); // outside the US layout: typed as text
+  sendj(s.v, { type: 'text', tabId: id, text: 'é!' });
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Enter' }); sendj(s.v, { type: 'key', tabId: id, action: 'up', key: 'Enter' });
+  await until(async () => (await p.title()) === 'submitted:hIçé!', 3000, 'submitted: ' + await p.title().catch(() => ''));
+  await p.evaluate(() => { document.body.style.height = '3000px'; });
+  sendj(s.v, { type: 'wheel', tabId: id, x: 0.5, y: 0.5, dx: 0, dy: 400, seq: s.v.seq.get(id) });
+  await until(() => p.evaluate(() => scrollY > 0), 3000, 'wheel scrolled');
+  const evs = s.v.eventsOf(id).filter(e => e.type === 'node:input');
+  assert.ok(evs.some(e => e.kind === 'click') && evs.some(e => e.kind === 'text'));
+  assert.ok(!JSON.stringify(evs).includes('é!'), 'typed text never in events');
+  await s.done();
+});
+
+test('remote input: blocked tabs cannot be taken; input on a frame from before a block is dropped', async () => {
+  const s = await setupInteractive({ block: [BASE + '/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p); const old = s.v.seq.get(id);
+  await p.goto(BASE + '/login');
+  await until(() => lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 3000, 'control lost on block');
+  sendj(s.v, { type: 'take', tabId: id }); await sleep(300);
+  assert.equal(lastOf(s.v, 'owner', m => m.tabId === id).mine, false, 'blocked tab refused');
+  await p.click('#u'); click(s.v, id, 100, 100, old); sendj(s.v, { type: 'text', tabId: id, text: 'LEAK' }); await sleep(300);
+  assert.equal(await p.locator('#u').inputValue(), '', 'no input reaches a blocked page');
+  await p.goto(BASE + '/input');
+  await until(() => !s.live.isBlocked(id), 5000, 'unblocked');
+  s.v.seq.delete(id); await control(s, p);
+  const dropped = s.live.stats.inputsDropped;
+  click(s.v, id, 420, 320, old); await sleep(500);
+  assert.equal(await p.locator('#cb').isChecked(), false, 'stale frame seq dropped');
+  assert.ok(s.live.stats.inputsDropped > dropped);
+  click(s.v, id, 420, 320); await until(() => p.locator('#cb').isChecked(), 3000, 'fresh frame works');
+  await s.done();
 });
 
 // ---- streaming and blocking --------------------------------------------------------------------------------------

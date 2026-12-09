@@ -28,6 +28,11 @@ export interface LiveServerOptions {
    */
   logFile?: string;
   runId?: string;
+  /**
+   * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,
+   * scroll and type into the tabs. Blocked tabs never receive input. Env: E2E_BOT_INTERACTIVE=1. Default false.
+   */
+  interactive?: boolean;
 }
 
 export interface LiveServer {
@@ -36,6 +41,11 @@ export interface LiveServer {
   readonly origins: string[];
   /** Dashboard URL for this server (adds ?port= for a non-default port). */
   readonly dashboardUrl: string;
+  readonly interactive: boolean;
+  /** Dashboard URL with this run's single-use control claim (interactive mode), else null. */
+  readonly controlUrl: string | null;
+  /** Registers the input handler of a tab (used by attachLive); returns the function that removes it. */
+  onInput(tabId: string, fn: (ev: object) => unknown): () => void;
   /** True once close() was called. */
   readonly closed: boolean;
   readonly stats: { framesSent: number; framesSkipped: number; rejected: number; accepted: number; viewersDropped: number; logLinesDropped: number };
@@ -52,7 +62,8 @@ export interface LiveServer {
    */
   block(tabId: string, on: boolean, url?: string | null): void;
   isBlocked(tabId: string): boolean;
-  frame(tabId: string, jpeg: Uint8Array): void;
+  /** `view`: the block epoch and CSS viewport size the frame shows; input on a frame without it is dropped. */
+  frame(tabId: string, jpeg: Uint8Array, view?: { epoch: number; w: number; h: number } | null): void;
   closeTab(tabId: string): void;
   close(): Promise<void>;
 }

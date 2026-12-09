@@ -52,6 +52,7 @@ Options:
 | `--port <n>` | `E2E_BOT_PORT` | Live server port (default 8787; 0 = any free port). The dashboard URL then carries `?port=<n>`. |
 | `--values` | `E2E_BOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2E_BOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
+| `--interactive` | `E2E_BOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). |
 | | `E2E_BOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
 | | `E2E_BOT_LOG` | Append the run's text messages to this JSONL file (see below). |
 | | `E2E_BOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
@@ -63,6 +64,23 @@ Command-line options win over `E2E_BOT_*` variables; block rules from both are c
 The file is made private (mode 0600); if it cannot be (a file owned by another user, a symlink, not a regular
 file), nothing is written and a warning is printed. On Windows the mode bits do not set an ACL: the file gets its
 folder's permissions, so point it at a private folder. Lines are dropped, with a warning, if the disk falls far behind.
+
+### Taking control of a tab (`--interactive`)
+
+Some pages need a person: a "prove you are human" check, a consent wall, a form only you can fill. With
+`--interactive` the runner prints a **control link** (`…/?port=<n>#control=<run>.<token>`) and opens it instead of the
+plain dashboard. On that dashboard each open card has a **Take control** button: the card grows, and your clicks,
+scrolls and typing on it go to that headless tab as trusted input (`isTrusted`, through Playwright's mouse and
+keyboard, cross-origin iframes included). **Give back to the bot** ends it. Your script waits for the result as usual,
+e.g. `await page.waitForURL('**/welcome', { timeout: 0 })`. `npx e2e.bot demo --interactive` ends with such a check.
+
+- The link is single use: the first dashboard that opens it gets a session (kept in that browser tab's
+  `sessionStorage`, so a reload keeps control); the token is removed from the address bar. Other viewers stay
+  read-only. Whoever holds the link drives the browser with the script's cookies: do not share it.
+- Blocked tabs can never be taken, and control ends when a tab becomes blocked or closes.
+- The event log gets `node:input` events with the kind only (`take`, `release`, `click`, `text`, `key`), never keys,
+  text or coordinates.
+- Headless Chromium can still be recognised by some bot checks, however human the input.
 
 ## Playwright Test
 
@@ -131,9 +149,12 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   removed; unless `--full-urls` is on, query strings become `?…`, `#…=…` fragments become `#…` and opaque URLs
   (`data:`, `javascript:`, `mailto:`, `tel:`…) keep only their scheme. URLs inside page titles get the same treatment,
   and blocked ones become `[blocked]`.
+- **Remote input is off** unless `--interactive`: the server then ignores every message from viewers. With it, only
+  the dashboard holding the run's control token can send input, to tabs that are not blocked (see above).
 - **Console and error text is forwarded as is** (first 200 characters). If your app logs secrets, block that page or
   do not stream it.
-- Viewers are not authenticated beyond the `Origin`/`Host` checks above (see the first point).
+- Viewers are not authenticated beyond the `Origin`/`Host` checks above (see the first point); only control needs
+  the token.
 - The dashboard has a strict CSP (`connect-src ws://127.0.0.1:*`, no inline scripts or styles), and only renders
   socket data as text and images.
 - After `detach()`, the binding and init script stay installed on the context (Playwright cannot remove them); the
