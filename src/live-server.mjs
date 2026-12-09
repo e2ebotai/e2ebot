@@ -168,12 +168,14 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       tab(tabId); events.push({ tabId, t }); if (events.length > MAX_EVENTS) events.shift();
       bcastText(t);
     },
-    block(tabId, on) {
+    /** Blocks or unblocks a tab. `url` replaces the URL shown for it (the blocked one, or the one after); undefined keeps it. */
+    block(tabId, on, url) {
       if (closed || gone.has(tabId)) return;
       const t = tab(tabId); if ((t.status === 'blocked') === !!on) return;
       t.status = on ? 'blocked' : 'open';
       if (on) { t.frame = null; for (const c of clients) c.pending.delete(tabId); }
-      bcast(on ? { type: 'blocked', tabId } : { type: 'tab', tab: tabInfo(t) });
+      if (typeof url === 'string') t.url = str(url);
+      bcast(on ? { type: 'blocked', tabId, url: t.url } : { type: 'tab', tab: tabInfo(t) });
     },
     isBlocked,
     frame(tabId, buf) {

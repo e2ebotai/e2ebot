@@ -96,6 +96,16 @@ function sanitize(evt) {
   return o.type ? o : null;
 }
 
+// How a blocked URL is shown in the tab header: origin and path only, whatever fullUrls says. The query and fragment
+// become "?…"/"#…", and a path segment that looks like a token (16+ characters with a digit, or over 40) becomes "…".
+// An unparseable URL, or one that is not http(s), shows nothing.
+export function blockedUrlView(u) {
+  let x; try { x = new URL(u); } catch { return ''; }
+  if (x.protocol !== 'http:' && x.protocol !== 'https:') return '';
+  const path = x.pathname.split('/').map(seg => (seg.length >= 16 && /\d/.test(seg)) || seg.length > 40 ? '…' : seg).join('/');
+  return x.origin + path + (x.search ? '?…' : '') + (x.hash && x.hash !== '#' ? '#…' : '');
+}
+
 const isNavFrame = (r, page) => { try { return r.isNavigationRequest() && r.frame().page() === page; } catch { return true; } }; // unknown: may be, hold it
 const frameOf = r => { try { return r.frame(); } catch { return null; } };
 
@@ -167,6 +177,20 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     }
     return b;
   };
+  // The blocked URL the tab is going to or showing in its main frame (a pending navigation, through its redirect
+  // chain, or the committed URL), for the header. Undefined when only an iframe is blocked, or when it cannot be read:
+  // the header then keeps its last URL.
+  const blockedAt = rec => {
+    try {
+      const main = rec.page.mainFrame();
+      for (const r of rec.pending) {
+        if (frameOf(r) !== main) continue;
+        try { for (let x = r; x; x = x.redirectedFrom()) if (isBlocked(x.url())) return blockedUrlView(x.url()); } catch {}
+      }
+      const u = main.url(); if (isBlocked(u)) return blockedUrlView(u);
+    } catch {}
+    return undefined;
+  };
   const visible = rec => !detached && !rec.closed && !rec.blocked && !framesBlocked(rec);
   // Title (and URL) are read asynchronously: publish them only if no block/unblock and no navigation happened meanwhile.
   const pubMeta = (rec, withUrl = false) => {
@@ -180,9 +204,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // Every block/unblock bumps rec.epoch: a capture (screencast frame, screenshot, title) started under an older
   // epoch is dropped. The screencast is stopped while blocked and restarted only once the new document has painted.
   const setBlocked = (rec, b) => {
-    rec.blocked = b; rec.epoch++; live.block(rec.tabId, b);
+    let url; if (!b) try { url = clean(rec.page.url()); } catch {} // unblock: the header leaves the blocked URL at once
+    rec.blocked = b; rec.epoch++; live.block(rec.tabId, b, b ? blockedAt(rec) : url);
     if (b) { rec.hadBlock = true; rec.cdp?.send('Page.stopScreencast').catch(() => {}); }
-    else { live.update(rec.tabId, { url: clean(rec.page.url()) }); pubMeta(rec); cast(rec); }
+    else { pubMeta(rec); cast(rec); }
   };
   // Unblock only once nothing blocked is committed or pending: a navigation away from a login page lifts the block
   // when the new document commits, not when its request starts.
@@ -306,7 +331,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     };
 
     rec.blocked = rec.hadBlock = framesBlocked(rec); // also records the blocked frames in rec.dirty
-    if (rec.blocked) live.block(tabId, true); else live.update(tabId, { url: clean(page.url()) });
+    if (rec.blocked) live.block(tabId, true, blockedAt(rec)); else live.update(tabId, { url: clean(page.url()) });
 
     // A blocked navigation request holds the tab back until it fails, or until its frame commits that URL (a
     // same-document change such as pushState does not count): the frame's own URL decides the block from then on. A response that never commits (204/205, an

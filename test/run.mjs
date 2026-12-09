@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { createLive, attachLive, liveView, launchChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
+import { blockedUrlView } from '../src/attach.mjs';
 
 process.env.E2E_BOT_OPEN = '0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -61,6 +62,7 @@ function viewer(port, origin = ORIGIN) {
   ws.on('error', e => { const m = /Unexpected server response: (\d+)/.exec(e.message); if (m) v.status = +m[1]; });
   v.open = () => new Promise((res, rej) => { ws.once('open', res); ws.once('close', () => rej(new Error('closed ' + v.status))); });
   v.text = () => JSON.stringify(v.msgs);
+  v.textBut = type => JSON.stringify(v.msgs.filter(m => m.type !== type));
   v.eventsOf = id => v.msgs.filter(m => m.type === 'event' && m.tabId === id).map(m => m.ev);
   return v;
 }
@@ -245,6 +247,30 @@ test('page cannot break the server through the binding', async () => {
   v2.ws.close(); await s.done();
 });
 
+test('blockedUrlView: origin and path only, token-like segments hidden', () => {
+  assert.equal(blockedUrlView('https://u:p@a.test/login?next=/x&sid=S#code=1'), 'https://a.test/login?…#…');
+  assert.equal(blockedUrlView('https://a.test/reset/AbC123dEf456GhI789'), 'https://a.test/reset/…');
+  assert.equal(blockedUrlView('https://a.test/auth/' + 'x'.repeat(41) + '/done'), 'https://a.test/auth/…/done');
+  assert.equal(blockedUrlView('https://a.test/forgot-password-confirmation'), 'https://a.test/forgot-password-confirmation');
+  assert.equal(blockedUrlView('https://a.test/p#'), 'https://a.test/p');
+  assert.equal(blockedUrlView('javascript:alert(1)'), '');
+  assert.equal(blockedUrlView('not a url'), '');
+});
+
+test('blocked: the header URL hides query, fragment and token-like path segments', async () => {
+  const s = await setup({ block: ['/login', '/reset/'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  await p.goto(BASE + '/login?sid=SECRET-SID-1#tok=SECRET-TOK-1');
+  await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  assert.equal(s.v.msgs.find(m => m.type === 'blocked' && m.tabId === id).url, BASE + '/login?…'); // a request URL has no fragment
+  await p.goto(BASE + '/ok'); await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.url === BASE + '/ok'), 8000, 'unblocked');
+  await p.goto(BASE + '/reset/SECRET9token9abcdef').catch(() => {});
+  await until(() => s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).length === 2, 3000, 'blocked again');
+  assert.equal(s.v.msgs.filter(m => m.type === 'blocked' && m.tabId === id)[1].url, BASE + '/reset/…');
+  assert.ok(!s.v.text().includes('SECRET'), 'no query, fragment or token segment sent');
+  await s.done();
+});
+
 async function assertBlockedOnly(s, id, ms = 1500) {
   const f0 = s.v.frames.get(id) || 0; const e0 = s.v.eventsOf(id).length;
   await sleep(ms);
@@ -252,17 +278,19 @@ async function assertBlockedOnly(s, id, ms = 1500) {
   assert.equal(s.v.eventsOf(id).length, e0, 'no events while blocked');
 }
 
-test('blocked page: no frames, no events, no URL; unblocks after leaving', async () => {
+test('blocked page: no frames, no events, URL only in the blocked message; unblocks after leaving', async () => {
   const s = await setup({ block: [BASE + '/login'] });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   await until(() => s.v.frames.get(id) > 0, 8000, 'first frames');
   await p.goto(BASE + '/login'); await p.fill('#u', 'someone');
   assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id));
   await assertBlockedOnly(s, id);
-  assert.ok(!s.v.text().includes('/login') && !s.v.text().includes('SECRET-LOGIN-LOG'), 'login URL/log never sent');
+  assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/login'), 'blocked message names the URL');
+  assert.ok(!s.v.textBut('blocked').includes('/login') && !s.v.text().includes('SECRET-LOGIN-LOG'), 'login URL only in the blocked message, log never sent');
   await p.goto(BASE + '/ok');
   await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.status === 'open'));
   const f = s.v.frames.get(id) || 0; await until(() => (s.v.frames.get(id) || 0) > f, 8000, 'frames after unblock');
+  assert.ok(!s.v.textBut('blocked').includes('/login'), 'the unblock message carries the new URL, not the blocked one');
   await s.done();
 });
 
@@ -271,7 +299,8 @@ test('blocked: redirect into blocked URL, case-insensitive rule, path rule', asy
   const p = await s.ctx.newPage(); await p.goto(BASE + '/redirect'); const id = s.att.tabIdOf(p);
   assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id));
   await assertBlockedOnly(s, id, 1000);
-  assert.ok(!s.v.text().includes('/login'));
+  assert.ok(s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/login'), 'the redirect target is named');
+  assert.ok(!s.v.textBut('blocked').includes('/login'));
   await s.done();
 });
 
@@ -315,7 +344,7 @@ test('blocked: superseded and 204 navigations release the hold', async () => {
   const n = s.v.msgs.length; await p.evaluate(() => { location.href = '/nocontent'; });
   await until(() => s.v.msgs.slice(n).some(m => m.type === 'blocked' && m.tabId === id), 3000, 'held by the 204');
   await until(isOpen, 5000, 'released after the 204');
-  assert.ok(!s.v.text().includes('slow'), 'slow login never streamed');
+  assert.ok(!s.v.textBut('blocked').includes('slow'), 'slow login never streamed (named only in the blocked message)');
   // A blocked URL redirecting to a slow allowed page stays held until that page commits (not 1 s after the redirect).
   const m0 = s.v.msgs.length; const t0 = Date.now();
   const nav2 = p.goto(BASE + '/sso-redirect').catch(() => {});
@@ -331,7 +360,12 @@ test('blocked: page already on a blocked URL before attach', async () => {
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
   const att = await attachLive(ctx, { live, block: ['/login'] }); const id = att.tabIdOf(p);
   await sleep(1500);
-  assert.equal(v.frames.get(id) || 0, 0); assert.ok(!v.text().includes('/login'));
+  assert.equal(v.frames.get(id) || 0, 0); assert.ok(!v.textBut('blocked').includes('/login'));
+  assert.ok(v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/login'));
+  const late = viewer(live.port); await late.open(); await until(() => late.msgs.length, 3000, 'snapshot');
+  const t = late.msgs[0].tabs.find(x => x.tabId === id);
+  assert.equal(t.status, 'blocked'); assert.equal(t.url, BASE + '/login', 'a viewer joining later sees the blocked URL too');
+  late.ws.close();
   await att.detach(); await ctx.close(); await live.close();
 });
 
@@ -577,8 +611,9 @@ test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 10
   await until(() => v.msgs.some(m => m.type === 'blocked'), 20000, 'login tab blocked');
   await sleep(3000);
   const loginId = v.msgs.find(m => m.type === 'blocked').tabId;
-  const t = v.text();
-  assert.ok(!t.includes('/test/login') && !t.includes('demo-user'), 'login page never streamed');
+  const t = v.textBut('blocked');
+  assert.ok(v.msgs.find(m => m.type === 'blocked').url.endsWith('/test/login'), 'the blocked message names the login URL');
+  assert.ok(!t.includes('/test/login') && !v.text().includes('demo-user'), 'login page never streamed');
   assert.ok(!t.includes('not-a-secret'), 'password masked even with values');
   assert.equal(v.frames.get(loginId) || 0, 0);
   assert.ok([...v.frames.values()].reduce((a, b) => a + b, 0) > 10, 'frames streamed');

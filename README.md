@@ -59,7 +59,7 @@ Options:
 Command-line options win over `E2E_BOT_*` variables; block rules from both are combined.
 
 `E2E_BOT_LOG` writes one JSON object per line: `{"type":"tab","tab":{…}}`, `{"type":"event","tabId","ev"}`,
-`{"type":"blocked","tabId"}` and `{"type":"closed","tabId"}`, exactly as sent to viewers (no frames, no snapshots).
+`{"type":"blocked","tabId","url"}` and `{"type":"closed","tabId"}`, exactly as sent to viewers (no frames, no snapshots).
 The file is made private (mode 0600); if it cannot be (a file owned by another user, a symlink, not a regular
 file), nothing is written and a warning is printed. On Windows the mode bits do not set an ACL: the file gets its
 folder's permissions, so point it at a private folder. Lines are dropped, with a warning, if the disk falls far behind.
@@ -120,7 +120,9 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   commits, and streaming resumes only once the new document (and any visible iframe that left a blocked page) has
   painted. Client-side route changes (`pushState`/`replaceState`) into or out of a blocked path are caught on a
   best-effort basis only: block the login host when you can. With `page.clock` paused, an iframe that left a blocked
-  page cannot confirm its paint, so that tab stays hidden until the clock runs again.
+  page cannot confirm its paint, so that tab stays hidden until the clock runs again. The card header names the
+  blocked URL by origin and path only, whatever `--full-urls` says: its query and fragment become `?…`/`#…`, and a
+  path segment that looks like a token (16+ characters with a digit, or over 40) becomes `…`.
 - **Event log**: password fields and fields that look like secrets (`autocomplete` hints, names, ids, placeholders,
   `aria-label`, `<label>` or `aria-labelledby` text such as `token`, `otp`, `card`, `pin`) are masked inside the page
   and never leave it. Other field values are dropped in Node unless `--values` is on. URL credentials are always

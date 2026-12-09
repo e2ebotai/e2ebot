@@ -127,7 +127,7 @@ function connect() {
     if (m.type === 'snapshot') { reset(); runId = m.runId; $('run').textContent = runId || ''; (m.tabs || []).forEach(tabUpdate); (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); }
     else if (m.type === 'tab') tabUpdate(m.tab);
     else if (m.type === 'event') addEvent(m.tabId, m.ev);
-    else if (m.type === 'blocked') { const c = card(m.tabId); if (c.status !== 'closed') { c.status = 'blocked'; head(c); } }
+    else if (m.type === 'blocked') { const c = card(m.tabId); if (c.status !== 'closed') { if (typeof m.url === 'string') c.url = m.url; c.status = 'blocked'; head(c); } }
     else if (m.type === 'closed') closeCard(m.tabId);
   };
   sock.onclose = async () => {

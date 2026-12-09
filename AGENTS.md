@@ -29,8 +29,9 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
   (`/login` also matches `/login-help`; use `/login/` for the subtree only). While a tab's request for a blocked URL is pending, or the tab is
-  on a blocked URL, nothing new of it is streamed (a viewer joining then still gets its title, URL and
-  recent events from before, not its last frame); its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
+  on a blocked URL, nothing new of it is streamed except that URL for the card header, as origin and path only
+  (query, fragment and token-like path segments hidden); a viewer joining then still gets its title and recent
+  events from before, not its last frame; its frames resume only after a non-blocked page has painted. Route changes inside a single-page app (`pushState`) are caught only on a best-effort
   basis, so block the whole login host when you can.
 - What reaches the stream: screencast frames (what the page shows, typed text included, whatever `--values` says), and
   the events and tab data that also go to the log file: URLs (credentials removed; query strings and fragments
@@ -52,7 +53,8 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
     `unhandledrejection`, `fetch-start`/`fetch-end`, `xhr-start`/`xhr-end`, `doc-start`, `load`, `popstate`,
     `hashchange`, … Runner events: `node:navigated`, `node:requestfailed`, `node:http<status>` (e.g. `node:http404`),
     `node:popup`, `node:close`.
-  - `{"type":"blocked","tabId"}` and `{"type":"closed","tabId"}`
+  - `{"type":"blocked","tabId","url"}` (`url`: the blocked URL as in the header, or the last URL when only an
+    iframe is blocked) and `{"type":"closed","tabId"}`
   Filter it with `grep`/`jq` (for example
   `jq -c 'select(.type == "event" and (.ev.type == "error" or (.ev.type | tostring | startswith("node:http"))))'`)
   instead of reading it whole. Warnings about the log file (not writable, falling behind) go to stderr.

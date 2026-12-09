@@ -45,7 +45,8 @@ export interface LiveServer {
   newTabId(): string;
   update(tabId: string, patch: { url?: string; title?: string }): void;
   event(tabId: string, ev: Record<string, unknown>): void;
-  block(tabId: string, on: boolean): void;
+  /** `url` replaces the URL shown for the tab (when blocking: the blocked URL, origin and path only); undefined keeps it. */
+  block(tabId: string, on: boolean, url?: string): void;
   isBlocked(tabId: string): boolean;
   frame(tabId: string, jpeg: Uint8Array): void;
   closeTab(tabId: string): void;
