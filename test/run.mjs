@@ -1000,6 +1000,54 @@ test('screencast race: detach while a start is pending: no unhandled rejection, 
   } finally { process.off('unhandledRejection', h); await s.done(); }
 });
 
+// Bounded chain: CDP commands that hang or queue behind a pending stop. `mode`: { hangStarts: 'all'|'first', holdStop }.
+async function stuck(block, mode) {
+  const s = await delayed(block); s.g.release();
+  const orig = s.ctx.newCDPSession; const st = s.st = { starts: 0, stopWaits: [], hung: 0, holdStop: !!mode.holdStop };
+  s.ctx.newCDPSession = async pg => { const c = await orig(pg); const send = c.send.bind(c);
+    c.send = async (m, ...a) => {
+      if (m === 'Page.startScreencast') st.starts++;
+      if (m === 'Page.stopScreencast' && st.holdStop) { const r = await send(m, ...a); await new Promise(res => st.stopWaits.push(res)); return r; }
+      const r = await send(m, ...a);
+      if (m === 'Page.startScreencast' && mode.hangStarts && (mode.hangStarts === 'all' || st.hung === 0)) { st.hung++; await new Promise(() => {}); }
+      return r; };
+    return c; };
+  s.releaseStops = () => { st.holdStop = false; for (const r of st.stopWaits.splice(0)) r(); };
+  return s;
+}
+test('bounded chain: a start that never resolves: detach finishes within the bound, no frames afterwards', async () => {
+  const s = await stuck([], { hangStarts: 'all' }); const { live, st } = s; const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  try {
+    const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); await s.att.ready(p);
+    const v = viewer(live.port); await v.open(); await until(() => st.hung > 0, 8000, 'start hung');
+    const t0 = Date.now(); await s.att.detach(); assert.ok(Date.now() - t0 < 5000, 'detach did not wait on the hung start');
+    await sleep(1000); const n = live.stats.framesSent; await sleep(1500);
+    assert.equal(live.stats.framesSent, n, 'no frames after detach'); assert.deepEqual(bad, []);
+  } finally { process.off('unhandledRejection', h); await s.done(); }
+});
+test('bounded chain: block while a start is queued behind a pending stop: the start is never sent while blocked', async () => {
+  const s = await stuck(['/login'], { holdStop: false }); const { live, st } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
+  const v = viewer(live.port); await v.open(); await until(() => v.frames.get(id) > 0, 8000, 'frames');
+  st.holdStop = true; v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left'); await until(() => st.stopWaits.length > 0, 3000, 'stop pending');
+  const v2 = viewer(live.port); await v2.open(); await sleep(300); // its start is queued behind the stop
+  await p.goto(BASE + '/login'); await until(() => v2.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  const starts = st.starts; s.releaseStops(); await sleep(1500);
+  assert.equal(st.starts, starts, 'no start sent while blocked'); const n = v2.frames.get(id) || 0; await sleep(1000);
+  assert.equal(v2.frames.get(id) || 0, n, 'no frame while blocked'); assert.ok(!v2.text().includes('SECRET-LOGIN-LOG'));
+  await p.goto(BASE + '/ok'); await until(() => (v2.frames.get(id) || 0) > n, 8000, 'frames after unblock and paint');
+  await s.done();
+});
+test('bounded chain: a start that hangs, then a viewer leaves and rejoins: frames resume after the bound', async () => {
+  const s = await stuck([], { hangStarts: 'first' }); const { live, st } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
+  const v = viewer(live.port); await v.open(); await until(() => st.hung > 0, 8000, 'start hung');
+  v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left');
+  const v2 = viewer(live.port); await v2.open(); await until(() => live.viewers() === 1, 3000, 'viewer back');
+  await until(() => v2.frames.get(id) > 0, 15000, 'frames after the bound');
+  await s.done();
+});
+
 test('blocked: page already on a blocked URL before attach', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
