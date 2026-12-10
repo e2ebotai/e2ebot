@@ -5,13 +5,15 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
+import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir } from '../src/runs.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
+const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-state-')); process.env.E2EBOT_STATE_DIR = STATE; // never the real ~/.e2ebot
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
 const ORIGIN = 'https://e2e.bot';
@@ -1263,7 +1265,7 @@ test('launchPersistentChromium: two processes racing for one new profile: exactl
 });
 
 // ---- Playwright Test fixture -------------------------------------------------------------------------------------
-test('fixture: worker 0 streams, other workers warn; disabled with E2EBOT=0', async () => {
+test('fixture: every worker streams on its own port; disabled with E2EBOT=0', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
   try {
     fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { port: 0, open: false } } };`);
@@ -1275,7 +1277,8 @@ test('t${i}', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify
     const run = (workers, env = {}) => exec([pw, 'test', '-c', dir, `--workers=${workers}`, '--fully-parallel'], { cwd: dir, env: { CI: '', ...env } });
     let r = await run(1); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal((r.stdout.match(/W0=live:\d+/g) || []).length, 2, r.stdout);
     r = await run(2); assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /W0=live/); assert.match(r.stdout, /W1=off/); assert.match(r.stdout, /not streamed/);
+    assert.match(r.stdout, /W0=live:\d+/); assert.match(r.stdout, /W1=live:\d+/); assert.doesNotMatch(r.stdout, /not streamed/);
+    assert.notEqual(/W0=live:(\d+)/.exec(r.stdout)[1], /W1=live:(\d+)/.exec(r.stdout)[1]);
     r = await run(1, { E2EBOT: '0' }); assert.equal(r.status, 0); assert.match(r.stdout, /W0=off/);
     r = await run(1, { CI: '1' }); assert.match(r.stdout, /W0=off/);
     r = await run(1, { CI: '1', E2EBOT: '1' }); assert.match(r.stdout, /W0=live/);
@@ -1397,4 +1400,165 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
     assert.deepEqual(errs.filter(e => !/ERR_CONNECTION_REFUSED|WebSocket connection/.test(e)), []);
     await ctx.close();
   } finally { dash.close(); }
+});
+
+// ---- run registry, index server, port fallback --------------------------------------------------------------------
+const withState = async fn => {
+  const prev = process.env.E2EBOT_STATE_DIR; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-st-'));
+  process.env.E2EBOT_STATE_DIR = dir;
+  try { return await fn(dir); } finally { process.env.E2EBOT_STATE_DIR = prev; fs.rmSync(dir, { recursive: true, force: true }); }
+};
+const rec = (over = {}) => ({ runId: 'run-abc-123456', port: 9001, label: 'l', origins: [ORIGIN], ...over });
+const mode = f => fs.statSync(f).mode & 0o777;
+const quiet = async fn => { const errs = []; const orig = console.error; console.error = m => errs.push(String(m)); try { await fn(); } finally { console.error = orig; } return errs; };
+
+test('registry: write, read, remove; modes 0600 and 0700; remove is idempotent', () => withState(dir => {
+  assert.equal(stateDir(), dir);
+  const reg = registerRun(rec());
+  const f = path.join(dir, 'runs', 'run-abc-123456.json');
+  assert.equal(mode(f), 0o600); assert.equal(mode(path.join(dir, 'runs')), 0o700);
+  const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+  assert.deepEqual({ ...j, startedAt: 0 }, { v: 1, runId: 'run-abc-123456', pid: process.pid, port: 9001, label: 'l', origins: [ORIGIN], startedAt: 0 });
+  assert.equal(readRuns().length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'runs')), ['run-abc-123456.json'], 'no temp file left');
+  const n = process.listenerCount('exit');
+  reg.remove(); reg.remove();
+  assert.equal(readRuns().length, 0); assert.equal(process.listenerCount('exit'), n - 1);
+}));
+
+test('registry: a symlinked or non-directory runs dir is refused (fail closed)', () => withState(async dir => {
+  const real = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-real-'));
+  try {
+    fs.symlinkSync(real, path.join(dir, 'runs'));
+    await quiet(() => { registerRun(rec()); assert.deepEqual(readRuns(), []); });
+    assert.deepEqual(fs.readdirSync(real), [], 'nothing written through the symlink');
+  } finally { fs.rmSync(real, { recursive: true, force: true }); }
+  fs.rmSync(path.join(dir, 'runs'));
+  fs.writeFileSync(path.join(dir, 'runs'), 'x'); // not a directory
+  await quiet(() => { assert.deepEqual(readRuns(), []); registerRun(rec()).remove(); });
+}));
+
+test('registry: a state dir owned by another user is refused', { skip: typeof process.getuid !== 'function' || process.getuid() === 0 }, () => withState(async () => {
+  const orig = process.getuid; process.getuid = () => orig.call(process) + 1; // every dir now looks foreign
+  try { await quiet(() => { registerRun(rec()); assert.deepEqual(readRuns(), []); }); assert.ok(!fs.existsSync(path.join(stateDir(), 'runs')), 'nothing registered'); } finally { process.getuid = orig; }
+}));
+
+test('registry: invalid and dead-pid files are dropped', () => withState(dir => {
+  registerRun(rec());
+  const d = path.join(dir, 'runs');
+  const put = (name, o) => fs.writeFileSync(path.join(d, name), typeof o === 'string' ? o : JSON.stringify(o));
+  const good = { v: 1, runId: 'run-x', pid: process.pid, port: 1, label: '', origins: [], startedAt: 1 };
+  put('run-x.json', { ...good, port: 70000 }); put('run-y.json', { ...good, runId: 'run-y', label: 'a'.repeat(121) });
+  put('run-z.json', '{nope'); put('run-w.json', { ...good, runId: 'bad id' }); put('run-v.json', { ...good, runId: 'run-v', origins: [1] });
+  put('run-big.json', { ...good, runId: 'run-big', label: 'x'.repeat(5000) });
+  put('run-nopid.json', { ...good, runId: 'run-nopid', pid: 0 });
+  const dead = spawn(process.execPath, ['-e', '']); // its pid is gone once it exits
+  return new Promise(res => dead.on('exit', () => {
+    put('run-dead.json', { ...good, runId: 'run-dead', pid: dead.pid });
+    assert.deepEqual(readRuns().map(r => r.runId), ['run-abc-123456']);
+    assert.ok(!fs.existsSync(path.join(d, 'run-dead.json')), 'dead pid file unlinked');
+    res();
+  }));
+}));
+
+test('cleanLabel strips control characters, trims and caps', () => {
+  assert.equal(cleanLabel('  a\u0000b\n c '), 'ab c');
+  assert.equal(cleanLabel('x'.repeat(300)).length, 120);
+  assert.equal(cleanLabel(undefined), '');
+});
+
+test('defaultLabel: repo branch, worktree, detached HEAD, no repo, never throws', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-lab-'));
+  try {
+    const repo = path.join(root, 'shop'); fs.mkdirSync(path.join(repo, '.git'), { recursive: true }); fs.mkdirSync(path.join(repo, 'src/deep'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.git/HEAD'), 'ref: refs/heads/feature/x\n');
+    assert.equal(defaultLabel(path.join(repo, 'src/deep')), 'deep · feature/x');
+    assert.equal(defaultLabel(repo), 'shop · feature/x');
+    const gd = path.join(repo, '.git/worktrees/wt'); fs.mkdirSync(gd, { recursive: true }); fs.writeFileSync(path.join(gd, 'HEAD'), 'ref: refs/heads/wt-branch\n');
+    const wt = path.join(root, 'wt'); fs.mkdirSync(wt); fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${gd}\n`);
+    assert.equal(defaultLabel(wt), 'wt · wt-branch');
+    fs.writeFileSync(path.join(repo, '.git/HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
+    assert.equal(defaultLabel(repo), 'shop · 0123456');
+    fs.writeFileSync(path.join(repo, '.git/HEAD'), 'garbage');
+    assert.equal(defaultLabel(repo), 'shop');
+    fs.rmSync(path.join(repo, '.git'), { recursive: true }); // no repo above (the temp dir is outside any checkout)
+    assert.equal(defaultLabel(repo), 'shop');
+    assert.equal(defaultLabel(path.join(root, 'missing')), 'missing');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('createLive: no port falls back to a free one when 8787 is taken; an explicit port stays strict; runId unique; label; registered', async () => {
+  const hold = http.createServer(); const held = await new Promise(r => { hold.once('error', () => r(false)); hold.listen(8787, '127.0.0.1', () => r(true)); });
+  try {
+    const a = createLive({ label: 'my\u0001 label' }); const b = createLive({});
+    assert.notEqual(a.runId, b.runId); assert.match(a.runId, /^run-[a-z0-9]+-[0-9a-f]{6}$/);
+    assert.equal(a.label, 'my label');
+    const port = await a.listen();
+    if (held) { assert.notEqual(port, 8787); await assert.rejects(createLive({ port: 8787 }).listen(), { code: 'EADDRINUSE' }); }
+    const m = await new Promise(res => { const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin: ORIGIN }); ws.on('message', d => { res(JSON.parse(d.toString())); ws.close(); }); });
+    assert.equal(m.label, 'my label'); assert.equal(m.runId, a.runId);
+    assert.equal(a.dashboardUrl, ORIGIN + (port === 8787 ? '/' : `/?port=${port}`));
+    const file = path.join(STATE, 'runs', a.runId + '.json');
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).port, port, 'registered');
+    await a.close(); assert.ok(!fs.existsSync(file), 'unregistered on close');
+    const c = createLive({ port: 0, register: false }); await c.listen(); assert.ok(!fs.existsSync(path.join(STATE, 'runs', c.runId + '.json'))); await c.close();
+  } finally { if (held) await new Promise(r => hold.close(r)); }
+});
+
+const connect = (port, { origin = ORIGIN, host } = {}) => new Promise(res => {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/runs`, { ...(origin && { origin }), ...(host && { headers: { host } }) }); ws.msgs = [];
+  ws.on('message', d => ws.msgs.push(JSON.parse(d.toString()))); ws.on('open', () => res(ws)); ws.on('unexpected-response', (q, r) => res(r.statusCode)); ws.on('error', () => {});
+});
+
+test('runs index: Origin/Host checks, list on connect, updates, origin filtering, /status, idle exit', () => withState(async () => {
+  const OTHER = 'https://other.test'; let idled = false;
+  const idx = createRunsIndex({ port: 0, origins: [ORIGIN, OTHER], idleMs: 1500, pollMs: 100, onIdle: () => { idled = true; } });
+  const port = await idx.listen();
+  try {
+    assert.equal(await connect(port, { origin: 'https://evil.test' }), 403);
+    assert.equal(await connect(port, { origin: null }), 403);
+    assert.equal(await connect(port, { host: 'evil.test' }), 403);
+    const get = p => new Promise(r => http.get({ host: '127.0.0.1', port, path: p }, x => { let b = ''; x.on('data', d => { b += d; }).on('end', () => r([x.statusCode, b])); }));
+    assert.deepEqual(await get('/nope'), [404, '']);
+    const a = registerRun(rec({ runId: 'run-a', port: 9001, origins: [ORIGIN] }));
+    await sleep(10); const b = registerRun(rec({ runId: 'run-b', port: 9002, origins: [OTHER] }));
+    const v = await connect(port); const w = await connect(port, { origin: OTHER });
+    await until(() => v.msgs.length && w.msgs.length);
+    assert.deepEqual(v.msgs[0].runs.map(r => [r.runId, r.port, r.label]), [['run-a', 9001, 'l']]); assert.equal(v.msgs[0].type, 'runs');
+    assert.deepEqual(Object.keys(v.msgs[0].runs[0]).sort(), ['label', 'port', 'runId', 'startedAt']);
+    assert.deepEqual(w.msgs[0].runs.map(r => r.runId), ['run-b']);
+    const c = registerRun(rec({ runId: 'run-c', port: 9003, origins: [ORIGIN, OTHER] }));
+    await until(() => v.msgs.length === 2 && w.msgs.length === 2);
+    assert.deepEqual(v.msgs[1].runs.map(r => r.runId), ['run-a', 'run-c']); assert.deepEqual(w.msgs[1].runs.map(r => r.runId), ['run-b', 'run-c']);
+    b.remove(); await until(() => w.msgs.length === 3); assert.equal(v.msgs.length, 2, 'an unchanged list is not resent');
+    assert.deepEqual(w.msgs[2].runs.map(r => r.runId), ['run-c']);
+    const [code, body] = await get('/status'); assert.equal(code, 200);
+    const j = JSON.parse(body);
+    assert.deepEqual(j, { app: 'e2ebot-runs', version: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version, runs: 2, viewers: 2 });
+    a.remove(); c.remove(); w.close(); v.terminate();
+    await until(() => idled, 8000, 'idle exit');
+  } finally { await idx.close(); }
+}));
+
+test('runs index: listen rejects with EADDRINUSE', async () => {
+  const hold = http.createServer(); await new Promise(r => hold.listen(0, '127.0.0.1', r));
+  try { await assert.rejects(createRunsIndex({ port: hold.address().port }).listen(), { code: 'EADDRINUSE' }); } finally { await new Promise(r => hold.close(r)); }
+});
+
+test('CLI runs: starts the index detached, a second call reuses it, a foreign server on the port is refused', async () => {
+  const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
+  const free = await new Promise(r => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
+  const run = port => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', '--port', String(port)], { env }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => res({ code, out })); });
+  const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
+  try {
+    let r = await run(hold.address().port); assert.equal(r.code, 1); assert.match(r.out, /port \d+ is in use by another program/);
+    r = await run(free); assert.equal(r.code, 0, r.out); assert.match(r.out, new RegExp(`runs index on ws://127.0.0.1:${free}/runs`)); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/runs\\?port=${free}`));
+    assert.equal((await status(free)).app, 'e2ebot-runs');
+    r = await run(free); assert.equal(r.code, 0, r.out);
+  } finally {
+    await new Promise(r => hold.close(r));
+    try { execFileSync('pkill', ['-f', `__runs-serve ${free}`]); } catch {}
+    await until(async () => !(await status(free)), 5000, 'index stopped');
+  }
 });

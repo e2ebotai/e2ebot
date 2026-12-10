@@ -12,6 +12,7 @@ const REPO = path.resolve(process.argv[2] || path.join(HERE, '..'));
 const { chromium } = createRequire(path.join(HERE, '..', 'package.json'))('playwright-core');
 const SCRATCH = process.env.E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-e2e-'));
 fs.mkdirSync(SCRATCH, { recursive: true });
+const STATE_DIR = fs.mkdtempSync(path.join(SCRATCH, 'state-')); // never the real ~/.e2ebot
 const RUN = path.join(SCRATCH, 'run-' + Date.now()); fs.mkdirSync(RUN);
 const SHOTS = process.env.E2E_SHOTS || path.join(SCRATCH, 'shots'); fs.mkdirSync(SHOTS, { recursive: true });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -82,7 +83,7 @@ const BIN = ['bin/e2ebot.mjs', 'bin/e2e.bot.mjs'].find(f => fs.existsSync(path.j
 const bothEnv = e => Object.fromEntries(Object.entries(e).flatMap(([k, v]) => [[k, v], [k.replace(/^E2EBOT/, 'E2E_BOT'), v]]));
 function cli(args, { env = {}, label } = {}) {
   const proc = spawn('node', [path.join(REPO, BIN), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   started.add(proc);
   const h = { proc, out: '', label, exit: null };

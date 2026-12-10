@@ -30,6 +30,7 @@ Video frames need Chromium (CDP screencast). Firefox and WebKit contexts stream 
 npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
 npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
 npx e2ebot run [options] <script.mjs> [script args...]
+npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page.
 ```
 
 A `run` script default-exports an async function. It runs as ordinary Node code with your user's privileges: only run
@@ -49,13 +50,15 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
 | `--no-open` | `E2EBOT_OPEN=0` | Do not open the dashboard. Also off when `CI` is set. |
-| `--port <n>` | `E2EBOT_PORT` | Live server port (default 8787; 0 = any free port). The dashboard URL then carries `?port=<n>`. |
+| `--port <n>` | `E2EBOT_PORT` | Live server port. Not given: 8787, or any free port when 8787 is taken (the run prints its port). An explicit port never falls back (0 = any free port). The dashboard URL carries `?port=<n>` for any port but 8787. |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | `--interactive` | `E2EBOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). On by default for `demo`; `--no-interactive` or `E2EBOT_INTERACTIVE=0` (also `false`, `no`, `off`) turns it off. `open` and `run` stay opt-in. |
 | `--profile <dir>` | `E2EBOT_PROFILE` | Headless persistent Chromium profile in this folder (created if missing): cookies and logins stay on disk between runs, and its first blank tab is the first page. It keeps logins on disk: use a dedicated folder, never your everyday Chrome profile. A profile another browser holds is refused (exit 1). CLI and `launchPersistentChromium(dir)` only, not the Playwright Test fixtures. |
 | | `E2EBOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
 | | `E2EBOT_LOG` | Append the run's text messages to this JSONL file (see below). |
+| | `E2EBOT_LABEL` | Name of this run on the runs page (default: folder name plus git branch, e.g. `shop · feature-x`). |
+| | `E2EBOT_STATE_DIR` | Where runs register themselves (default `~/.e2ebot`, in `runs/`). |
 | | `E2EBOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
 
 Command-line options win over `E2EBOT_*` variables; block rules from both are combined.
@@ -65,6 +68,17 @@ Command-line options win over `E2EBOT_*` variables; block rules from both are co
 The file is made private (mode 0600); if it cannot be (a file owned by another user, a symlink, not a regular
 file), nothing is written and a warning is printed. On Windows the mode bits do not set an ACL: the file gets its
 folder's permissions, so point it at a private folder. Lines are dropped, with a warning, if the disk falls far behind.
+
+### Watching many runs at once (`npx e2ebot runs`)
+
+Several sessions, or several Playwright workers, can each run their own live server. Every run writes a small record
+to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. `npx e2ebot runs` starts a small index
+server on `ws://127.0.0.1:8786/runs` (if none runs yet; `--port <n>` picks another port) and opens
+**https://e2e.bot/runs** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
+lists the runs and connects to each one directly: frames never pass through the index. Run it again to focus the open
+tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints the link. The index stops by itself
+after 10 minutes with no runs and no viewers. It applies the same `Origin` and `Host` checks as a live server, and a
+viewer only sees runs that list its origin.
 
 ### Taking control of a tab (`--interactive`)
 
@@ -109,7 +123,9 @@ use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 - The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
 - Off when `CI` is set, unless `E2EBOT=1`. `E2EBOT=0` turns it off everywhere.
-- One dashboard watches one worker: only the first parallel worker streams. Run with `--workers=1` to watch every test.
+- Every parallel worker streams. Worker 0 uses the configured port (or 8787, falling back to a free one); the other workers use free ports. `npx e2ebot runs` shows them all; each is labelled `<label> · w<N>`. Only worker 0 opens the dashboard.
+- With `E2EBOT_LOG` / `logFile`, worker 0 keeps the file name; worker N writes `<name>.w<N><ext>` (`run.jsonl` becomes `run.w2.jsonl`).
+- `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs.
 
 ## Library
 
@@ -151,6 +167,10 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   removed; unless `--full-urls` is on, query strings become `?…`, `#…=…` fragments become `#…` and opaque URLs
   (`data:`, `javascript:`, `mailto:`, `tel:`…) keep only their scheme. URLs inside page titles get the same treatment,
   and blocked ones become `[blocked]`.
+- **Run registry**: each run writes `<runId>.json` (pid, port, label, allowed origins, start time) to `~/.e2ebot/runs/`
+  (mode 0600, folder 0700; refused when the folder is a symlink or owned by another user). The label defaults to the
+  working folder's name and git branch. Both are sent to any viewer on an allowed origin and are readable by your
+  user. Set `E2EBOT_LABEL` for a name that reveals neither.
 - **Remote input is off** unless `--interactive`: the server then ignores every message from viewers. With it, only
   the dashboard holding the run's control token can send input, to tabs that are not blocked (see above).
 - **Console and error text is forwarded as is** (first 200 characters). If your app logs secrets, block that page or
@@ -170,7 +190,7 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
 ## AI agents
 
 `AGENTS.md` (also in the npm package, at `node_modules/e2ebot/AGENTS.md`) tells coding agents how to drive the CLI:
-`--no-open`, `--port 0`, blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
+`--no-open`, running many runs side by side (`E2EBOT_LABEL`, `npx e2ebot runs`), blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
 
 ## License
 

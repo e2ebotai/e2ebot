@@ -7,6 +7,7 @@ import { withLegacyEnv } from './legacy-env.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { registerRun, defaultLabel, cleanLabel } from './runs.mjs';
 
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_ORIGIN = 'https://e2e.bot';
@@ -90,10 +91,13 @@ export function parsePort(v, fallback = DEFAULT_PORT) {
 }
 
 /**
- * @param {{ port?: number, origins?: string|string[], dashboardUrl?: string, logFile?: string, runId?: string, interactive?: boolean }} [opts]
+ * @param {{ port?: number, origins?: string|string[], dashboardUrl?: string, logFile?: string, runId?: string, interactive?: boolean, label?: string, register?: boolean }} [opts]
  */
-export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36), interactive = false } = {}) {
-  port = parsePort(port);
+export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'), interactive = false, label, register = true } = {}) {
+  const fallback = port === undefined; // no port asked for: try 8787, then any free port
+  port = fallback ? DEFAULT_PORT : parsePort(port);
+  label = cleanLabel(label ?? (process.env.E2EBOT_LABEL || defaultLabel()));
+  let registration = null;
   const allowed = parseOrigins(origins ?? (withLegacyEnv().E2EBOT_ORIGINS || DEFAULT_ORIGIN));
   const allowedSet = new Set(allowed);
   const dash = new URL(dashboardUrl || allowed[0] + '/');
@@ -182,7 +186,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     ws.drain = setInterval(() => flush(ws), 100);
     // Events are stored already serialised (see event()): the snapshot is assembled from those strings.
     const evs = events.filter(e => tabs.has(e.tabId)).map(e => e.t);
-    ws.send(`{"type":"snapshot","runId":${JSON.stringify(runId)},"tabs":${JSON.stringify([...tabs.values()].map(tabInfo))},"events":[${evs.join(',')}]}`);
+    ws.send(`{"type":"snapshot","runId":${JSON.stringify(runId)},"label":${JSON.stringify(label)},"tabs":${JSON.stringify([...tabs.values()].map(tabInfo))},"events":[${evs.join(',')}]}`);
     for (const t of tabs.values()) if (t.frame && t.status !== 'blocked') ws.pending.set(t.tabId, t.frame);
     flush(ws);
     for (const w of waiters) w();
@@ -193,7 +197,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const str = v => String(v ?? '').slice(0, MAX_FIELD);
 
   const api = {
-    runId, stats, wss, server, origins: allowed,
+    runId, label, stats, wss, server, origins: allowed,
     get port() { return boundPort ?? port; },
     get closed() { return closed; },
     /** Dashboard URL for this server; adds ?port= when the port is not the default one. */
@@ -215,11 +219,16 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     },
     /** Binds 127.0.0.1:<port> (0 = any free port). Rejects on EADDRINUSE and friends. Resolves the bound port. */
     listen() {
-      return new Promise((res, rej) => {
-        const onErr = e => { server.off('listening', onOk); rej(e.code === 'EADDRINUSE' ? Object.assign(new Error(`e2ebot: port ${port} is in use (another e2ebot run?)`), { code: e.code }) : e); };
+      const bind = p => new Promise((res, rej) => {
+        const onErr = e => { server.off('listening', onOk); rej(e.code === 'EADDRINUSE' ? Object.assign(new Error(`e2ebot: port ${p} is in use (another e2ebot run?)`), { code: e.code }) : e); };
         const onOk = () => { server.off('error', onErr); boundPort = server.address().port; res(boundPort); };
-        server.once('error', onErr).once('listening', onOk).listen(port, '127.0.0.1');
+        server.once('error', onErr).once('listening', onOk).listen(p, '127.0.0.1');
       });
+      return (async () => {
+        try { await bind(port); } catch (e) { if (!fallback || e.code !== 'EADDRINUSE') throw e; await bind(0); }
+        if (register && !closed) registration = registerRun({ runId, port: boundPort, label, origins: allowed });
+        return boundPort;
+      })();
     },
     /** New tab id, unique for the life of this server (never reused, so late messages cannot hit a newer tab). */
     newTabId: () => 'tab' + nextTab++,
@@ -392,7 +401,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   }
 
   async function shut() {
-      closed = true;
+      closed = true; registration?.remove();
       clearInterval(hb); for (const w of waiters) w.cancel();
       for (const c of clients) { clearInterval(c.drain); try { c.close(1001, 'run ended'); } catch {} }
       // Let the close handshakes finish (up to 500 ms), then cut whatever is left.
