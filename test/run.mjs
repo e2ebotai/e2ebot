@@ -207,7 +207,13 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const off = await run({ E2E_BOT: '0' }, 'console.log(JSON.stringify(withLegacyEnv()))');
   assert.equal(off.o.E2EBOT, '0', 'legacy bare E2E_BOT=0 is read (as test.mjs does)');
   const port = await run({}, `console.log(JSON.stringify(m.mergeOptions({ port: 0 }, { E2E_BOT_PORT: 'bad' })))`);
-  assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');
+  assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');  const blank = await run({ E2EBOT_BLOCK: ' , ', E2E_BOT_BLOCK: '/login' }, eo);
+  assert.deepEqual(blank.o.block, ['/login'], 'a blank or comma-only E2EBOT_BLOCK must not hide the legacy rule');
+  // Windows: process.env lookups ignore case. mergeOptions with an explicit port must keep them (no spread copy).
+  const winEnv = new Proxy({ e2ebot_block: '/login', ci: '1', e2e_bot_port: 'bad' }, { get: (t, k) => typeof k === 'string' ? t[k.toLowerCase()] : undefined });
+  const w = mergeOptions({ port: 0 }, winEnv);
+  assert.deepEqual(w.block, ['/login'], 'case-insensitive env keeps its block rule with an explicit port');
+  assert.equal(w.open, false, 'and its CI');
 });
 
 // ---- live server -------------------------------------------------------------------------------------------------

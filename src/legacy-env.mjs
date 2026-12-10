@@ -3,9 +3,10 @@
 // A non-empty new value wins; an empty new value does not hide a set legacy value.
 const warned = new Set();
 const SUFFIXES = ['', '_PORT', '_BLOCK', '_ORIGINS', '_LOG', '_OPEN', '_VALUES', '_FULL_URLS', '_INTERACTIVE', '_PROFILE', '_CHROME_EXE'];
-const set = v => typeof v === 'string' && v !== '';
+// Set = holds something besides spaces and commas (an empty-looking E2EBOT_BLOCK must not hide a legacy rule).
+const set = v => typeof v === 'string' && /[^\s,]/.test(v);
 
-/** Returns a copy of `env` where each E2EBOT* name falls back to its legacy E2E_BOT* value. */
+/** Returns CI and the E2EBOT* names read from `env`, each falling back to its legacy E2E_BOT* value. */
 export function withLegacyEnv(env = process.env) {
   // Direct property access (not Object.keys) keeps Windows' case-insensitive process.env working.
   const out = { CI: env.CI };

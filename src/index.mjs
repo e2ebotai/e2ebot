@@ -14,10 +14,10 @@ export const splitList = s => String(s || '').split(',').map(x => x.trim()).filt
 const flag = v => v === '1' || v === 'true';
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
-export function envOptions(rawEnv = process.env) {
+export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   const env = withLegacyEnv(rawEnv);
   const o = {};
-  if (env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = parsePort(env.E2EBOT_PORT);
+  if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = parsePort(env.E2EBOT_PORT);
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
   if (env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
@@ -36,7 +36,8 @@ export function envOptions(rawEnv = process.env) {
  */
 export function mergeOptions(opts = {}, env = process.env) {
   const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
-  const eo = envOptions(own.port !== undefined ? { ...env, E2EBOT_PORT: '', E2E_BOT_PORT: '' } : env);
+  // env is never spread: a copy of Windows' process.env would lose its case-insensitive lookups.
+  const eo = envOptions(env, { skipPort: own.port !== undefined });
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 
