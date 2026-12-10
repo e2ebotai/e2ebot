@@ -21,13 +21,14 @@ let failures = 0;
 // A slice of CLI output can start or end inside the token (no marker): every token the harness sees is remembered, and any
 // prefix or suffix of it (10+ chars) is redacted too. Out of scope: Playwright's DEBUG=pw:api logging prints page.goto URLs.
 const printed = [], secrets = new Set(); const rawLog = console.log.bind(console);
-const addSecrets = out => { for (const m of out.matchAll(/#control=(\S+)/g)) { secrets.add(m[1]); for (const p of m[1].split('.')) if (p.length >= 20) secrets.add(p); } };
+const addSecrets = (out, partial = false) => { for (const m of out.matchAll(/#control=(\S+)/g)) { if (partial && !secrets.has(m[1])) rawLog(`LEAKDIAG learned token string from a CLI chunk (may be cut), length ${m[1].length}`); secrets.add(m[1]); for (const p of m[1].split('.')) if (p.length >= 20) secrets.add(p); } };
 const redact = s => {
   s = s.replace(/#control=\S+/g, '#control=<redacted>');
   for (const t of secrets) for (let k = t.length; k >= 10; k--) for (const part of [t.slice(0, k), t.slice(-k)]) if (s.includes(part)) s = s.split(part).join('<redacted>');
   return s;
 };
 const leaks = line => [...secrets].some(t => { for (let i = 0; i + 12 <= t.length; i++) if (line.includes(t.slice(i, i + 12))) return true; return false; }); // any 12-char window
+const leakDiag = () => { const ss = [...secrets]; printed.forEach((l, pi) => ss.forEach((t, si) => { for (let i = 0; i + 12 <= t.length; i++) if (l.includes(t.slice(i, i + 12))) { const w = t.slice(i, i + 12); rawLog(`LEAKDIAG line ${pi} secret #${si} (len ${t.length}) window offset ${i}: ${l.split(w).join('*'.repeat(12))}`); break; } })); };
 console.log = (...a) => { const t = redact(a.map(x => typeof x === 'string' ? x : String(x)).join(' ')); printed.push(t); rawLog(t); };
 const check = (name, ok, detail = '') => { if (!ok) failures++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); return ok; };
 
@@ -88,7 +89,7 @@ function cli(args, { env = {}, label } = {}) {
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
-  const got = d => { h.out += d; addSecrets(h.out); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
+  const got = d => { h.out += d; addSecrets(h.out, true); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
   h.port = waitFor(() => { const m = h.out.match(/live view on ws:\/\/127\.0\.0.1:(\d+)\/live/); return m && +m[1]; }, 60000, 100);
   return h;
 }
@@ -622,4 +623,5 @@ const bad = all.filter(i => !ALLOWED.some(re => re.test(i)));
 console.log(`\nDashboard console/network issues total: ${all.length} (${bad.length} unexpected)`); for (const i of all) console.log('  ' + i);
 check('no unexpected dashboard console errors, page errors or failed requests', bad.length === 0, bad.slice(0, 3).join(' | '));
 check('no printed harness line holds a control token (whole, prefix, suffix or any 12-char window)', (!hasInteractive() || secrets.size > 0) && !printed.some(l => /#control=(?!<redacted>)/.test(l) || leaks(l)), hasInteractive() ? `${secrets.size} known token strings` : 'n/a: no control link on this checkout');
+if (failures) leakDiag();
 console.log(failures ? `\n${failures} FAIL` : '\nall PASS'); process.exit(failures ? 1 : 0);
