@@ -103,6 +103,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const dash = new URL(dashboardUrl || allowed[0] + '/');
   if (!allowedSet.has(dash.origin)) throw new Error(`e2ebot: dashboardUrl ${dash.href} is not on an allowed origin`);
   let boundPort = null, closed = false, closing = null, nextTab = 1, nextWin = 1, logStream = null, logBroken = false, logDropped = 0;
+  const viewerCbs = new Set(); let watched = false; // listeners of the 0 -> 1 / 1 -> 0 change of the open viewers
   const tabs = new Map(); const gone = new Set(); const events = []; const clients = new Set(); const waiters = new Set();
   const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0, inputs: 0, inputsDropped: 0 };
   // Interactive mode: a single-use claim token (in the dashboard URL fragment), exchanged on the first hello for a
@@ -179,7 +180,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     if (closed) return void ws.close(1001, 'run ended');
     ws.pending = new Map(); ws.alive = true; clients.add(ws);
     ws.on('pong', () => { ws.alive = true; });
-    ws.on('close', () => { clients.delete(ws); clearInterval(ws.drain); for (const [id, o] of owners) if (o === ws) release(id, ws); });
+    ws.on('close', () => { clients.delete(ws); viewersChanged(); clearInterval(ws.drain); for (const [id, o] of owners) if (o === ws) release(id, ws); });
     ws.on('error', () => {});
     // Read-only viewers' messages are ignored. In interactive mode a bad message drops the socket, never the runner.
     ws.on('message', (d, bin) => { if (!interactive) return; try { onMessage(ws, d, bin); } catch { try { ws.terminate(); } catch {} } });
@@ -189,11 +190,17 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     ws.send(`{"type":"snapshot","runId":${JSON.stringify(runId)},"label":${JSON.stringify(label)},"tabs":${JSON.stringify([...tabs.values()].map(tabInfo))},"events":[${evs.join(',')}]}`);
     for (const t of tabs.values()) if (t.frame && t.status !== 'blocked') ws.pending.set(t.tabId, t.frame);
     flush(ws);
+    viewersChanged();
     for (const w of waiters) w();
   });
   const hb = setInterval(() => { for (const c of clients) { if (!c.alive) { c.terminate(); continue; } c.alive = false; c.ping(); } }, 10000);
   hb.unref();
   const viewers = () => { let n = 0; for (const c of clients) if (c.readyState === 1) n++; return n; };
+  // Tells the listeners when the open viewers go from none to some, or back. A listener never throws into the server.
+  const viewersChanged = () => {
+    const now = viewers() > 0; if (now === watched) return; watched = now;
+    for (const cb of [...viewerCbs]) { try { cb(now); } catch {} }
+  };
   const str = v => String(v ?? '').slice(0, MAX_FIELD);
 
   const api = {
@@ -207,6 +214,8 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       return u.href;
     },
     viewers,
+    /** Calls `cb(true)` when the first viewer opens and `cb(false)` when the last one leaves; returns the unsubscribe function. */
+    onViewers(cb) { viewerCbs.add(cb); return () => { viewerCbs.delete(cb); }; },
     /** Resolves true once an accepted dashboard socket is open, false after `ms` or on close. */
     waitViewer(ms) {
       return new Promise(r => {

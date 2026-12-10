@@ -894,6 +894,51 @@ test('blocked: superseded and 204 navigations release the hold', async () => {
   await s.done();
 });
 
+// Screencast only while a dashboard watches: spies on live.frame and on Page.startScreencast.
+async function spied(block) {
+  const live = createLive({ port: 0 }); await live.listen();
+  const ctx = await browser.newContext(); const sent = [];
+  const orig = ctx.newCDPSession.bind(ctx);
+  ctx.newCDPSession = async pg => { const c = await orig(pg); const send = c.send.bind(c); c.send = (m, ...a) => { sent.push(m); return send(m, ...a); }; return c; };
+  const calls = { n: 0 }; const frame = live.frame; live.frame = (...a) => { calls.n++; return frame.apply(live, a); };
+  const att = await attachLive(ctx, { live, block });
+  const s = { live, ctx, att, sent, calls, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
+  unclosed.add(s); return s;
+}
+test('no viewer: no screencast and no frames (even for the 1 s fallback); first viewer starts it, last one stops it', async () => {
+  const s = await spied([]); const { live } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
+  await sleep(2500);
+  assert.equal(s.calls.n, 0, 'no frame reaches the server'); assert.equal(s.live.stats.framesSent, 0);
+  assert.ok(!s.sent.includes('Page.startScreencast'), 'no screencast started');
+  let seen = 0; const off = live.onViewers(on => { seen += on ? 1 : -1; });
+  const v = viewer(live.port); await v.open();
+  await until(() => v.frames.get(id) > 0, 8000, 'frames once a viewer is open');
+  assert.ok(s.sent.includes('Page.startScreencast')); assert.equal(seen, 1);
+  const v2 = viewer(live.port); await v2.open(); await sleep(200); assert.equal(seen, 1, 'a second viewer is no change');
+  v.ws.close(); await until(() => live.viewers() === 1, 3000, 'one viewer left'); await sleep(300);
+  const c0 = s.calls.n; await sleep(400); assert.ok(s.calls.n > c0, 'still streaming for the remaining viewer');
+  v2.ws.close(); await until(() => live.viewers() === 0, 3000, 'no viewer'); await sleep(600);
+  const n = s.calls.n; await sleep(2000); assert.equal(s.calls.n, n, 'no frames after the last viewer left');
+  assert.equal(seen, 0); const stops = s.sent.filter(m => m === 'Page.stopScreencast').length; assert.ok(stops > 0, 'screencast stopped');
+  const v3 = viewer(live.port); await v3.open(); await until(() => v3.frames.get(id) > 0, 8000, 'frames again for a new viewer');
+  off(); await s.done();
+});
+test('no viewer: events and metadata keep flowing; a viewer joining a blocked tab gets no frames until unblocked', async () => {
+  const s = await spied(['/login']); const { live } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/login'); const id = s.att.tabIdOf(p); await s.att.ready(p);
+  const q = await s.ctx.newPage(); await q.goto(BASE + '/ok'); const qid = s.att.tabIdOf(q); await s.att.ready(q);
+  await sleep(1200);
+  const v = viewer(live.port); await v.open();
+  await until(() => v.frames.get(qid) > 0, 8000, 'frames of the open tab');
+  assert.ok(v.msgs[0].tabs.some(t => t.tabId === id && t.status === 'blocked') || v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 'blocked tab announced');
+  await assertBlockedOnly({ v }, id, 1500);
+  await p.goto(BASE + '/ok');
+  await until(() => v.frames.get(id) > 0, 8000, 'frames after unblock and paint');
+  assert.ok(!v.text().includes('SECRET-LOGIN-LOG'));
+  await s.done();
+});
+
 test('blocked: page already on a blocked URL before attach', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
