@@ -39,7 +39,7 @@ npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits w
   stays), and console and error text **as is**
   (first 200 characters). Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns
   `--values` on for its own pages.
-  Check the environment too: an inherited `E2EBOT_VALUES=1`, `E2EBOT_FULL_URLS=1` or `E2EBOT_BLOCK` applies.
+  Check the environment too: an inherited `E2EBOT_VALUES=1`, `E2EBOT_FULL_URLS=1` or `E2EBOT_BLOCK` applies, and so do the legacy `E2E_BOT_*` names.
   Do not turn on `--values` or `--full-urls` unless asked.
 - `--interactive` (or `E2EBOT_INTERACTIVE=1`) lets the person drive a tab from the dashboard (human checks, forms).
   Use it only when the person asked to take over. The line `[e2ebot] interactive: control link (single use) <url>`
@@ -82,7 +82,7 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 | Path | What |
 |---|---|
 | `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`, shutdown) |
-| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `tap.js` (in-page event tap), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `site/` | static dashboard deployed to https://e2e.bot (English by default, Portuguese when the browser's first preferred language is `pt*`) |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |

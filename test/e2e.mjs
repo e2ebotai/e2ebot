@@ -63,9 +63,12 @@ function descendants(pid) {
 }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
+// An older checkout has bin/e2e.bot.mjs and reads E2E_BOT_*: set both name families.
+const BIN = ['bin/e2ebot.mjs', 'bin/e2e.bot.mjs'].find(f => fs.existsSync(path.join(REPO, f)));
+const bothEnv = e => Object.fromEntries(Object.entries(e).flatMap(([k, v]) => [[k, v], [k.replace(/^E2EBOT/, 'E2E_BOT'), v]]));
 function cli(args, { env = {}, label } = {}) {
-  const proc = spawn('node', [path.join(REPO, 'bin/e2ebot.mjs'), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+  const proc = spawn('node', [path.join(REPO, BIN), ...args], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
@@ -256,7 +259,7 @@ async function scenarioRun() {
 
 // Interactive: --interactive, the control link the runner prints (its dashboard origin swapped for the local one).
 // Only a dashboard with a tab strip and a runner with --interactive have it (master: n/a).
-const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'strip'") && fs.readFileSync(path.join(REPO, 'bin/e2ebot.mjs'), 'utf8').includes('--interactive');
+const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'strip'") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
 const jsonl = f => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const inputs = (f, kind, tabId) => jsonl(f).filter(e => e.type === 'event' && e.ev.type === 'node:input' && e.ev.kind === kind && (!tabId || e.tabId === tabId));
 async function scenarioInteractive() {

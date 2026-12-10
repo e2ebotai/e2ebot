@@ -15,7 +15,7 @@ several people controlling at once, touch, HTML5 drag-and-drop, file pickers, cl
 ## Overview
 
 ```
- dashboard (e2ebot, person's Chrome)            runner (node, 127.0.0.1:<port>)                 headless Chromium
+ dashboard (e2e.bot, person's Chrome)            runner (node, 127.0.0.1:<port>)                 headless Chromium
  ┌───────────────────────────────┐   WS /live   ┌──────────────────────────────────┐  Playwright      ┌─────────────┐
  │ card canvas ── pointer/wheel ─┼─ JSON text ─▶│ live-server: token, owner lease, │  page.mouse /    │             │
  │ hidden <textarea> ─ keys/text ┼─────────────▶│   shape check, per-tab queue     │─ page.keyboard ─▶│  page       │

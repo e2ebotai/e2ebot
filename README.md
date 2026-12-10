@@ -11,7 +11,7 @@ browser connects straight to the local runner.
 npx e2ebot demo
 ```
 
-The first time, Chrome asks whether **e2ebot** may reach apps on this device (Local Network Access). Allow it.
+The first time, Chrome asks whether **e2e.bot** may reach apps on this device (Local Network Access). Allow it.
 
 ## Install
 
@@ -43,7 +43,7 @@ export default async ({ context, page, live, args }) => {
 };
 ```
 
-Options (the older `E2E_BOT_*` names still work, with a deprecation warning on stderr; `E2EBOT_*` wins when both are set):
+Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a deprecation warning on stderr; `E2EBOT_*` wins when both are set):
 
 | Option | Env | Meaning |
 |---|---|---|

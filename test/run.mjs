@@ -187,6 +187,29 @@ test('legacy E2E_BOT_* names: honored with one warning, new name wins', async ()
   assert.equal(both.err, '', 'no warning when the new name is set');
 });
 
+test('legacy env: empty new value does not hide a legacy one; unrelated names ignored; bad legacy port with explicit port', async () => {
+  const run = (env, code) => new Promise(res => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e',
+      `import * as m from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/index.mjs')).href)}; import { withLegacyEnv } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href)}; ${code}`],
+      { env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = ''; c.stdout.on('data', d => out += d); c.stderr.on('data', d => err += d);
+    c.on('close', () => res({ o: out && JSON.parse(out), err }));
+  });
+  const eo = 'console.log(JSON.stringify(m.envOptions()))';
+  const empty = await run({ E2EBOT_BLOCK: '', E2E_BOT_BLOCK: '/login' }, eo);
+  assert.deepEqual(empty.o.block, ['/login'], 'an empty E2EBOT_BLOCK must not hide the legacy rule');
+  assert.match(empty.err, /E2E_BOT_BLOCK is deprecated/);
+  const other = await run({ E2E_BOT_PASSWORD: 'x' }, eo);
+  assert.deepEqual(other.o, {}, 'unrelated E2E_BOT_ name has no effect');
+  assert.equal(other.err, '', 'and no warning');
+  const emptyOld = await run({ E2E_BOT_BLOCK: '' }, eo);
+  assert.equal(emptyOld.err, '', 'empty legacy value: no warning');
+  const off = await run({ E2E_BOT: '0' }, 'console.log(JSON.stringify(withLegacyEnv()))');
+  assert.equal(off.o.E2EBOT, '0', 'legacy bare E2E_BOT=0 is read (as test.mjs does)');
+  const port = await run({}, `console.log(JSON.stringify(m.mergeOptions({ port: 0 }, { E2E_BOT_PORT: 'bad' })))`);
+  assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');
+});
+
 // ---- live server -------------------------------------------------------------------------------------------------
 test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRINUSE', async () => {
   const live = createLive({ port: 0 }); const port = await live.listen();

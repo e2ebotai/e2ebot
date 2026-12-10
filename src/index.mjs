@@ -36,7 +36,7 @@ export function envOptions(rawEnv = process.env) {
  */
 export function mergeOptions(opts = {}, env = process.env) {
   const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
-  const eo = envOptions(own.port !== undefined ? { ...env, E2EBOT_PORT: '' } : env);
+  const eo = envOptions(own.port !== undefined ? { ...env, E2EBOT_PORT: '', E2E_BOT_PORT: '' } : env);
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 
