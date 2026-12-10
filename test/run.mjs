@@ -218,10 +218,12 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const nport = await run({ E2EBOT_PORT: ' ', E2E_BOT_PORT: '9000' }, 'try { console.log(JSON.stringify(m.envOptions())); } catch (e) { console.log(JSON.stringify(e.message)); }');
   assert.match(nport.o, /invalid port/i, 'blank new E2EBOT_PORT is not masked by a legacy value');
   // Windows: process.env lookups ignore case. mergeOptions with an explicit port must keep them (no spread copy).
-  const winEnv = new Proxy({ e2ebot_block: '/login', ci: '1', e2e_bot_port: 'bad' }, { get: (t, k) => typeof k === 'string' ? t[k.toLowerCase()] : undefined });
+  const readKeys = [];
+  const winEnv = new Proxy({ e2ebot_block: '/login', ci: '1', e2e_bot_port: 'bad' }, { get: (t, k) => { if (typeof k !== 'string') return undefined; readKeys.push(k.toLowerCase()); return t[k.toLowerCase()]; } });
   const errs = []; const origErr = console.error; console.error = (...a) => errs.push(a.join(' '));
   let w; try { w = mergeOptions({ port: 0 }, winEnv); } finally { console.error = origErr; }
   assert.deepEqual(errs, [], 'an explicit port neither reads nor warns about E2E_BOT_PORT');
+  assert.ok(readKeys.includes('e2ebot_block') && !readKeys.some(k => /port/.test(k)), 'an explicit port does not read any port variable');
   assert.deepEqual(w.block, ['/login'], 'case-insensitive env keeps its block rule with an explicit port');
   assert.equal(w.open, false, 'and its CI');
 });
@@ -1273,13 +1275,16 @@ test('t3', async () => { console.log('BEFOREALL=' + seen); });`;
 
 test('mergeFixtureOptions: undefined entries do not clobber; e2ebot wins; enabled:false sticks', async () => {
   const { mergeFixtureOptions } = await import(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href);
-  const origErr = console.error; console.error = () => {};
+  const warns = []; const origErr = console.error; console.error = (...a) => warns.push(a.join(' '));
   try {
     assert.equal(mergeFixtureOptions({ values: undefined }, { values: false }).values, false);
     assert.equal(mergeFixtureOptions({ values: true }, { values: false }).values, true);
     assert.equal(mergeFixtureOptions({}, { enabled: false }).enabled, false);
     assert.equal(mergeFixtureOptions({ enabled: false }, {}).enabled, false);
+    assert.equal(mergeFixtureOptions({ enabled: true }, { enabled: false }).enabled, false, 'legacy enabled:false beats e2ebot enabled:true');
+    assert.equal(mergeFixtureOptions({ enabled: false }, { enabled: true }).enabled, false, 'e2ebot enabled:false beats legacy enabled:true');
   } finally { console.error = origErr; }
+  assert.equal(warns.filter(w => /e2eBot option is deprecated/.test(w)).length, 1, 'the deprecation warning is printed once');
 });
 
 // ---- dashboard ---------------------------------------------------------------------------------------------------
