@@ -104,7 +104,7 @@ async function stop(h, sig = 'SIGINT') {
 }
 
 // ---- dashboard ----
-let dashBrowser; const stopped = new Set(); const indexPorts = new Set(); // ports of runs index servers the harness started (detached: not children of the CLI)
+let dashBrowser; const stopped = new Set(); const indexPids = new Set(); // pids of runs index servers the harness started (detached: not children of the CLI)
 async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor, pathname = '/' } = {}) {
   const ctx = await dashBrowser.newContext({ ...(viewport && { viewport }), ...(deviceScaleFactor && { deviceScaleFactor }) }); const issues = [];
   const cur = { step }, sent = []; // cur.step: the step tag of the warnings (change it with d.step); sent: what the dashboard sent
@@ -251,6 +251,7 @@ async function scenarioRun() {
   await page.goto(${JSON.stringify(P('/slow'))}); await page.waitForTimeout(1500);
   console.log('script args', JSON.stringify(args));
   await new Promise(r => setTimeout(r, 4000));
+  console.log('script-done-marker');
 };`);
   const h = cli(['run', '--port', '0', '--no-open', script, 'x', '--no-open']); const port = await h.port;
   if (!check('c run: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
@@ -266,6 +267,9 @@ async function scenarioRun() {
   check('c run: events in order', iClick < iLog && iLog < iNav, log.slice(-12).join(' / '));
   check('c run: frames painted', s.some(painted));
   await checkStructure('c run', d.page, 1, 1);
+  // The live server closes as soon as the script returns, but the CLI exits up to 2 s later (it waits for Chromium). A dashboard
+  // reconnect refused in that window is expected (Chrome logs each one), so mute this step's dashboard from the marker on, not from the exit.
+  waitFor(() => h.out.includes('script-done-marker'), 30000, 100).then(m => { if (m) stopped.add(d.ctx); });
   const ex = await Promise.race([h.exited.then(x => (stopped.add(d.ctx), x)), sleep(30000).then(() => null)]);
   check('c run: exits by itself with 0', ex?.code === 0, JSON.stringify(ex) + (ex ? '' : ' (still running)') + ' ' + h.out.slice(-200));
   if (!ex) await stop(h);
@@ -519,19 +523,20 @@ async function scenarioOptOut() {
 
 // The runs index: `runs` starts a detached index server (not a child of the CLI), two runs show on /runs, one stops, the page follows.
 const listenerPid = port => { try { return execFileSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN']).toString().trim().split('\n').filter(Boolean).map(Number); } catch { return []; } };
-const killIndexes = () => { for (const p of indexPorts) for (const pid of listenerPid(p)) { try { process.kill(pid, 'SIGKILL'); } catch {} } };
+const cmdOf = pid => { try { return execFileSync('ps', ['-o', 'command=', '-p', String(pid)]).toString(); } catch { return ''; } }; // '' when the pid is gone
+// Kill only the index pids the harness recorded, only while the pid still runs an index (a reused pid or port is left alone).
+const killIndexes = () => { for (const pid of [...indexPids]) { if (cmdOf(pid).includes('__runs-serve')) { try { process.kill(pid, 'SIGKILL'); } catch {} } else indexPids.delete(pid); } };
 const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, res => { let b = ''; res.on('data', d => b += d); res.on('end', () => { try { r(JSON.parse(b)); } catch { r(null); } }); }); q.on('error', () => r(null)); q.on('timeout', () => { q.destroy(); r(null); }); });
 async function scenarioRuns() {
   console.log('\n== i. runs index: two runs on /runs, one stops, the index exits by itself');
   if (!fs.existsSync(path.join(SITE, 'runs.html'))) { console.log('n/a   i runs: this checkout has no runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
-  indexPorts.add(free);
   const env = { E2EBOT_RUNS_IDLE_MS: '10000' };
   const r1 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.exited, sleep(15000).then(() => null)]);
   check('i runs: first `runs` exits 0 and prints the index line and the watch URL', x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`${SITE_ORIGIN}/runs?port=${free}`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
   const st = await getStatus(free);
   check('i runs: /status answers app e2ebot-runs', st?.app === 'e2ebot-runs', JSON.stringify(st));
-  const pids = listenerPid(free);
+  const pids = listenerPid(free); for (const pid of pids) if (cmdOf(pid).includes('__runs-serve')) indexPids.add(pid);
   const r2 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.exited, sleep(15000).then(() => null)]);
   const pids2 = listenerPid(free);
   check('i runs: second `runs` finds the index, exits 0, spawns no other index', x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);

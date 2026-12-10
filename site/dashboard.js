@@ -81,7 +81,7 @@ function translate() {
 const conns = new Map(); let hub = null; // hub: the conn the page state depends on (single: the run; runs: the index)
 function mkConn(kind, port, runId, label, section) {
   const c = { kind, port, url: kind === 'index' ? URL_WS : `ws://127.0.0.1:${port}/live`, runId, label, ws: null, wins: new Map(), cards: new Map(), early: new Map(), section,
-    delay: 250, fails: 0, everOpen: false, timer: null, booting: false, control: false, refused: false, helloKey: null, live: false, closed: false, bad: false };
+    delay: 250, fails: 0, everOpen: false, timer: null, booting: false, control: false, refused: false, helloKey: null, ready: false, hs: null, live: false, closed: false, bad: false };
   if (kind === 'run') {
     const hdr = el('div', 'rh', section); c.lab = el('b', 'rl', hdr); c.rid = el('span', 'rid', hdr); c.cnt = el('span', 'rn', hdr);
     c.lab.textContent = label; c.rid.textContent = runId; section.hidden = true;
@@ -397,17 +397,20 @@ function wireKb(w, kb) {
   kb.addEventListener('blur', () => { if (!cur()) return; const c = tgt(w); if (c) for (const k of w.keys.values()) send(w, { type: 'key', tabId: c.tabId, action: 'up', key: k }); w.keys.clear(); });
 }
 
+const HANDSHAKE_MS = 5000; // a run socket must send its snapshot within this time
 function connect(c) {
   clearTimeout(c.timer); c.timer = null;
   if (c.closed || (c.ws && c.ws.readyState <= WebSocket.OPEN)) return; // one socket at a time
-  let opened = false; const sock = c.ws = new WebSocket(c.url); sock.binaryType = 'arraybuffer';
-  sock.onopen = () => { opened = true; c.everOpen = true; c.fails = 0; c.delay = 250; if (c.kind === 'main') setState('live'); }; // a run is live at its snapshot, the index at its first list
+  c.ready = false; let opened = false; const sock = c.ws = new WebSocket(c.url); sock.binaryType = 'arraybuffer';
+  sock.onopen = () => { opened = true; c.everOpen = true; c.fails = 0; c.delay = 250; if (c.kind === 'main') setState('live');
+    if (c.kind === 'run') c.hs = setTimeout(() => { if (c.ws === sock && !c.ready) { c.bad = true; c.ws = null; sock.close(); endRun(c); } }, HANDSHAKE_MS); }; // a run is live at its snapshot, the index at its first list; a run with no valid snapshot in time is bad
   sock.onmessage = e => {
     if (c.ws !== sock) return;
-    if (typeof e.data !== 'string') return void onFrame(c, e.data);
+    if (typeof e.data !== 'string') { if (c.kind !== 'index' && c.ready) onFrame(c, e.data); return; } // nothing binary before the snapshot
     let m; try { m = JSON.parse(e.data); } catch { return; }
     if (!m || typeof m !== 'object') return;
     if (c.kind === 'index') return void onRuns(m);
+    if (!c.ready && m.type !== 'snapshot') return; // nothing before the snapshot
     if (m.type === 'snapshot') onSnapshot(c, sock, m);
     else if (m.type === 'control') onControl(c, m);
     else if (m.type === 'owner') onOwner(c, m);
@@ -418,7 +421,7 @@ function connect(c) {
   };
   sock.onclose = async () => {
     if (c.ws !== sock) return; // replaced by a newer socket: it owns state and retries
-    c.ws = null; if (!opened) c.fails++; else if (c.kind === 'index') dropRuns(); else endRun(c);
+    clearTimeout(c.hs); c.ready = false; c.ws = null; if (!opened) c.fails++; else if (c.kind === 'index') dropRuns(); else endRun(c);
     if (c.kind === 'run') { // the index still lists it: try again
       if (!c.closed && !c.bad && !c.timer) { c.timer = setTimeout(() => connect(c), c.delay); c.delay = Math.min(c.delay * 2, 2000); }
       return;
@@ -432,8 +435,9 @@ function connect(c) {
 }
 function onSnapshot(c, sock, m) {
   if (RUNS && (typeof m.runId !== 'string' || m.runId !== c.runId)) { // not the run the index listed: show nothing, never retry
-    c.bad = true; c.ws = null; sock.close(); endRun(c); return;
+    c.bad = true; c.ws = null; clearTimeout(c.hs); sock.close(); endRun(c); return;
   }
+  clearTimeout(c.hs); c.ready = true;
   reset(c); c.control = false; c.refused = false;
   if (RUNS) { c.live = true; c.section.hidden = false; } else { c.runId = m.runId; $('run').textContent = c.runId || ''; }
   c.booting = true; (m.tabs || []).forEach(t => tabUpdate(c, t)); c.booting = false; (m.events || []).forEach(x => addEvent(c, x && x.tabId, x && x.ev)); hello(c, sock); layout();
