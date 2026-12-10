@@ -171,6 +171,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   if (!chromium) log('frames need Chromium (CDP screencast): this context streams events only');
   const pages = new Map(); // page -> rec
   let detached = false, detaching = null;
+  // Frames cost CPU: with no dashboard open nothing starts or restarts a screencast. A live without viewer counting always streams.
+  const watching = () => typeof live.onViewers !== 'function' || live.viewers() > 0;
 
   // Only open pages of this context get a card.
   const tabOf = page => {
@@ -279,7 +281,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       for (let i = 0; ; i++) { // until it starts, the tab is hidden or closed, or the session changes
         if (i === 40) log(`screencast not started yet for ${rec.tabId}: still waiting for a confirmed paint`);
         const g = rec.epoch;
-        if (!visible(rec) || rec.cdp !== cdp) return;
+        if (!visible(rec) || rec.cdp !== cdp || !watching()) return;
         let since = 0;
         if (rec.hadBlock) {
           const url = rec.page.url();
@@ -296,6 +298,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           if (ok.includes(false)) { await sleep(i < 40 ? 200 : 2000); continue; }
           since = Date.now() + skew;
         }
+        if (!watching()) return;
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
         try { await cdp.send('Page.startScreencast', rec.castOpts || SCREENCAST); } catch (e) {
@@ -303,11 +306,23 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
           await sleep(200); continue;
         }
+        if (!watching()) { cdp.send('Page.stopScreencast').catch(() => {}); return; } // the last viewer left meanwhile
         if (g !== rec.epoch) continue;
         rec.since = since; rec.liveGen = g; rec.dirty.clear(); return;
       }
-    } finally { rec.casting = false; }
+    } finally {
+      rec.casting = false;
+      // A viewer arrived while this start was running (and it gave up): start again.
+      if (rec.resumeAgain) { rec.resumeAgain = false; if (watching() && rec.liveGen !== rec.epoch) cast(rec).catch(() => {}); }
+    }
   }
+  // First viewer: every open tab starts through cast() (its block, epoch and paint rules). Last viewer gone: stop all.
+  const resume = rec => { if (rec.closed || !rec.cdp) return; if (rec.casting) rec.resumeAgain = true; else { rec.lastAny = Date.now(); cast(rec).catch(() => {}); } };
+  const pause = rec => {
+    rec.resumeAgain = false; rec.liveGen = -1; // frames still in flight are dropped
+    rec.cdp?.send('Page.stopScreencast').catch(() => {});
+  };
+  const offViewers = live.onViewers?.(on => { for (const rec of pages.values()) (on ? resume : pause)(rec); });
 
   // Restarts the screencast with the current rec.castOpts (sharper while a person controls the tab, default again after).
   // Same guards as cast(): nothing while blocked, hidden, detached or closed; waits for a start in progress.
@@ -321,10 +336,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         for (let i = 0; rec.casting && i < 100; i++) await sleep(50);
         const stale = () => only && (rec.cdp !== only.cdp || rec.epoch !== only.gen || rec.liveGen !== only.gen);
         // A fallback pass whose session changed gives up, unless a newer size request is pending: that one runs as a plain recast.
-        let cdp = rec.cdp; if (!cdp || !visible(rec)) return; // a later unblock starts it with the options then current
+        let cdp = rec.cdp; if (!cdp || !visible(rec) || !watching()) return; // a later unblock starts it with the options then current
         if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
         await cdp.send('Page.stopScreencast').catch(() => {});
-        if (!visible(rec) || rec.cdp !== cdp) return;
+        if (!visible(rec) || rec.cdp !== cdp || !watching()) return;
         if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
         await cast(rec);
         only = null; // any later pass is a pending size request, never a fallback pass
@@ -436,7 +451,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         let last = 0;
         cdp.on('Page.screencastFrame', fm => {
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
-          if (rec.liveGen !== rec.epoch) return; // from before the last block/unblock
+          if (rec.liveGen !== rec.epoch || !watching()) return; // from before the last block/unblock
           const ts = fm.metadata?.timestamp; if (rec.since && !(typeof ts === 'number' && ts * 1000 >= rec.since)) return; // painted before (or unknown)
           rec.lastAny = Date.now(); if (rec.lastAny - last < (rec.castOpts ? 33 : 100)) return; /* 10 fps; ~30 while a person controls the tab with a size */ last = rec.lastAny;
           // Geometry for remote input: the frame shows the whole viewport (deviceWidth × deviceHeight CSS px) only
@@ -472,7 +487,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     rec.iv = setInterval(() => {
       if (page.isClosed() || detached || rec.closed) return void clearInterval(rec.iv);
       const cdp = rec.cdp;
-      if (!cdp || rec.shooting || rec.casting || rec.recasting || rec.liveGen !== rec.epoch || Date.now() - rec.lastAny < 1000) return;
+      if (!cdp || !watching() || rec.shooting || rec.casting || rec.recasting || rec.liveGen !== rec.epoch || Date.now() - rec.lastAny < 1000) return;
       rec.lastAny = Date.now() - 500; rec.shooting = true;
       recast(rec, { cdp, gen: rec.epoch }).catch(() => {}).finally(() => { rec.shooting = false; });
     }, 250);
@@ -572,7 +587,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     /** Stops streaming this context: removes listeners, stops screencasts and closes its tabs on the dashboard. */
     detach() {
       return detaching ||= (async () => {
-        detached = true; ctx.off('page', onPage); if (st.handler === handler) st.handler = null;
+        detached = true; offViewers?.(); ctx.off('page', onPage); if (st.handler === handler) st.handler = null;
         const recs = [...pages.values()];
         await Promise.all(recs.map(dispose));
         await Promise.all(recs.map(r => r.ready?.catch(() => {})));
