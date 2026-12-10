@@ -180,7 +180,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, chain: Promise.resolve() };
+      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, startSeq: 0, chain: Promise.resolve() };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
@@ -272,10 +272,24 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     return p;
   };
   // Start and stop of a tab's screencast go through one promise chain: a stop never overtakes a start (or the reverse),
-  // so the order they run in is the order they were asked in.
-  const cdpSend = (rec, cdp, method, params) => {
-    const p = rec.chain.then(() => cdp.send(method, params));
-    rec.chain = p.catch(() => {}); return p;
+  // so the order they run in is the order they were asked in. Two safeguards:
+  // - `guard` (starts only) is checked when the command is about to be issued, not when it was queued: a block, a
+  //   detach or a newer pause/resume that landed meanwhile skips the start (resolves SKIPPED, nothing is sent).
+  // - A command that does not settle within CMD_TIMEOUT rejects and the chain moves on. A start that answers late
+  //   and is stale by then (and is the newest start) is followed by a stop, sent outside the chain.
+  const CMD_TIMEOUT = 5000, SKIPPED = Symbol('skipped');
+  const cdpSend = (rec, cdp, method, params, guard) => {
+    const run = async () => {
+      if (guard && !guard()) return SKIPPED;
+      const start = method === 'Page.startScreencast', seq = start ? ++rec.startSeq : 0;
+      const sent = cdp.send(method, params); sent.catch(() => {});
+      let t; const timeout = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${method} timed out`)), CMD_TIMEOUT); t.unref?.(); });
+      try { return await Promise.race([sent, timeout]); } catch (e) {
+        if (start && /timed out/.test(String(e?.message))) sent.then(() => { if (rec.startSeq === seq && guard && !guard()) cdp.send('Page.stopScreencast').catch(() => {}); }, () => {});
+        throw e;
+      } finally { clearTimeout(t); }
+    };
+    const p = rec.chain.then(run); rec.chain = p.catch(() => {}); return p;
   };
   const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return true; } }; // unknown: assume shown, it must paint
   async function cast(rec) {
@@ -308,11 +322,13 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
         const vg = rec.vgen;
-        try { await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST); } catch (e) {
+        let started;
+        try { started = await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST, () => rec.cdp === cdp && visible(rec) && rec.epoch === g && rec.vgen === vg && watching()); } catch (e) {
           if (dead(e), rec.castDead) return;
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
           await sleep(200); continue;
         }
+        if (started === SKIPPED) continue; // something changed while it was queued: the loop head decides again
         if (!watching()) { cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {}); return; } // the last viewer left meanwhile
         // A pause or resume came while the start was in flight: its stop ran after this start. Start again (behind it in the chain).
         if (rec.vgen !== vg) { if (rec.cdp === cdp) continue; return; }
@@ -578,7 +594,11 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     for (const t of rec.timers) clearTimeout(t); rec.timers.clear();
     clearInterval(rec.iv);
     const cdp = rec.cdp; rec.cdp = null;
-    rec.gone = cdp ? cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {}).then(() => cdp.detach().catch(() => {})) : Promise.resolve();
+    // Not through the chain (a command that never settles would hold it): stop and detach are best effort, each bounded.
+    rec.gone = cdp ? (async () => {
+      await Promise.race([cdp.send('Page.stopScreencast').catch(() => {}), sleep(2000)]);
+      await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]);
+    })() : Promise.resolve();
     pages.delete(rec.page);
     live.closeTab(rec.tabId);
     return rec.gone;
