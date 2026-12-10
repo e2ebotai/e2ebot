@@ -2,7 +2,7 @@
 
 ## Problem
 
-e2e.bot streams headless Chromium tabs to https://e2e.bot, read-only. Many real sites stop a bot with a human check
+e2ebot streams headless Chromium tabs to https://e2e.bot, read-only. Many real sites stop a bot with a human check
 (checkbox CAPTCHA, slider, "press and hold"), a consent wall, an MFA prompt or a form only a person can fill. The
 person watching could not act: the WebSocket was send-only (`maxPayload: 1024`, messages ignored).
 
@@ -15,7 +15,7 @@ several people controlling at once, touch, HTML5 drag-and-drop, file pickers, cl
 ## Overview
 
 ```
- dashboard (e2e.bot, person's Chrome)            runner (node, 127.0.0.1:<port>)                 headless Chromium
+ dashboard (e2ebot, person's Chrome)            runner (node, 127.0.0.1:<port>)                 headless Chromium
  ┌───────────────────────────────┐   WS /live   ┌──────────────────────────────────┐  Playwright      ┌─────────────┐
  │ card canvas ── pointer/wheel ─┼─ JSON text ─▶│ live-server: token, owner lease, │  page.mouse /    │             │
  │ hidden <textarea> ─ keys/text ┼─────────────▶│   shape check, per-tab queue     │─ page.keyboard ─▶│  page       │
@@ -31,7 +31,7 @@ One socket, both directions. Frames and events flow as before; input goes the ot
 Input lets anyone who can send it drive the browser with the script's cookies. It is **off by default** and gated
 twice.
 
-1. **Opt-in**: `--interactive` (CLI), `E2E_BOT_INTERACTIVE=1`, `interactive: true` (`liveView`, `createLive`,
+1. **Opt-in**: `--interactive` (CLI), `E2EBOT_INTERACTIVE=1`, `interactive: true` (`liveView`, `createLive`,
    Playwright Test `use.e2eBot`). Without it the server ignores every message (as before) and `maxPayload` stays 1 KiB.
 2. **Single-use claim, then a session token.** With `interactive`, `createLive` makes a random claim (128 bits,
    base64url). `live.controlUrl` is the dashboard URL plus `#control=<runId>.<claim>`; the runner prints it and opens
@@ -156,7 +156,7 @@ await page.goto('https://site.test/signup');
 await page.waitForURL('**/welcome', { timeout: 0 }); // person solves the check from the dashboard
 ```
 
-`npx e2e.bot demo --interactive` ends with a toy check (`/test/human`): the checkbox only accepts a trusted click after
+`npx e2ebot demo --interactive` ends with a toy check (`/test/human`): the checkbox only accepts a trusted click after
 real mouse movement; the bot fails it, then waits 5 minutes for a person.
 
 ## Security summary (fail closed)

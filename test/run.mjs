@@ -11,9 +11,9 @@ import WebSocket from 'ws';
 import { parseInput } from '../src/live-server.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
-process.env.E2E_BOT_OPEN = '0';
+process.env.E2EBOT_OPEN = '0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const BIN = path.join(ROOT, 'bin/e2e.bot.mjs');
+const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
 const ORIGIN = 'https://e2e.bot';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (fn, ms = 8000, what = 'condition') => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return; await sleep(50); } throw new Error('timeout: ' + what); };
@@ -161,14 +161,30 @@ test('parsePort, parseOrigins, envOptions, splitList', () => {
   assert.deepEqual(parseOrigins('https://a.test/x/, http://b.test:8080'), ['https://a.test', 'http://b.test:8080']);
   assert.throws(() => parseOrigins('ftp://a.test')); assert.throws(() => parseOrigins(''));
   assert.deepEqual(splitList(' a, ,b '), ['a', 'b']);
-  const e = envOptions({ E2E_BOT_PORT: '9000', E2E_BOT_BLOCK: '/login,/mfa', E2E_BOT_VALUES: '1', CI: 'true' });
+  const e = envOptions({ E2EBOT_PORT: '9000', E2EBOT_BLOCK: '/login,/mfa', E2EBOT_VALUES: '1', CI: 'true' });
   assert.deepEqual(e, { port: 9000, block: ['/login', '/mfa'], values: true, open: false });
-  assert.equal(envOptions({ CI: '1', E2E_BOT_OPEN: '1' }).open, true);
-  assert.throws(() => envOptions({ E2E_BOT_PORT: 'x' }));
-  assert.equal(envOptions({ E2E_BOT_PORT: '' }).port, undefined);
-  assert.deepEqual(mergeOptions({ port: 0, block: ['/b'], values: undefined }, { E2E_BOT_PORT: 'bad', E2E_BOT_BLOCK: '/a', E2E_BOT_VALUES: '1' }),
+  assert.equal(envOptions({ CI: '1', E2EBOT_OPEN: '1' }).open, true);
+  assert.throws(() => envOptions({ E2EBOT_PORT: 'x' }));
+  assert.equal(envOptions({ E2EBOT_PORT: '' }).port, undefined);
+  assert.deepEqual(mergeOptions({ port: 0, block: ['/b'], values: undefined }, { E2EBOT_PORT: 'bad', E2EBOT_BLOCK: '/a', E2EBOT_VALUES: '1' }),
     { port: 0, block: ['/a', '/b'], values: true });
-  assert.throws(() => mergeOptions({}, { E2E_BOT_PORT: 'bad' }));
+  assert.throws(() => mergeOptions({}, { E2EBOT_PORT: 'bad' }));
+});
+
+test('legacy E2E_BOT_* names: honored with one warning, new name wins', async () => {
+  const run = env => new Promise(res => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e',
+      `import { envOptions } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/index.mjs')).href)}; envOptions(); console.log(JSON.stringify(envOptions()));`],
+      { env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = ''; c.stdout.on('data', d => out += d); c.stderr.on('data', d => err += d);
+    c.on('close', () => res({ o: JSON.parse(out), err }));
+  });
+  const legacy = await run({ E2E_BOT_BLOCK: '/old' });
+  assert.deepEqual(legacy.o.block, ['/old'], 'legacy BLOCK is honored');
+  assert.equal(legacy.err.trim(), '[e2ebot] E2E_BOT_BLOCK is deprecated; use E2EBOT_BLOCK', 'warned once');
+  const both = await run({ E2E_BOT_BLOCK: '/old', E2EBOT_BLOCK: '/new' });
+  assert.deepEqual(both.o.block, ['/new'], 'new name wins');
+  assert.equal(both.err, '', 'no warning when the new name is set');
 });
 
 // ---- live server -------------------------------------------------------------------------------------------------
@@ -199,7 +215,7 @@ test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRIN
 });
 
 test('live server: JSONL log written once per message, mode 600', async () => {
-  const f = path.join(os.tmpdir(), `e2e-bot-test-${process.pid}.jsonl`);
+  const f = path.join(os.tmpdir(), `e2ebot-test-${process.pid}.jsonl`);
   const live = createLive({ port: 0, logFile: f }); await live.listen();
   const v1 = viewer(live.port); await v1.open(); const v2 = viewer(live.port); await v2.open();
   live.event('t1', { type: 'x' }); await sleep(100); await live.close();
@@ -1035,7 +1051,7 @@ test('liveView: attach, second context, close', async () => {
 // Async: the test process serves BASE, so a blocking spawnSync would hang the child's page loads.
 function exec(args, { env = {}, cwd, timeout = 120000 } = {}) {
   return new Promise(res => {
-    const ch = spawn(process.execPath, args, { cwd, env: { ...process.env, E2E_BOT_OPEN: '0', ...env } });
+    const ch = spawn(process.execPath, args, { cwd, env: { ...process.env, E2EBOT_OPEN: '0', ...env } });
     let stdout = '', stderr = ''; ch.stdout.on('data', d => { stdout += d; }); ch.stderr.on('data', d => { stderr += d; });
     const t = setTimeout(() => ch.kill('SIGKILL'), timeout);
     ch.on('exit', status => { clearTimeout(t); res({ status, stdout, stderr }); });
@@ -1054,14 +1070,14 @@ test('CLI: help, version, errors', async () => {
     [['demo', '--block', '--no-open'], /needs a value/], [['demo', '--block', ' , '], /at least one rule/], [['demo', '--no-open=1'], /unknown option/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
   }
-  r = await cli(['demo'], { E2E_BOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /invalid port/);
+  r = await cli(['demo'], { E2EBOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /invalid port/);
 });
 
 test('CLI run: script gets args (including option-like ones) and exits 0', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-run-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-run-'));
   const script = path.join(dir, 's.mjs');
   fs.writeFileSync(script, `export default async ({ page, args, live }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('ARGS=' + JSON.stringify(args) + ' PORT=' + live.port); };`);
-  const r = await cli(['run', '--port', '0', script, '--block', 'x', '--', 'y'], { E2E_BOT_PORT: 'not-a-port' }); // --port wins
+  const r = await cli(['run', '--port', '0', script, '--block', 'x', '--', 'y'], { E2EBOT_PORT: 'not-a-port' }); // --port wins
   const noDefault = path.join(dir, 'n.mjs'); fs.writeFileSync(noDefault, 'export const x = 1;');
   const bad = await cli(['run', '--port', '0', noDefault]);
   fs.rmSync(dir, { recursive: true });
@@ -1092,7 +1108,7 @@ test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 10
 });
 
 test('launchPersistentChromium: a profile keeps its storage between launches; a profile in use is refused; CLI --profile', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-prof-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-prof-'));
   try {
     const profile = path.join(dir, 'p', 'q'); // created when missing
     let ctx = await launchPersistentChromium(profile);
@@ -1108,16 +1124,16 @@ test('launchPersistentChromium: a profile keeps its storage between launches; a 
     fs.writeFileSync(script, `export default async ({ context, page }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('PAGES=' + context.pages().length + ' KEPT=' + await page.evaluate(() => localStorage.getItem('k'))); };`);
     r = await cli(['run', '--port', '0', '--profile', profile, script]);
     assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /PAGES=1 KEPT=kept/, 'the blank first page is reused, the profile is the one given');
-    r = await cli(['run', '--port', '0', script], { E2E_BOT_PROFILE: profile }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /KEPT=kept/, 'E2E_BOT_PROFILE');
+    r = await cli(['run', '--port', '0', script], { E2EBOT_PROFILE: profile }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /KEPT=kept/, 'E2EBOT_PROFILE');
     const busy = await launchPersistentChromium(profile);
     try { r = await cli(['run', '--port', '0', '--profile', profile, script]); assert.equal(r.status, 1); assert.match(r.stderr, /is in use by another browser/); } finally { await busy.close(); }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('launchPersistentChromium: lock is atomic; a stale lock (dead pid) is taken over; a symlinked lock is refused', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-lock-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-lock-'));
   try {
-    const profile = path.join(dir, 'p'); const lock = path.join(profile, '.e2e-bot.lock');
+    const profile = path.join(dir, 'p'); const lock = path.join(profile, '.e2ebot.lock');
     const first = await launchPersistentChromium(profile);
     try {
       const [a, b] = await Promise.allSettled([launchPersistentChromium(profile), launchPersistentChromium(profile)]);
@@ -1134,7 +1150,7 @@ test('launchPersistentChromium: lock is atomic; a stale lock (dead pid) is taken
       await assert.rejects(launchPersistentChromium(profile), e => e.code === 'PROFILE_IN_USE', JSON.stringify(junk));
       assert.equal(fs.readFileSync(lock, 'utf8'), junk, 'the unreadable lock is left alone'); fs.unlinkSync(lock);
     }
-    assert.deepEqual(fs.readdirSync(profile).filter(f => f.startsWith('.e2e-bot.lock.')), [], 'no temp file left behind');
+    assert.deepEqual(fs.readdirSync(profile).filter(f => f.startsWith('.e2ebot.lock.')), [], 'no temp file left behind');
     const target = path.join(dir, 'target'); fs.writeFileSync(target, String(dead.pid)); fs.symlinkSync(target, lock);
     await assert.rejects(launchPersistentChromium(profile), e => e.code === 'PROFILE_IN_USE');
     assert.equal(fs.readFileSync(target, 'utf8'), String(dead.pid), 'symlink target untouched'); assert.ok(fs.lstatSync(lock).isSymbolicLink(), 'symlink not removed');
@@ -1142,7 +1158,7 @@ test('launchPersistentChromium: lock is atomic; a stale lock (dead pid) is taken
 });
 
 test('launchPersistentChromium: two processes racing for one new profile: exactly one wins, the other gets PROFILE_IN_USE', { timeout: 60000 }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-race-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-race-'));
   const idx = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.mjs')).href;
   const child = `import fs from 'node:fs'; import { launchPersistentChromium } from ${JSON.stringify(idx)};
     const [profile, go] = process.argv.slice(1); while (!fs.existsSync(go)) await new Promise(r => setTimeout(r, 2));
@@ -1161,11 +1177,11 @@ test('launchPersistentChromium: two processes racing for one new profile: exactl
 });
 
 // ---- Playwright Test fixture -------------------------------------------------------------------------------------
-test('fixture: worker 0 streams, other workers warn; disabled with E2E_BOT=0', async () => {
+test('fixture: worker 0 streams, other workers warn; disabled with E2EBOT=0', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
   try {
     fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2eBot: { port: 0, open: false } } };`);
-    const spec = i => `import { test, expect } from 'e2e.bot/test';
+    const spec = i => `import { test, expect } from 'e2ebot/test';
 test('t${i}', async ({ page, e2eBotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); await page.waitForTimeout(300);
   console.log('W' + test.info().parallelIndex + '=' + (e2eBotLive ? 'live:' + e2eBotLive.live.port : 'off')); expect(1).toBe(1); });`;
     for (const i of [1, 2]) fs.writeFileSync(path.join(dir, `t${i}.spec.mjs`), spec(i));
@@ -1174,9 +1190,9 @@ test('t${i}', async ({ page, e2eBotLive }) => { await page.goto(${JSON.stringify
     let r = await run(1); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal((r.stdout.match(/W0=live:\d+/g) || []).length, 2, r.stdout);
     r = await run(2); assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /W0=live/); assert.match(r.stdout, /W1=off/); assert.match(r.stdout, /not streamed/);
-    r = await run(1, { E2E_BOT: '0' }); assert.equal(r.status, 0); assert.match(r.stdout, /W0=off/);
+    r = await run(1, { E2EBOT: '0' }); assert.equal(r.status, 0); assert.match(r.stdout, /W0=off/);
     r = await run(1, { CI: '1' }); assert.match(r.stdout, /W0=off/);
-    r = await run(1, { CI: '1', E2E_BOT: '1' }); assert.match(r.stdout, /W0=live/);
+    r = await run(1, { CI: '1', E2EBOT: '1' }); assert.match(r.stdout, /W0=live/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1202,7 +1218,7 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
       assert.equal(await pg.evaluate(() => document.documentElement.lang), lang);
       const txt = await pg.evaluate(() => document.body.innerText);
       assert.ok(txt.includes(idle), txt);
-      assert.ok(txt.includes(`npx e2e.bot demo --port ${freePort}`), 'run command carries the port');
+      assert.ok(txt.includes(`npx e2ebot demo --port ${freePort}`), 'run command carries the port');
       assert.ok(txt.includes(`127.0.0.1:${freePort}`), 'idle text carries the port');
       if (lang === 'en') assert.ok(!/[ãçõ]/.test(txt), 'no Portuguese in English UI');
       else assert.ok(txt.includes('Esperando o bot em 127.0.0.1:' + freePort), 'pt idle text');

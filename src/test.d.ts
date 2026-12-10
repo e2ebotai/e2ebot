@@ -4,7 +4,7 @@ import type { LiveServer, LiveViewOptions } from './index.js';
 export { expect } from '@playwright/test';
 
 export interface E2EBotOptions extends Omit<LiveViewOptions, 'log' | 'runId' | 'signal'> {
-  /** false turns the live view off (E2E_BOT=1 forces it on, E2E_BOT=0 off). */
+  /** false turns the live view off (E2EBOT=1 forces it on, E2EBOT=0 off). */
   enabled?: boolean;
 }
 

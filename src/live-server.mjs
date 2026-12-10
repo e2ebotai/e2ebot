@@ -3,6 +3,7 @@
 // Only browser pages served from an allowed origin may connect (Origin + Host checks defeat cross-site pages and
 // DNS rebinding). Any local process can still connect: do not stream what other local users must not see.
 import http from 'node:http';
+import { withLegacyEnv } from './legacy-env.mjs';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
@@ -67,18 +68,18 @@ export function parseInput(m) {
 export function parseOrigins(v) {
   const list = (Array.isArray(v) ? v : String(v || '').split(',')).map(s => String(s).trim()).filter(Boolean);
   const out = list.map(s => {
-    let u; try { u = new URL(s); } catch { throw new Error(`e2e.bot: invalid origin "${s}"`); }
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`e2e.bot: origin must be http(s): "${s}"`);
+    let u; try { u = new URL(s); } catch { throw new Error(`e2ebot: invalid origin "${s}"`); }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`e2ebot: origin must be http(s): "${s}"`);
     return u.origin; // drops any path or trailing slash
   });
-  if (!out.length) throw new Error('e2e.bot: no allowed origin');
+  if (!out.length) throw new Error('e2ebot: no allowed origin');
   return out;
 }
 
 export function parsePort(v, fallback = DEFAULT_PORT) {
   if (v === undefined || v === null) return fallback;
   const s = String(v).trim();
-  if (!/^\d{1,5}$/.test(s) || +s > 65535) throw new Error(`e2e.bot: invalid port "${v}"`);
+  if (!/^\d{1,5}$/.test(s) || +s > 65535) throw new Error(`e2ebot: invalid port "${v}"`);
   return +s;
 }
 
@@ -87,10 +88,10 @@ export function parsePort(v, fallback = DEFAULT_PORT) {
  */
 export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36), interactive = false } = {}) {
   port = parsePort(port);
-  const allowed = parseOrigins(origins ?? (process.env.E2E_BOT_ORIGINS || DEFAULT_ORIGIN));
+  const allowed = parseOrigins(origins ?? (withLegacyEnv().E2EBOT_ORIGINS || DEFAULT_ORIGIN));
   const allowedSet = new Set(allowed);
   const dash = new URL(dashboardUrl || allowed[0] + '/');
-  if (!allowedSet.has(dash.origin)) throw new Error(`e2e.bot: dashboardUrl ${dash.href} is not on an allowed origin`);
+  if (!allowedSet.has(dash.origin)) throw new Error(`e2ebot: dashboardUrl ${dash.href} is not on an allowed origin`);
   let boundPort = null, closed = false, closing = null, nextTab = 1, nextWin = 1, logStream = null, logBroken = false, logDropped = 0;
   const tabs = new Map(); const gone = new Set(); const events = []; const clients = new Set(); const waiters = new Set();
   const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0, inputs: 0, inputsDropped: 0 };
@@ -100,7 +101,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const handlers = new Map(); // tabId -> input handler (attach.mjs)
   const owners = new Map(); // tabId -> the socket controlling it
   const queues = new Map(); // tabId -> { q, busy }
-  const server = http.createServer((q, r) => r.writeHead(404).end('e2e.bot live server: connect a dashboard to /live'));
+  const server = http.createServer((q, r) => r.writeHead(404).end('e2ebot live server: connect a dashboard to /live'));
   const wss = new WebSocketServer({
     server, path: '/live', maxPayload: interactive ? 16384 : 1024, // read-only viewers never need to send data
     verifyClient: ({ req, origin }, cb) => {
@@ -112,7 +113,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   wss.on('error', () => {}); // http server errors (EADDRINUSE...) are re-emitted here; listen() reports them
 
   // JSONL log: tab, event, blocked and closed messages (not snapshots, not frames), one JSON object per line.
-  const disableLog = msg => { logBroken = true; console.error('[e2e.bot] log file disabled: ' + msg); try { logStream?.destroy(); } catch {} logStream = null; };
+  const disableLog = msg => { logBroken = true; console.error('[e2ebot] log file disabled: ' + msg); try { logStream?.destroy(); } catch {} logStream = null; };
   const log = t => {
     if (!logFile || logBroken) return;
     if (!logStream) {
@@ -132,7 +133,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       } catch (e) { return disableLog(e.message); }
     }
     if (logStream.writableLength > MAX_LOG_BACKLOG) {
-      if (!logDropped++) console.error('[e2e.bot] log file is falling behind: dropping lines');
+      if (!logDropped++) console.error('[e2ebot] log file is falling behind: dropping lines');
       stats.logLinesDropped++; return;
     }
     logStream.write(t + '\n');
@@ -209,7 +210,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     /** Binds 127.0.0.1:<port> (0 = any free port). Rejects on EADDRINUSE and friends. Resolves the bound port. */
     listen() {
       return new Promise((res, rej) => {
-        const onErr = e => { server.off('listening', onOk); rej(e.code === 'EADDRINUSE' ? Object.assign(new Error(`e2e.bot: port ${port} is in use (another e2e.bot run?)`), { code: e.code }) : e); };
+        const onErr = e => { server.off('listening', onOk); rej(e.code === 'EADDRINUSE' ? Object.assign(new Error(`e2ebot: port ${port} is in use (another e2ebot run?)`), { code: e.code }) : e); };
         const onOk = () => { server.off('error', onErr); boundPort = server.address().port; res(boundPort); };
         server.once('error', onErr).once('listening', onOk).listen(port, '127.0.0.1');
       });
@@ -346,12 +347,12 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       if (claim && sameSecret(v, claim)) {
         spent = digest(claim); claim = null; const s = token(); sessions.push(digest(s)); ws.control = true;
         sendJson(ws, { type: 'control', on: true, session: s });
-        console.error('[e2e.bot] control link used: a dashboard now controls this run');
+        console.error('[e2ebot] control link used: a dashboard now controls this run');
       } else if (v && sessions.some(h => crypto.timingSafeEqual(h, digest(v)))) {
         ws.control = true; sendJson(ws, { type: 'control', on: true });
       } else {
         ws.helloFailed = true; sendJson(ws, { type: 'control', on: false });
-        if (spent && v && crypto.timingSafeEqual(spent, digest(v))) console.error('[e2e.bot] the control link was presented again after it was used: if the dashboard you opened has no "Take control" buttons, someone else used it; stop the run');
+        if (spent && v && crypto.timingSafeEqual(spent, digest(v))) console.error('[e2ebot] the control link was presented again after it was used: if the dashboard you opened has no "Take control" buttons, someone else used it; stop the run');
         return;
       }
       log(JSON.stringify({ type: 'control', ts: Date.now() })); // a dashboard took control of this run

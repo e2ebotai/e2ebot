@@ -30,7 +30,7 @@ export interface LiveServerOptions {
   runId?: string;
   /**
    * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,
-   * scroll and type into the tabs. Blocked tabs never receive input. Env: E2E_BOT_INTERACTIVE=1. Default false.
+   * scroll and type into the tabs. Blocked tabs never receive input. Env: E2EBOT_INTERACTIVE=1. Default false.
    */
   interactive?: boolean;
 }
@@ -98,7 +98,7 @@ export interface Attachment {
 }
 
 export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 'live'> {
-  /** Open (or focus) the dashboard. Default true, false when CI is set or E2E_BOT_OPEN=0. */
+  /** Open (or focus) the dashboard. Default true, false when CI is set or E2EBOT_OPEN=0. */
   open?: boolean;
   /** How long to wait for an already-open dashboard to reconnect before opening a new tab (default 3000 ms). */
   waitMs?: number;
@@ -144,9 +144,9 @@ export interface BlockMatch {
 }
 export function blockMatcher(rules?: BlockRule[]): BlockMatch;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
-/** `profile` (E2E_BOT_PROFILE) is read by the CLI only. */
+/** `profile` (E2EBOT_PROFILE) is read by the CLI only. */
 export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions> & { profile?: string };
-/** Explicit options over E2E_BOT_* variables (undefined ones do not count); block rules from both are combined. */
+/** Explicit options over E2EBOT_* variables (undefined ones do not count); block rules from both are combined. */
 export function mergeOptions<T extends object & { [K in keyof T]: K extends keyof LiveViewOptions ? LiveViewOptions[K] : unknown } = {}>(opts?: T, env?: Record<string, string | undefined>): Omit<T, keyof LiveViewOptions> & Omit<LiveViewOptions, 'block'> & { block: BlockRule[] };
 export function splitList(s: string | undefined): string[];
 export function parsePort(v: unknown, fallback?: number): number;

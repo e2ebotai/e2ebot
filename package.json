@@ -1,5 +1,5 @@
 {
-  "name": "e2e.bot",
+  "name": "e2ebot",
   "version": "0.1.1",
   "description": "Watch headless Playwright/Chromium tabs live in your browser at https://e2e.bot",
   "keywords": [
@@ -16,7 +16,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "e2e.bot": "bin/e2e.bot.mjs"
+    "e2ebot": "bin/e2ebot.mjs"
   },
   "exports": {
     ".": {
@@ -72,7 +72,7 @@
     "typescript": "7.0.2"
   },
   "scripts": {
-    "demo": "node bin/e2e.bot.mjs demo",
+    "demo": "node bin/e2ebot.mjs demo",
     "test": "node --test-force-exit test/run.mjs",
     "e2e": "node test/e2e.mjs",
     "deploy:site": "scripts/deploy-site.sh",

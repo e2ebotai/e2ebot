@@ -6,7 +6,7 @@ let base = ''; // http://127.0.0.1:<port>, set by start()
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const block = ['/test/login']; // the demo only visits its own pages
 
-const page = (body, script = '') => `<!doctype html><meta charset=utf-8><title>e2e.bot demo</title><body>${body}${script}`;
+const page = (body, script = '') => `<!doctype html><meta charset=utf-8><title>e2ebot demo</title><body>${body}${script}`;
 const PAGES = {
   '/test/a': page(`<h1>Test A</h1><div id=clock></div><button id=cnt>count: <span id=n>0</span></button>
 <input id=t type=text placeholder=text><input id=p type=password placeholder=pw>
@@ -63,8 +63,8 @@ export async function scenario(ctx, { durationMs = 60000, interactive = false, f
   // The bot tries the human check itself (and fails), then waits up to 5 minutes for a person to pass it.
   const h = await ctx.newPage(); await h.goto(base + '/test/human');
   await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go');
-  log('[e2e.bot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
+  log('[e2ebot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
   const ok = await h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false);
-  log('[e2e.bot] demo: human check ' + (ok ? 'passed' : 'not passed'));
+  log('[e2ebot] demo: human check ' + (ok ? 'passed' : 'not passed'));
   if (ok) await sleep(5000); // leave the welcome page on screen for a moment
 }

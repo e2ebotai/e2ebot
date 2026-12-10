@@ -6,39 +6,41 @@ import { createRequire } from 'node:module';
 import { createLive, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN } from './live-server.mjs';
 import { attachLive, blockMatcher, cleanUrl } from './attach.mjs';
 import { showDashboard, openUrl } from './dashboard.mjs';
+import { withLegacyEnv } from './legacy-env.mjs';
 
 export { createLive, attachLive, showDashboard, openUrl, blockMatcher, cleanUrl, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN };
 
 export const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
 const flag = v => v === '1' || v === 'true';
 
-/** Options read from E2E_BOT_* environment variables (explicit options win over these). */
-export function envOptions(env = process.env) {
+/** Options read from E2EBOT_* environment variables (explicit options win over these). */
+export function envOptions(rawEnv = process.env) {
+  const env = withLegacyEnv(rawEnv);
   const o = {};
-  if (env.E2E_BOT_PORT !== undefined && env.E2E_BOT_PORT !== '') o.port = parsePort(env.E2E_BOT_PORT);
-  if (env.E2E_BOT_BLOCK) o.block = splitList(env.E2E_BOT_BLOCK);
-  if (env.E2E_BOT_ORIGINS) o.origins = env.E2E_BOT_ORIGINS;
-  if (env.E2E_BOT_LOG) o.logFile = env.E2E_BOT_LOG;
-  if (env.E2E_BOT_OPEN === '0' || env.CI) o.open = false;
-  if (env.E2E_BOT_OPEN === '1') o.open = true;
-  if (flag(env.E2E_BOT_VALUES)) o.values = true;
-  if (flag(env.E2E_BOT_FULL_URLS)) o.fullUrls = true;
-  if (flag(env.E2E_BOT_INTERACTIVE)) o.interactive = true;
-  if (env.E2E_BOT_PROFILE) o.profile = env.E2E_BOT_PROFILE; // used by the CLI only
+  if (env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = parsePort(env.E2EBOT_PORT);
+  if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
+  if (env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
+  if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
+  if (env.E2EBOT_OPEN === '0' || env.CI) o.open = false;
+  if (env.E2EBOT_OPEN === '1') o.open = true;
+  if (flag(env.E2EBOT_VALUES)) o.values = true;
+  if (flag(env.E2EBOT_FULL_URLS)) o.fullUrls = true;
+  if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
+  if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
   return o;
 }
 
 /**
- * Explicit options over E2E_BOT_* variables (undefined options do not count). Block rules from both are combined.
- * An explicit port skips E2E_BOT_PORT entirely, so a bad value there does not matter.
+ * Explicit options over E2EBOT_* variables (undefined options do not count). Block rules from both are combined.
+ * An explicit port skips E2EBOT_PORT entirely, so a bad value there does not matter.
  */
 export function mergeOptions(opts = {}, env = process.env) {
   const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
-  const eo = envOptions(own.port !== undefined ? { ...env, E2E_BOT_PORT: '' } : env);
+  const eo = envOptions(own.port !== undefined ? { ...env, E2EBOT_PORT: '' } : env);
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 
-const defaultLog = m => console.log('[e2e.bot] ' + m);
+const defaultLog = m => console.log('[e2ebot] ' + m);
 
 /**
  * Starts the live server, streams `context` to it, then opens (or focuses) the dashboard.
@@ -47,7 +49,7 @@ const defaultLog = m => console.log('[e2e.bot] ' + m);
  */
 export async function liveView(context, opts = {}) {
   const o = mergeOptions(opts);
-  if (opts.signal?.aborted) throw new Error('e2e.bot: live view start aborted');
+  if (opts.signal?.aborted) throw new Error('e2ebot: live view start aborted');
   const log = o.log || defaultLog;
   const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId, interactive: !!o.interactive });
   await live.listen();
@@ -55,10 +57,10 @@ export async function liveView(context, opts = {}) {
   let closing = null;
   // `inflight` holds whole attach operations, including the detach of one that finished after close() started.
   const attach = async ctx => {
-    if (closing) throw new Error('e2e.bot: this live view is closed');
+    if (closing) throw new Error('e2ebot: this live view is closed');
     const run = (async () => {
       const a = await attachLive(ctx, { live, block: o.block, values: o.values, fullUrls: o.fullUrls, fallbackShots: o.fallbackShots, emulateFocus: o.emulateFocus, log });
-      if (closing) { await a.detach().catch(() => {}); throw new Error('e2e.bot: this live view is closed'); }
+      if (closing) { await a.detach().catch(() => {}); throw new Error('e2ebot: this live view is closed'); }
       attached.push(a); return a;
     })();
     inflight.add(run);
@@ -79,14 +81,14 @@ export async function liveView(context, opts = {}) {
     const s = opts.signal; let fire;
     const abort = new Promise((_, rej) => {
       if (!s) return;
-      fire = () => rej(new Error('e2e.bot: live view start aborted'));
+      fire = () => rej(new Error('e2ebot: live view start aborted'));
       if (s.aborted) fire(); else s.addEventListener('abort', fire, { once: true });
     });
     abort.catch(() => {});
     try {
       const attachment = context ? await Promise.race([attach(context), abort]) : null;
       if (o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs, signal: s }), abort]);
-      if (s?.aborted) throw new Error('e2e.bot: live view start aborted');
+      if (s?.aborted) throw new Error('e2ebot: live view start aborted');
       return { live, attachment, attach, close };
     } finally { if (fire) s.removeEventListener('abort', fire); }
   } catch (e) { await close(); throw e; }
@@ -97,7 +99,7 @@ async function installChromium() {
   const req = createRequire(import.meta.url);
   const pkgDir = path.dirname(req.resolve('playwright-core/package.json'));
   const cli = path.join(pkgDir, 'cli.js');
-  console.log('[e2e.bot] Chromium not found: installing it once (playwright install chromium)…');
+  console.log('[e2ebot] Chromium not found: installing it once (playwright install chromium)…');
   const child = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
   const kill = () => { try { child.kill(); } catch {} }; // do not leave the download running if we exit first
   process.once('exit', kill);
@@ -106,13 +108,13 @@ async function installChromium() {
 }
 
 /**
- * Launches headless Chromium (E2E_BOT_CHROME_EXE overrides the binary). Installs Playwright's build when it is missing,
+ * Launches headless Chromium (E2EBOT_CHROME_EXE overrides the binary). Installs Playwright's build when it is missing,
  * unless an executablePath or a channel (installed Chrome/Edge) was asked for.
  */
 export async function launchChromium(opts = {}) {
   const { chromium } = await import('playwright-core');
   const o = { headless: true, ...opts };
-  if (!o.executablePath && process.env.E2E_BOT_CHROME_EXE) o.executablePath = process.env.E2E_BOT_CHROME_EXE;
+  if (!o.executablePath && withLegacyEnv().E2EBOT_CHROME_EXE) o.executablePath = withLegacyEnv().E2EBOT_CHROME_EXE;
   try { return await chromium.launch(o); } catch (e) {
     if (o.executablePath || o.channel || !/Executable doesn't exist|playwright install/i.test(e.message)) throw e;
     await installChromium();
@@ -126,17 +128,17 @@ export async function launchChromium(opts = {}) {
  * Rejects with `err.code === 'PROFILE_IN_USE'` when another browser holds the profile.
  */
 export async function launchPersistentChromium(dir, opts = {}) {
-  if (typeof dir !== 'string' || !dir) throw new Error('e2e.bot: a profile directory is required');
+  if (typeof dir !== 'string' || !dir) throw new Error('e2ebot: a profile directory is required');
   const { chromium } = await import('playwright-core');
   dir = path.resolve(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const o = { headless: true, ...opts };
-  if (!o.executablePath && process.env.E2E_BOT_CHROME_EXE) o.executablePath = process.env.E2E_BOT_CHROME_EXE;
+  if (!o.executablePath && withLegacyEnv().E2EBOT_CHROME_EXE) o.executablePath = withLegacyEnv().E2EBOT_CHROME_EXE;
   // Another browser holds the profile when Chromium's SingletonLock (Linux, Windows: a symlink "<host>-<pid>") or our own
   // lock file names a live pid. Chromium on macOS keeps its lock elsewhere, hence the second file, which also makes two
-  // e2e.bot runs refuse each other. A stale lock (dead pid) is ignored.
+  // e2ebot runs refuse each other. A stale lock (dead pid) is ignored.
   const alive = pid => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-  const ours = path.join(dir, '.e2e-bot.lock');
+  const ours = path.join(dir, '.e2ebot.lock');
   const busy = () => Object.assign(new Error(`profile ${dir} is in use by another browser`), { code: 'PROFILE_IN_USE' });
   try { if (alive(Number(/-(\d+)$/.exec(fs.readlinkSync(path.join(dir, 'SingletonLock')))?.[1]))) throw busy(); } catch (e) { if (e.code === 'PROFILE_IN_USE') throw e; }
   // Our lock is published atomically WITH its content: the pid is written to a unique temp file, which is hard-linked to the
@@ -145,7 +147,7 @@ export async function launchPersistentChromium(dir, opts = {}) {
   // content, a second race) refuses. The residual race of two takeovers is covered by Chromium's own profile singleton.
   let locked = false;
   const unlock = () => { if (!locked) return; locked = false; try { if (Number(fs.readFileSync(ours, 'utf8')) === process.pid) fs.unlinkSync(ours); } catch {} };
-  const tmp = path.join(dir, `.e2e-bot.lock.${process.pid}.${Math.random().toString(36).slice(2)}`);
+  const tmp = path.join(dir, `.e2ebot.lock.${process.pid}.${Math.random().toString(36).slice(2)}`);
   try {
     fs.writeFileSync(tmp, String(process.pid), { flag: 'wx', mode: 0o600 });
     for (let attempt = 0; !locked; attempt++) {

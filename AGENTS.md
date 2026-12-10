@@ -1,15 +1,15 @@
-# e2e.bot: notes for AI agents
+# e2ebot: notes for AI agents
 
-e2e.bot streams headless Playwright/Chromium tabs to a dashboard at https://e2e.bot so a person can watch them live.
+e2ebot streams headless Playwright/Chromium tabs to a dashboard at https://e2e.bot so a person can watch them live.
 `README.md` is the full reference (options, Playwright Test fixtures, library API, security). This file covers what
 an agent needs: part 1 for any project that uses the CLI, part 2 for working on this repository.
 
 ## 1. Using the CLI from an agent
 
 ```bash
-npx e2e.bot demo [options]                            # built-in demo, ~60 s, then exits
-npx e2e.bot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
-npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
+npx e2ebot demo [options]                            # built-in demo, ~60 s, then exits
+npx e2ebot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
+npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
 ```
 
 - **Options go before the script.** In `run`, everything after `<script.mjs>` is passed to the script as `args`
@@ -17,14 +17,14 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
 - A `run` script default-exports `async ({ context, page, live, args }) => { ... }` and runs as ordinary Node code
   with the user's privileges.
 - Needs Node >= 20. Chromium comes from Playwright and is downloaded on first use if missing (not when
-  `E2E_BOT_CHROME_EXE` points at a binary). On Linux, `npx playwright-core install-deps chromium` may be needed.
+  `E2EBOT_CHROME_EXE` points at a binary). On Linux, `npx playwright-core install-deps chromium` may be needed.
 
 **Before starting it**
-- Pass `--no-open` (or set `E2E_BOT_OPEN=0`) unless the person asked for the dashboard to open: otherwise the CLI
-  opens a browser tab on their machine. `CI` also turns it off, unless `E2E_BOT_OPEN=1`.
+- Pass `--no-open` (or set `E2EBOT_OPEN=0`) unless the person asked for the dashboard to open: otherwise the CLI
+  opens a browser tab on their machine. `CI` also turns it off, unless `E2EBOT_OPEN=1`.
 - Pass `--port 0` when another run may use the default port 8787. The port is in the line
-  `[e2e.bot] live view on ws://127.0.0.1:<port>/live (run-…)`; the person watches `https://e2e.bot/?port=<port>`
-  (the first origin of `E2E_BOT_ORIGINS` if that is set) in Chrome **on the same machine** (the page connects to its own `127.0.0.1`) and must allow its access to local
+  `[e2ebot] live view on ws://127.0.0.1:<port>/live (run-…)`; the person watches `https://e2e.bot/?port=<port>`
+  (the first origin of `E2EBOT_ORIGINS` if that is set) in Chrome **on the same machine** (the page connects to its own `127.0.0.1`) and must allow its access to local
   apps the first time. A short `run` may end before anyone connects.
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
@@ -39,20 +39,20 @@ npx e2e.bot run  [options] <script.mjs> [args...]     # runs your script, exits 
   stays), and console and error text **as is**
   (first 200 characters). Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns
   `--values` on for its own pages.
-  Check the environment too: an inherited `E2E_BOT_VALUES=1`, `E2E_BOT_FULL_URLS=1` or `E2E_BOT_BLOCK` applies.
+  Check the environment too: an inherited `E2EBOT_VALUES=1`, `E2EBOT_FULL_URLS=1` or `E2EBOT_BLOCK` applies.
   Do not turn on `--values` or `--full-urls` unless asked.
-- `--interactive` (or `E2E_BOT_INTERACTIVE=1`) lets the person drive a tab from the dashboard (human checks, forms).
-  Use it only when the person asked to take over. The line `[e2e.bot] interactive: control link (single use) <url>`
+- `--interactive` (or `E2EBOT_INTERACTIVE=1`) lets the person drive a tab from the dashboard (human checks, forms).
+  Use it only when the person asked to take over. The line `[e2ebot] interactive: control link (single use) <url>`
   holds a token: give that URL to the person only, never log it elsewhere. Wait for the effect of their action in
   the script (`page.waitForURL`, `locator.waitFor`); the JSONL log shows `node:input` events (`take`, `release`,
   `click`, `text`, `key`, `reload`; kind only).
-- `--profile <dir>` (or `E2E_BOT_PROFILE`) keeps cookies and logins in that folder between runs (first page reused).
+- `--profile <dir>` (or `E2EBOT_PROFILE`) keeps cookies and logins in that folder between runs (first page reused).
   Use a dedicated folder, never the person's everyday Chrome profile; do not pass one unless asked.
 
 **While it runs**
 - `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
-  Its line `[e2e.bot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
-- To see what happened without looking at the video (frames are not logged), set `E2E_BOT_LOG` to a **new file per run** (it appends, and tab ids
+  Its line `[e2ebot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
+- To see what happened without looking at the video (frames are not logged), set `E2EBOT_LOG` to a **new file per run** (it appends, and tab ids
   restart at `tab1` each run). One JSON object per line:
   - `{"type":"tab","tab":{"tabId","url","title","status":"open","win","opener"?}}` (`win`: one id per browser context, tabs
     of a context are one window; `opener`: tab id of the page that opened it; a new tab, a change of its URL or title, or the tab shown
@@ -73,7 +73,7 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 
 **Do not**
 - run a `run` script you did not write or review;
-- widen `E2E_BOT_ORIGINS` without being asked. The server listens on `127.0.0.1` only and checks `Origin`/`Host`,
+- widen `E2EBOT_ORIGINS` without being asked. The server listens on `127.0.0.1` only and checks `Origin`/`Host`,
   but any local process can still connect: do not stream sensitive pages on a shared machine;
 - stream pages with real credentials or personal data unless the person asked to watch them.
 
@@ -81,10 +81,10 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 
 | Path | What |
 |---|---|
-| `bin/e2e.bot.mjs` | CLI (argument parsing, `demo`/`open`/`run`, shutdown) |
+| `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`, shutdown) |
 | `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `tap.js` (in-page event tap), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `site/` | static dashboard deployed to https://e2e.bot (English by default, Portuguese when the browser's first preferred language is `pt*`) |
-| `demo/demo.mjs` | local test pages and the scenario of `npx e2e.bot demo` |
+| `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
 
 Commands:
@@ -104,10 +104,10 @@ natively when installed, else from pinned Docker images.
 
 Rules:
 - Tests run headless (`launchChromium()`) and never open the person's browser: `open: false` in the library,
-  `--no-open` or `E2E_BOT_OPEN=0` for the CLI.
+  `--no-open` or `E2EBOT_OPEN=0` for the CLI.
 - This package is independent of any user project: no project-specific hosts, users or credentials in code, tests,
   docs or commit messages.
-- Keep `README.md`, `bin/e2e.bot.mjs` (`--help`), `src/index.d.ts`, `src/test.mjs`, `src/test.d.ts` and this file in
+- Keep `README.md`, `bin/e2ebot.mjs` (`--help`), `src/index.d.ts`, `src/test.mjs`, `src/test.d.ts` and this file in
   step when options change.
 - Security-sensitive code (`attach.mjs` blocking and URL cleaning, `live-server.mjs` origin checks, `tap.js` masking)
   must fail closed: when something cannot be read or checked, hide the tab, drop the event or mask the value.
@@ -118,7 +118,7 @@ Rules:
   windows, tabs, frames and events show up, blocked tabs show only the origin and the rule, the exit leaves nothing
   running, and the dashboard and pages log no console errors. Run the same on `master` (`node test/e2e.mjs <master
   checkout>`) and compare, so a regression shows up as a difference. Headless only: never open the person's browser
-  (`--no-open`/`E2E_BOT_OPEN=0`); any Chrome for Testing it starts needs `--headless=new --use-mock-keychain` (on macOS
+  (`--no-open`/`E2EBOT_OPEN=0`); any Chrome for Testing it starts needs `--headless=new --use-mock-keychain` (on macOS
   Chrome waits for the Keychain before any network request, so headless it would load no page).
 - Site deploys (`scripts/deploy-site.sh`, needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) and npm publishes
   are done only when the person asks; a publish needs the person's npm two-factor approval.

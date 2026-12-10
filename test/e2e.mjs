@@ -1,4 +1,4 @@
-// Headless end-to-end check of the e2e.bot CLI + dashboard (never opens the person's browser). Usage: node test/e2e.mjs [<repo dir>]   (temp files: $E2E_SCRATCH or a new dir in the OS temp dir)
+// Headless end-to-end check of the e2ebot CLI + dashboard (never opens the person's browser). Usage: node test/e2e.mjs [<repo dir>]   (temp files: $E2E_SCRATCH or a new dir in the OS temp dir)
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(process.argv[2] || path.join(HERE, '..'));
 const { chromium } = createRequire(path.join(HERE, '..', 'package.json'))('playwright-core');
-const SCRATCH = process.env.E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-e2e-'));
+const SCRATCH = process.env.E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-e2e-'));
 fs.mkdirSync(SCRATCH, { recursive: true });
 const RUN = path.join(SCRATCH, 'run-' + Date.now()); fs.mkdirSync(RUN);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -64,8 +64,8 @@ function descendants(pid) {
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 function cli(args, { env = {}, label } = {}) {
-  const proc = spawn('node', [path.join(REPO, 'bin/e2e.bot.mjs'), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, E2E_BOT_ORIGINS: SITE_ORIGIN, E2E_BOT_OPEN: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+  const proc = spawn('node', [path.join(REPO, 'bin/e2ebot.mjs'), ...args], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
@@ -256,14 +256,14 @@ async function scenarioRun() {
 
 // Interactive: --interactive, the control link the runner prints (its dashboard origin swapped for the local one).
 // Only a dashboard with a tab strip and a runner with --interactive have it (master: n/a).
-const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'strip'") && fs.readFileSync(path.join(REPO, 'bin/e2e.bot.mjs'), 'utf8').includes('--interactive');
+const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'strip'") && fs.readFileSync(path.join(REPO, 'bin/e2ebot.mjs'), 'utf8').includes('--interactive');
 const jsonl = f => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const inputs = (f, kind, tabId) => jsonl(f).filter(e => e.type === 'event' && e.ev.type === 'node:input' && e.ev.kind === kind && (!tabId || e.tabId === tabId));
 async function scenarioInteractive() {
   console.log('\n== d. interactive (take control, popup follow, typing, reload, give back)');
   if (!hasInteractive()) { console.log('n/a   d interactive: this checkout has no --interactive / tab strip'); return []; }
   const logFile = path.join(RUN, 'interactive.jsonl');
-  const h = cli(['open', '--interactive', '--port', '0', '--no-open', P('/opener')], { env: { E2E_BOT_LOG: logFile } }); const port = await h.port;
+  const h = cli(['open', '--interactive', '--port', '0', '--no-open', P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
   if (!check('d interactive: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const link = await waitFor(() => (h.out.match(/control link[^\n]*?(http:\/\/127\.0\.0\.1:\d+\/\?port=\d+(#control=\S+))/) || [])[2], 15000, 100);
   if (!check('d interactive: control link printed', !!link, h.out.slice(-300))) { await stop(h); return []; }
@@ -305,7 +305,7 @@ async function scenarioInteractive() {
 }
 
 // ---- main ----
-console.log(`e2e.bot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
+console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });

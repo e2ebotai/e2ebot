@@ -1,22 +1,22 @@
-# e2e.bot
+# e2ebot
 
 Watch headless Playwright/Chromium tabs live in your browser.
 
-Your tests keep running headless. e2e.bot streams each tab (screencast frames, plus a short event log of clicks,
+Your tests keep running headless. e2ebot streams each tab (screencast frames, plus a short event log of clicks,
 inputs, navigations, console messages and requests) to a WebSocket on `127.0.0.1`. The dashboard at
 **https://e2e.bot** shows every window (browser context) as a card with a strip of its tabs. Nothing leaves your machine: the dashboard is a static page, and your
 browser connects straight to the local runner.
 
 ```bash
-npx e2e.bot demo
+npx e2ebot demo
 ```
 
-The first time, Chrome asks whether **e2e.bot** may reach apps on this device (Local Network Access). Allow it.
+The first time, Chrome asks whether **e2ebot** may reach apps on this device (Local Network Access). Allow it.
 
 ## Install
 
 ```bash
-npm i -D e2e.bot
+npm i -D e2ebot
 ```
 
 Requires Node >= 20. Chromium comes from Playwright (`playwright-core`). The CLI downloads it on first use if it is
@@ -27,9 +27,9 @@ Video frames need Chromium (CDP screencast). Firefox and WebKit contexts stream 
 ## CLI
 
 ```text
-npx e2e.bot demo [options]                 Built-in demo: local test pages driven for ~60 s.
-npx e2e.bot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
-npx e2e.bot run [options] <script.mjs> [script args...]
+npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
+npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
+npx e2ebot run [options] <script.mjs> [script args...]
 ```
 
 A `run` script default-exports an async function. It runs as ordinary Node code with your user's privileges: only run
@@ -43,24 +43,24 @@ export default async ({ context, page, live, args }) => {
 };
 ```
 
-Options:
+Options (the older `E2E_BOT_*` names still work, with a deprecation warning on stderr; `E2EBOT_*` wins when both are set):
 
 | Option | Env | Meaning |
 |---|---|---|
-| `--block <rules>` | `E2E_BOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
-| `--no-open` | `E2E_BOT_OPEN=0` | Do not open the dashboard. Also off when `CI` is set. |
-| `--port <n>` | `E2E_BOT_PORT` | Live server port (default 8787; 0 = any free port). The dashboard URL then carries `?port=<n>`. |
-| `--values` | `E2E_BOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
-| `--full-urls` | `E2E_BOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
-| `--interactive` | `E2E_BOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). |
-| `--profile <dir>` | `E2E_BOT_PROFILE` | Headless persistent Chromium profile in this folder (created if missing): cookies and logins stay on disk between runs, and its first blank tab is the first page. It keeps logins on disk: use a dedicated folder, never your everyday Chrome profile. A profile another browser holds is refused (exit 1). CLI and `launchPersistentChromium(dir)` only, not the Playwright Test fixtures. |
-| | `E2E_BOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
-| | `E2E_BOT_LOG` | Append the run's text messages to this JSONL file (see below). |
-| | `E2E_BOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
+| `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
+| `--no-open` | `E2EBOT_OPEN=0` | Do not open the dashboard. Also off when `CI` is set. |
+| `--port <n>` | `E2EBOT_PORT` | Live server port (default 8787; 0 = any free port). The dashboard URL then carries `?port=<n>`. |
+| `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
+| `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
+| `--interactive` | `E2EBOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). |
+| `--profile <dir>` | `E2EBOT_PROFILE` | Headless persistent Chromium profile in this folder (created if missing): cookies and logins stay on disk between runs, and its first blank tab is the first page. It keeps logins on disk: use a dedicated folder, never your everyday Chrome profile. A profile another browser holds is refused (exit 1). CLI and `launchPersistentChromium(dir)` only, not the Playwright Test fixtures. |
+| | `E2EBOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
+| | `E2EBOT_LOG` | Append the run's text messages to this JSONL file (see below). |
+| | `E2EBOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
 
-Command-line options win over `E2E_BOT_*` variables; block rules from both are combined.
+Command-line options win over `E2EBOT_*` variables; block rules from both are combined.
 
-`E2E_BOT_LOG` writes one JSON object per line: `{"type":"tab","tab":{…}}`, `{"type":"event","tabId","ev"}`,
+`E2EBOT_LOG` writes one JSON object per line: `{"type":"tab","tab":{…}}`, `{"type":"event","tabId","ev"}`,
 `{"type":"blocked","tabId","url"}` and `{"type":"closed","tabId"}`, exactly as sent to viewers (no frames, no snapshots).
 The file is made private (mode 0600); if it cannot be (a file owned by another user, a symlink, not a regular
 file), nothing is written and a warning is printed. On Windows the mode bits do not set an ACL: the file gets its
@@ -73,7 +73,7 @@ Some pages need a person: a "prove you are human" check, a consent wall, a form 
 plain dashboard. On that dashboard each card has a **Take control** button: the card grows, and your clicks,
 scrolls and typing on it go to that headless tab as trusted input (`isTrusted`, through Playwright's mouse and
 keyboard, cross-origin iframes included). Take control is available for an open active tab (not while it is blocked). Control follows new tabs and popups of the controlled window only (they become the active tab); while controlled, a ↻ button reloads the active tab. **Give back to the bot** ends it. Your script waits for the result as usual,
-e.g. `await page.waitForURL('**/welcome', { timeout: 0 })`. `npx e2e.bot demo --interactive` ends with such a check.
+e.g. `await page.waitForURL('**/welcome', { timeout: 0 })`. `npx e2ebot demo --interactive` ends with such a check.
 
 - The link is single use: the first dashboard that opens it gets a session (kept in that browser tab's
   `sessionStorage`, so a reload keeps control); the token is removed from the address bar. Other viewers stay
@@ -85,11 +85,11 @@ e.g. `await page.waitForURL('**/welcome', { timeout: 0 })`. `npx e2e.bot demo --
 
 ## Playwright Test
 
-Install `@playwright/test` next to `e2e.bot` (it is an optional peer dependency used only by `e2e.bot/test`).
+Install `@playwright/test` next to `e2ebot` (it is an optional peer dependency used only by `e2ebot/test`).
 
 ```js
 // my.spec.mjs
-import { test, expect } from 'e2e.bot/test';
+import { test, expect } from 'e2ebot/test';
 
 test('home', async ({ page }) => {
   await page.goto('https://example.com');
@@ -97,7 +97,7 @@ test('home', async ({ page }) => {
 });
 ```
 
-Or merge it into your own fixtures: `import { fixtures } from 'e2e.bot/test'; const test = base.extend(fixtures);`
+Or merge it into your own fixtures: `import { fixtures } from 'e2ebot/test'; const test = base.extend(fixtures);`
 (in TypeScript: `base.extend<{}, E2EBotWorkerFixtures>(fixtures)`).
 
 Options go in `playwright.config`:
@@ -106,14 +106,14 @@ Options go in `playwright.config`:
 use: { e2eBot: { block: ['https://login.example.com/'], values: false } }
 ```
 
-- Options from `playwright.config` win over `E2E_BOT_*` variables; block rules from both are combined.
-- Off when `CI` is set, unless `E2E_BOT=1`. `E2E_BOT=0` turns it off everywhere.
+- Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
+- Off when `CI` is set, unless `E2EBOT=1`. `E2EBOT=0` turns it off everywhere.
 - One dashboard watches one worker: only the first parallel worker streams. Run with `--workers=1` to watch every test.
 
 ## Library
 
 ```js
-import { launchChromium, liveView } from 'e2e.bot';
+import { launchChromium, liveView } from 'e2ebot';
 
 const browser = await launchChromium();
 const context = await browser.newContext();
@@ -164,12 +164,12 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
 ## Self-hosting the dashboard
 
 `site/` is the whole dashboard (static files). Serve it from your own origin and allow that origin:
-`E2E_BOT_ORIGINS=https://dash.example.com`. `scripts/deploy-site.sh` deploys it to Cloudflare Pages.
+`E2EBOT_ORIGINS=https://dash.example.com`. `scripts/deploy-site.sh` deploys it to Cloudflare Pages.
 
 ## AI agents
 
-`AGENTS.md` (also in the npm package, at `node_modules/e2e.bot/AGENTS.md`) tells coding agents how to drive the CLI:
-`--no-open`, `--port 0`, blocking secret pages, reading the run from an `E2E_BOT_LOG` JSONL file, and exit codes.
+`AGENTS.md` (also in the npm package, at `node_modules/e2ebot/AGENTS.md`) tells coding agents how to drive the CLI:
+`--no-open`, `--port 0`, blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
 
 ## License
 

@@ -254,7 +254,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const { frameTree: { frame } } = await cdp.send('Page.getFrameTree');
     let w = rec.world;
     if (!w || w.cdp !== cdp || w.loaderId !== frame.loaderId) {
-      const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'e2e.bot' });
+      const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: 'e2ebot' });
       w = rec.world = { cdp, loaderId: frame.loaderId, contextId: executionContextId };
     }
     try {

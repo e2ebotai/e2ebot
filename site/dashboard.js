@@ -1,16 +1,16 @@
-// e2e.bot dashboard: connects to the local live server and shows one card per browser window (its tabs in a strip).
+// e2ebot dashboard: connects to the local live server and shows one card per browser window (its tabs in a strip).
 const qp = new URLSearchParams(location.search).get('port');
 const BAD_PORT = qp !== null && !(/^\d{1,5}$/.test(qp) && +qp >= 1 && +qp <= 65535); // shown as an error, never guessed
 const PORT = qp !== null && !BAD_PORT ? +qp : 8787;
 const URL_WS = `ws://127.0.0.1:${PORT}/live`;
 // Command shown in the "no bot running" state.
-const RUN_CMD = 'npx e2e.bot demo' + (PORT === 8787 ? '' : ' --port ' + PORT);
+const RUN_CMD = 'npx e2ebot demo' + (PORT === 8787 ? '' : ' --port ' + PORT);
 const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, then goes away
 
 // Remote input (runner started with --interactive). The runner's control link carries a single-use claim in the
 // fragment (#control=<runId>.<token>): it is read once, removed from the address bar and kept in sessionStorage per
 // port; the first hello trades it for a session token (kept the same way) that reconnects reuse. Never in a frame.
-const KEY_CLAIM = 'e2e.bot.claim.' + PORT, KEY_SESSION = 'e2e.bot.session.' + PORT;
+const KEY_CLAIM = 'e2ebot.claim.' + PORT, KEY_SESSION = 'e2ebot.session.' + PORT;
 const store = { get: k => { try { return sessionStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} }, del: k => { try { sessionStorage.removeItem(k); } catch {} } };
 {
   const m = /^#control=([^&]+)$/.exec(location.hash);
@@ -28,12 +28,12 @@ const T = PT ? {
   take: 'Assumir controle', reload: 'Recarregar', strip: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada',
   html: {
     promptTitle: 'Autorize o acesso ao bot',
-    promptText: 'O Chrome está perguntando se <b>e2e.bot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
+    promptText: 'O Chrome está perguntando se <b>e2ebot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
     promptStep: 'Clique em <b>Allow</b> (Permitir) no aviso abaixo da barra de endereço.',
-    promptHelp: 'Não vê o aviso? Clique no ícone {tune} à esquerda de <b>e2e.bot</b> na barra de endereço e ligue <b>Apps on device</b>.',
+    promptHelp: 'Não vê o aviso? Clique no ícone {tune} à esquerda de <b>e2ebot</b> na barra de endereço e ligue <b>Apps on device</b>.',
     deniedTitle: 'Acesso ao bot bloqueado',
-    deniedText: 'O Chrome está bloqueando o acesso de <b>e2e.bot</b> aos apps deste computador, então a página não recebe as telas do bot.',
-    deniedStep1: 'Clique no ícone {tune} à esquerda de <b>e2e.bot</b> na barra de endereço.',
+    deniedText: 'O Chrome está bloqueando o acesso de <b>e2ebot</b> aos apps deste computador, então a página não recebe as telas do bot.',
+    deniedStep1: 'Clique no ícone {tune} à esquerda de <b>e2ebot</b> na barra de endereço.',
     deniedStep2: 'Ligue <b>Apps on device</b>.',
     deniedStep3: 'Pronto: a página conecta sozinha. Se não conectar, <button type="button" class="link" id="reload">recarregue a página</button>.',
     idleTitle: 'Nenhum bot rodando',
