@@ -473,8 +473,11 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       let cdp = null;
       try { // 'Not attached to an active page' is a startup race: retry
         cdp = await ctx.newCDPSession(page);
+        // Exactly one owner detaches a setup session. Disposal already started: dispose() adopts this late session (its
+        // detach is part of rec.gone), or, if it already ended, this code detaches it. Otherwise dispose() owns it from here on.
+        if (rec.closed) { await (rec.adopt ? rec.adopt(cdp) : Promise.race([cdp.detach().catch(() => {}), sleep(2000)])); return; }
         rec.setupCdp = cdp; // visible to dispose() while the setup commands run (cast() and the fallback use only rec.cdp)
-        if (detached || rec.closed) { await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]); return; } // disposed while the session was opening: nothing was registered yet
+        if (detached) { dispose(rec); return; }
         let last = 0;
         cdp.on('Page.screencastFrame', fm => {
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
@@ -489,10 +492,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         });
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
-          if (detached || rec.closed) { cdp.removeAllListeners?.(); return; } // dispose() detaches rec.setupCdp: no further command
+          if (detached || rec.closed) { cdp.removeAllListeners?.(); if (!rec.closed) dispose(rec); return; } // dispose() detaches rec.setupCdp: no further command
           await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
         }
-        if (detached || rec.closed) { cdp.removeAllListeners?.(); await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]); return; } // disposed meanwhile: no screencast was started
+        if (detached || rec.closed) { cdp.removeAllListeners?.(); if (!rec.closed) dispose(rec); return; } // disposed meanwhile: dispose() detaches it; no screencast was started
         rec.cdp = cdp; // published only now: cast() and the fallback use it
         // Returns at once if blocked (the unblock starts it); a slow paint confirmation goes on in the background.
         await Promise.race([cast(rec), sleep(5000)]);
@@ -501,7 +504,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       } catch (e) {
         if (attempt >= 2) log(`cdp not ready ${tabId} (attempt ${attempt + 1}/10): ${e.message.split('\n')[0]}`);
         if (rec.cdp === cdp) rec.cdp = null;
-        await cdp?.detach().catch(() => {});
+        if (rec.setupCdp === cdp) rec.setupCdp = null;
+        if (cdp && !rec.closed) await cdp.detach().catch(() => {}); // after dispose started, dispose() owns the detach
         if (page.isClosed()) return; await sleep(300);
       }
     }
@@ -598,12 +602,21 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     clearInterval(rec.iv);
     const cdp = rec.cdp; rec.cdp = null;
     const setup = rec.setupCdp; rec.setupCdp = null; // a session still in setup (its commands may never settle)
-    if (setup && setup !== cdp) { setup.removeAllListeners?.(); Promise.race([setup.detach().catch(() => {}), sleep(2000)]).catch(() => {}); }
+    // Dispose owns every setup session from here on: its bounded detach is part of rec.gone, and a session that opens
+    // later is adopted through rec.adopt (until rec.gone ends; after that its setup detaches it).
+    const pend = [];
+    const bounded = c => { c.removeAllListeners?.(); const p = Promise.race([c.detach().catch(() => {}), sleep(2000)]); pend.push(p); return p; };
+    if (setup && setup !== cdp) bounded(setup);
+    rec.adopt = bounded;
     // Not through the chain (a command that never settles would hold it): stop and detach are best effort, each bounded.
-    rec.gone = cdp ? (async () => {
-      await Promise.race([cdp.send('Page.stopScreencast').catch(() => {}), sleep(2000)]);
-      await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]);
-    })() : Promise.resolve();
+    rec.gone = (async () => {
+      if (cdp) {
+        await Promise.race([cdp.send('Page.stopScreencast').catch(() => {}), sleep(2000)]);
+        await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]);
+      }
+      while (pend.length) await Promise.all(pend.splice(0));
+      rec.adopt = null;
+    })();
     pages.delete(rec.page);
     live.closeTab(rec.tabId);
     return rec.gone;
