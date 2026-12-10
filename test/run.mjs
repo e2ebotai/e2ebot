@@ -1085,6 +1085,21 @@ test('bounded setup: a focus command stalls for a new tab: detach within the bou
   } finally { process.off('unhandledRejection', h); await att.detach(); await ctx.close(); await live.close(); }
 });
 
+test('bounded setup: delayed CDP detach: att.detach() waits for it; focus command settling during it detaches once', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  const orig = ctx.newCDPSession.bind(ctx); const g = { stall: false, release: null, detaches: 0, settled: false };
+  ctx.newCDPSession = async pg => { const c = await orig(pg); if (!g.stall) return c; const d = c.detach.bind(c);
+    c.detach = async (...a) => { g.detaches++; await sleep(300); const r = await d(...a).catch(() => {}); g.settled = true; return r; };
+    const send = c.send.bind(c); c.send = async (m, ...a) => { if (m === 'Emulation.setFocusEmulationEnabled') await new Promise(r => { g.release = r; }); return send(m, ...a); }; return c; };
+  const att = await attachLive(ctx, { live, fallbackShots: false });
+  try {
+    g.stall = true; await ctx.newPage(); await until(() => g.release, 8000, 'setup stalled in the focus command');
+    const done = att.detach(); await until(() => g.detaches > 0, 3000, 'detach started'); g.release(); // the focus command settles while the detach is pending
+    await done; assert.ok(g.settled, 'att.detach() resolved before the session detach settled');
+    await sleep(1000); assert.equal(g.detaches, 1, 'the setup session is detached exactly once'); assert.deepEqual(bad, []);
+  } finally { process.off('unhandledRejection', h); await att.detach(); await ctx.close(); await live.close(); }
+});
+
 test('blocked: page already on a blocked URL before attach', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
