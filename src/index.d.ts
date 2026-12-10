@@ -55,6 +55,8 @@ export interface LiveServer {
   readonly closed: boolean;
   readonly stats: { framesSent: number; framesSkipped: number; rejected: number; accepted: number; viewersDropped: number; logLinesDropped: number };
   viewers(): number;
+  /** Calls fn(true) when the first viewer opens and fn(false) when the last one leaves (attachLive pauses the screencast then); returns the unsubscribe. */
+  onViewers(fn: (watched: boolean) => void): () => void;
   waitViewer(ms: number): Promise<boolean>;
   listen(): Promise<number>;
   newTabId(): string;

@@ -80,6 +80,9 @@ tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints 
 after 10 minutes with no runs and no viewers. It applies the same `Origin` and `Host` checks as a live server, and a
 viewer only sees runs that list its origin.
 
+A run captures frames only while a dashboard watches it: with no viewer the screencast pauses (events, tab changes and
+the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.
+
 ### Taking control of a tab (`--interactive`)
 
 Some pages need a person: a "prove you are human" check, a consent wall, a form only you can fill. With
