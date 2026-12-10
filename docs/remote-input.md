@@ -32,7 +32,7 @@ Input lets anyone who can send it drive the browser with the script's cookies. I
 twice.
 
 1. **Opt-in**: `--interactive` (CLI), `E2EBOT_INTERACTIVE=1`, `interactive: true` (`liveView`, `createLive`,
-   Playwright Test `use.e2eBot`). Without it the server ignores every message (as before) and `maxPayload` stays 1 KiB.
+   Playwright Test `use.e2ebot`). Without it the server ignores every message (as before) and `maxPayload` stays 1 KiB.
 2. **Single-use claim, then a session token.** With `interactive`, `createLive` makes a random claim (128 bits,
    base64url). `live.controlUrl` is the dashboard URL plus `#control=<runId>.<claim>`; the runner prints it and opens
    it (instead of the plain dashboard). A fragment never goes out in HTTP requests or `Referer`.

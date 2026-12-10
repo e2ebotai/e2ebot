@@ -98,14 +98,15 @@ test('home', async ({ page }) => {
 ```
 
 Or merge it into your own fixtures: `import { fixtures } from 'e2ebot/test'; const test = base.extend(fixtures);`
-(in TypeScript: `base.extend<{}, E2EBotWorkerFixtures>(fixtures)`).
+(in TypeScript: `base.extend<{}, E2ebotWorkerFixtures>(fixtures)`).
 
 Options go in `playwright.config`:
 
 ```js
-use: { e2eBot: { block: ['https://login.example.com/'], values: false } }
+use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 ```
 
+- The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
 - Off when `CI` is set, unless `E2EBOT=1`. `E2EBOT=0` turns it off everywhere.
 - One dashboard watches one worker: only the first parallel worker streams. Run with `--workers=1` to watch every test.

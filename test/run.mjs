@@ -1209,10 +1209,10 @@ test('launchPersistentChromium: two processes racing for one new profile: exactl
 test('fixture: worker 0 streams, other workers warn; disabled with E2EBOT=0', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
   try {
-    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2eBot: { port: 0, open: false } } };`);
+    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { port: 0, open: false } } };`);
     const spec = i => `import { test, expect } from 'e2ebot/test';
-test('t${i}', async ({ page, e2eBotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); await page.waitForTimeout(300);
-  console.log('W' + test.info().parallelIndex + '=' + (e2eBotLive ? 'live:' + e2eBotLive.live.port : 'off')); expect(1).toBe(1); });`;
+test('t${i}', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); await page.waitForTimeout(300);
+  console.log('W' + test.info().parallelIndex + '=' + (e2ebotLive ? 'live:' + e2ebotLive.live.port : 'off')); expect(1).toBe(1); });`;
     for (const i of [1, 2]) fs.writeFileSync(path.join(dir, `t${i}.spec.mjs`), spec(i));
     const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
     const run = (workers, env = {}) => exec([pw, 'test', '-c', dir, `--workers=${workers}`, '--fully-parallel'], { cwd: dir, env: { CI: '', ...env } });
@@ -1222,6 +1222,30 @@ test('t${i}', async ({ page, e2eBotLive }) => { await page.goto(${JSON.stringify
     r = await run(1, { E2EBOT: '0' }); assert.equal(r.status, 0); assert.match(r.stdout, /W0=off/);
     r = await run(1, { CI: '1' }); assert.match(r.stdout, /W0=off/);
     r = await run(1, { CI: '1', E2EBOT: '1' }); assert.match(r.stdout, /W0=live/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('fixture: legacy e2eBot option still honored (block rules kept, warning once); both set combine rules', async () => {
+  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
+  try {
+    const spec = `import { test, expect } from 'e2ebot/test';
+test('t', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')});
+  console.log('BLOCK=' + JSON.stringify(e2ebotLive ? e2ebotLive.options.block : null)); expect(1).toBe(1); });
+test('t2', async ({ e2eBotLive }) => { console.log('ALIAS=' + (e2eBotLive ? 'live' : 'off')); });`;
+    fs.writeFileSync(path.join(dir, 't.spec.mjs'), spec);
+    const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
+    const run = use => { fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: ${use} };`);
+      return exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '' } }); };
+    let r = await run(`{ e2eBot: { port: 0, open: false, block: ['/legacy'] } }`);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/legacy"\]/);
+    assert.equal((r.stderr.match(/e2eBot option is deprecated; use e2ebot/g) || []).length, 1, r.stderr);
+    assert.match(r.stdout, /ALIAS=live/);
+    r = await run(`{ e2eBot: { port: 0, open: false, block: ['/legacy'] }, e2ebot: { block: ['/new'], open: false } }`);
+    assert.match(r.stdout, /BLOCK=\["\/legacy","\/new"\]/, r.stdout + r.stderr);
+    r = await run(`{ e2eBot: { enabled: false }, e2ebot: { port: 0, open: false } }`);
+    assert.match(r.stdout, /BLOCK=null/, r.stdout);
+    r = await run(`{ e2ebot: { port: 0, open: false, block: ['/new'] } }`);
+    assert.doesNotMatch(r.stderr, /deprecated/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
