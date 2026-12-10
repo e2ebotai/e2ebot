@@ -16,6 +16,12 @@ pop.onclick=()=>window.open('/test/a?popup=1');spa.onclick=()=>history.pushState
   '/test/b': page('<h1>Test B</h1>', `<script>console.log('hello from b');setTimeout(()=>{throw new Error('boom b')},1000);fetch('/test/missing')</script>`),
   '/test/csp': page('<h1>CSP</h1>', '<script src="/test/csp.js"></script>'),
   '/test/clock': page('<div id=c style="font:700 90px monospace"></div>', '<script>setInterval(()=>c.textContent=Date.now()%100000,100)</script>'),
+  // A toy human check: the checkbox only counts a trusted click after real mouse movement (a script's click fails).
+  '/test/human': page(`<h1>Sign up</h1><form id=f><p><label>Name <input id=name required></label></p>
+<p><label><input type=checkbox id=human> I am human</label></p><p><button id=go>Send</button></p></form><p id=res></p>`,
+  `<script>let moves=0;addEventListener('mousemove',e=>{if(e.isTrusted)moves++});
+human.addEventListener('click',e=>{if(!e.isTrusted||moves<5){e.preventDefault();res.textContent='Bot detected: '+(e.isTrusted?'no mouse movement':'untrusted click')}else res.textContent=''});
+f.onsubmit=e=>{e.preventDefault();if(!human.checked){res.textContent='Check the box first';return}res.textContent='';const b=document.createElement('b');b.id='ok';b.textContent='Welcome, '+document.getElementById('name').value+'!';res.append(b);document.title='Welcome'}</script>`),
   '/test/login': page('<h1>Login</h1><input id=u type=text placeholder=user><input id=p type=password>'),
 };
 const CSPJS = `fetch('http://127.0.0.1:9998/x').then(()=>console.log('fetch ok')).catch(e=>console.log('fetch blocked',e.message));`;
@@ -38,10 +44,10 @@ export function stop() {
   return new Promise(r => { if (!server?.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
 }
 
-export async function scenario(ctx, { durationMs = 60000 } = {}) {
+export async function scenario(ctx, { durationMs = 60000, interactive = false, firstPage, log = console.log } = {}) {
   if (!base) throw new Error('demo: start() first');
   const t0 = Date.now();
-  const p1 = await ctx.newPage(); await p1.goto(base + '/test/a');
+  const p1 = firstPage || await ctx.newPage(); await p1.goto(base + '/test/a');
   for (let i = 0; i < 2; i++) await (await ctx.newPage()).goto(base + '/test/clock');
   const login = await ctx.newPage(); await login.goto(base + '/test/login'); await login.fill('#u', 'demo-user');
   await p1.bringToFront(); await sleep(1500);
@@ -53,4 +59,12 @@ export async function scenario(ctx, { durationMs = 60000 } = {}) {
   const p2 = await ctx.newPage(); await p2.goto(base + '/test/csp'); await sleep(3000);
   await p1.bringToFront(); await p1.click('#lnk'); await p1.waitForURL('**/test/b'); await sleep(5000);
   await sleep(Math.max(0, durationMs - (Date.now() - t0)));
+  if (!interactive) return;
+  // The bot tries the human check itself (and fails), then waits up to 5 minutes for a person to pass it.
+  const h = await ctx.newPage(); await h.goto(base + '/test/human');
+  await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go');
+  log('[e2e.bot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
+  const ok = await h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false);
+  log('[e2e.bot] demo: human check ' + (ok ? 'passed' : 'not passed'));
+  if (ok) await sleep(5000); // leave the welcome page on screen for a moment
 }

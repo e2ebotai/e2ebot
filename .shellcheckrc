@@ -1,0 +1,2 @@
+# Repo-wide ShellCheck exceptions (inline "shellcheck disable" is banned by scripts/check.sh).
+# None needed yet: add `disable=SCxxxx` here with a reason.

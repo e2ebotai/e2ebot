@@ -21,7 +21,7 @@ const normUrl = u => { try { const x = new URL(u); x.username = ''; x.password =
 // Header text for a blocked URL: the origin plus what the matching rule itself says (never a path, query or
 // fragment taken from the page), and "…" when the URL goes on past it.
 const more = x => x.pathname !== '/' || !!x.search || !!x.hash;
-const originView = (x, n) => x.origin + (more(x) ? '/…' : '');
+const originView = x => x.origin + (more(x) ? '/…' : '');
 // An http(s) URL, or the creator's URL of a blob: URL; null otherwise.
 const httpUrl = u => {
   let x; try { x = new URL(u); if (x.protocol === 'blob:') x = new URL(x.pathname); } catch { return null; }
@@ -106,7 +106,7 @@ export function cleanUrl(u, fullUrls = false) {
 const EVT_KEYS = ['type', 'docId', 'seq', 'ts', 'readyState', 'top', 'late', 'tag', 'id', 'text', 'masked', 'value', 'message', 'src', 'line', 'reason', 'to', 'state', 'u', 'status', 'error'];
 // URL fields are kept whole so block rules see the complete URL; they are shortened only after cleaning. An event
 // with a URL too long to inspect is dropped.
-export const URL_KEYS = ['u', 'src', 'to'];
+const URL_KEYS = ['u', 'src', 'to'];
 const MAX_URL = 16384;
 function sanitize(evt) {
   const o = {};
@@ -165,7 +165,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   st.handler = RESERVED; // taken synchronously: a concurrent attachLive() on this context fails instead of racing
   try { await st.ready; } catch (e) { st.handler = null; contexts.delete(ctx); throw e; }
 
-  const chromium = (() => { try { return ctx.browser()?.browserType().name() === 'chromium'; } catch { return true; } })();
+  // A persistent context has no browser(): assume Chromium (the only one launchPersistentChromium starts).
+  const chromium = (() => { try { const b = ctx.browser(); return b ? b.browserType().name() === 'chromium' : true; } catch { return true; } })();
+  const win = live.newWinId?.(); // one window per context: its tabs share it
   if (!chromium) log('frames need Chromium (CDP screencast): this context streams events only');
   const pages = new Map(); // page -> rec
   let detached = false, detaching = null;
@@ -176,7 +178,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, dpr: 1, blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
+      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
@@ -244,7 +246,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // On timeout they resolve null (not reject): the isolated world stays valid and is reused.
   const probeJs = result => `new Promise(r => { let a; const t = setTimeout(() => { cancelAnimationFrame(a); r(null); }, 5000);
     a = requestAnimationFrame(() => { a = requestAnimationFrame(() => { clearTimeout(t); r(${result}); }); }); })`;
-  const PAINTED = probeJs('[devicePixelRatio, Date.now()]');
+  const PAINTED = probeJs('Date.now()');
   const RAF2 = probeJs('true'); // iframes: no clock read
   // Main-frame evaluation in an isolated world: page scripts and page.clock (fake Date and rAF) cannot touch it.
   // One world per document (loaderId), reused across retries.
@@ -285,9 +287,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           const p = await Promise.race([probe(rec, cdp, () => isolated(rec, cdp, PAINTED)).catch(dead), sleep(3000).then(() => null)]);
           if (rec.castDead) return;
           // No confirmed paint of this document (navigating, hidden, slow): try again, never start blind.
-          if (!Array.isArray(p) || rec.page.url() !== url) { await sleep(i < 40 ? 200 : 2000); continue; }
-          rec.dpr = Number(p[0]) || 1;
-          const skew = (Number(p[1]) || Date.now()) - Date.now(); // browser clock (the screencast's) minus ours
+          if (typeof p !== 'number' || rec.page.url() !== url) { await sleep(i < 40 ? 200 : 2000); continue; }
+          const skew = (p || Date.now()) - Date.now(); // browser clock (the screencast's) minus ours
           // Iframes paint on their own: a visible one the block touched (it left a blocked page) must paint too.
           const kids = [...rec.dirty].filter(f => f !== rec.page.mainFrame() && !f.isDetached());
           const ok = await Promise.all(kids.map(async f => !(await shown(f))
@@ -297,7 +298,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         }
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
-        try { await cdp.send('Page.startScreencast', SCREENCAST); } catch (e) {
+        try { await cdp.send('Page.startScreencast', rec.castOpts || SCREENCAST); } catch (e) {
           if (dead(e), rec.castDead) return;
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
           await sleep(200); continue;
@@ -308,6 +309,30 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     } finally { rec.casting = false; }
   }
 
+  // Restarts the screencast with the current rec.castOpts (sharper while a person controls the tab, default again after).
+  // Same guards as cast(): nothing while blocked, hidden, detached or closed; waits for a start in progress.
+  // `only` (the fallback): give up if the session or the block epoch changed before the restart.
+  async function recast(rec, only) {
+    if (rec.recasting) { rec.recastAgain = true; return; }
+    rec.recasting = true;
+    try {
+      do {
+        rec.recastAgain = false;
+        for (let i = 0; rec.casting && i < 100; i++) await sleep(50);
+        const stale = () => only && (rec.cdp !== only.cdp || rec.epoch !== only.gen || rec.liveGen !== only.gen);
+        // A fallback pass whose session changed gives up, unless a newer size request is pending: that one runs as a plain recast.
+        let cdp = rec.cdp; if (!cdp || !visible(rec)) return; // a later unblock starts it with the options then current
+        if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
+        await cdp.send('Page.stopScreencast').catch(() => {});
+        if (!visible(rec) || rec.cdp !== cdp) return;
+        if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
+        await cast(rec);
+        only = null; // any later pass is a pending size request, never a fallback pass
+      } while (rec.recastAgain);
+    } finally { rec.recasting = false; }
+  }
+  const SHARP_QUALITY = 85;
+
   const emitNode = (rec, type, d = {}) => {
     if (detached || rec.closed || rec.blocked) return;
     if (d.url !== undefined) { if (isBlocked(d.url)) return; d.url = clean(d.url); }
@@ -316,7 +341,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
 
   const handler = (src, raw) => {
     if (detached || !src?.page || typeof raw !== 'object' || !raw) return;
-    const rec = tabOf(src.page); if (!rec || rec.closed) return;
+    const rec = tabOf(src.page); if (!rec || rec.closed || !rec.opened) return;
     const evt = sanitize(raw); if (!evt) return;
     if (evt.type === 'doc-start' && evt.top) rec.topDocs++;
     let frameUrl; try { frameUrl = src.frame.url(); } catch { return; } // unknown frame URL: cannot check blocks, drop it
@@ -334,7 +359,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
 
   async function attach(rec) {
     const { page, tabId } = rec;
+    // The tab's record on the server comes first: nothing of this tab is announced before it knows its window and opener.
+    let opener = null; try { const op = await page.opener(); if (op) opener = tabOf(op)?.tabId ?? null; } catch {}
+    live.open?.(tabId, { win, opener }); rec.opened = true;
+    if (detached || rec.closed) return;
     const on = (ev, fn) => { page.on(ev, fn); rec.offs.push(() => page.off(ev, fn)); };
+    if (live.onInput) rec.offs.push(live.onInput(tabId, ev => input(rec, ev)));
     const later = (ms, fn) => { if (detached || rec.closed) return; const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); t.unref?.(); rec.timers.add(t); };
     // Re-install the tap if the new top document sent no doc-start within 50 ms (same-origin window.open reuses the
     // Window).
@@ -408,14 +438,17 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
           if (rec.liveGen !== rec.epoch) return; // from before the last block/unblock
           const ts = fm.metadata?.timestamp; if (rec.since && !(typeof ts === 'number' && ts * 1000 >= rec.since)) return; // painted before (or unknown)
-          rec.lastAny = Date.now(); if (rec.lastAny - last < 100) return; last = rec.lastAny;
-          send(rec, fm.data, rec.epoch);
+          rec.lastAny = Date.now(); if (rec.lastAny - last < (rec.castOpts ? 33 : 100)) return; /* 10 fps; ~30 while a person controls the tab with a size */ last = rec.lastAny;
+          // Geometry for remote input: the frame shows the whole viewport (deviceWidth × deviceHeight CSS px) only
+          // without a top offset or pinch zoom; otherwise input on it is dropped.
+          const md = fm.metadata || {};
+          const view = !md.offsetTop && (md.pageScaleFactor ?? 1) === 1 && md.deviceWidth > 0 && md.deviceHeight > 0 ? { w: md.deviceWidth, h: md.deviceHeight } : null;
+          send(rec, fm.data, rec.epoch, view);
         });
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
           await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
         }
-        rec.dpr = Number(await isolated(rec, cdp, 'devicePixelRatio').catch(() => 1)) || 1;
         if (detached || rec.closed) { await cdp.detach().catch(() => {}); return; } // disposed meanwhile
         rec.cdp = cdp; // published only now: cast() and the fallback use it
         // Returns at once if blocked (the unblock starts it); a slow paint confirmation goes on in the background.
@@ -430,33 +463,89 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       }
     }
     if (!rec.cdp || !fallbackShots || detached || rec.closed) return;
-    // Static pages emit no screencast frames: after 1 s without one, capture a viewport screenshot scaled like the
-    // screencast (at most 2 per second, never more than one in flight).
+    // Static pages emit no screencast frames: after 1 s without one, restart the screencast (through recast(), which
+    // sends the current picture at once, scaled by the compositor, with the current options and its own geometry; its
+    // guards keep it from racing a block, an unblock's cast() or a restart for control). At most 2 per second, never
+    // more than one in flight. A scaled Page.captureScreenshot would do instead, but it emulates other device
+    // metrics while it shoots: the page sees devicePixelRatio change, and a visible window (--cdp) flickers.
     rec.lastAny = rec.lastAny || Date.now();
     rec.iv = setInterval(() => {
       if (page.isClosed() || detached || rec.closed) return void clearInterval(rec.iv);
       const cdp = rec.cdp;
-      if (!cdp || rec.shooting || rec.liveGen !== rec.epoch || Date.now() - rec.lastAny < 1000) return;
-      rec.lastAny = Date.now() - 500; rec.shooting = true; const g = rec.epoch;
-      (async () => {
-        const m = await cdp.send('Page.getLayoutMetrics');
-        const v = m.cssVisualViewport || m.visualViewport;
-        // The output is clip × scale × devicePixelRatio pixels: keep it within the screencast's size (rec.dpr is read
-        // in an isolated world, where a page script cannot fake it).
-        const dpr = rec.dpr;
-        const scale = Math.min(1 / dpr, SCREENCAST.maxWidth / (v.clientWidth * dpr), SCREENCAST.maxHeight / (v.clientHeight * dpr));
-        const r = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST.quality, clip: { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale } });
-        send(rec, r.data, g);
-      })().catch(() => {}).finally(() => { rec.shooting = false; });
+      if (!cdp || rec.shooting || rec.casting || rec.recasting || rec.liveGen !== rec.epoch || Date.now() - rec.lastAny < 1000) return;
+      rec.lastAny = Date.now() - 500; rec.shooting = true;
+      recast(rec, { cdp, gen: rec.epoch }).catch(() => {}).finally(() => { rec.shooting = false; });
     }, 250);
   }
 
   // Frames are dropped when captured under an older epoch, or while the tab or any of its frames is blocked or has a
   // blocked navigation in flight.
-  function send(rec, b64, g) {
+  function send(rec, b64, g, view) {
     if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch) return;
     if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
-    live.frame(rec.tabId, Buffer.from(b64, 'base64'));
+    live.frame(rec.tabId, Buffer.from(b64, 'base64'), view ? { epoch: g, w: view.w, h: view.h } : null);
+  }
+
+  // Remote input from the dashboard (interactive mode; live-server.mjs validated it and checked control). Dispatched
+  // with Playwright's page.mouse/page.keyboard: trusted events through the browser's input pipeline (cross-origin
+  // iframes included), the keyboard layout (keyCode, text, Enter), and mouse/modifier state shared with the script.
+  // Fails closed: nothing reaches a tab that is closed, blocked (or has a blocked frame or navigation in flight), or
+  // whose frame was captured under an older block epoch.
+  async function input(rec, ev) {
+    const { page } = rec; const held = rec.held ||= { buttons: new Set(), keys: new Set(), gen: 0 };
+    if (ev.kind === 'release') { // buttons and keys still down go up, even on a page that is now blocked
+      held.gen++; // an input still being dispatched (timed out in the queue) stops before its next step
+      if (rec.castOpts) { rec.castOpts = null; recast(rec).catch(() => {}); } // end of control: default picture again (now, before any await: a slow release must not clear a newer owner's view)
+      const buttons = [...held.buttons], keys = [...held.keys].reverse(); held.buttons.clear(); held.keys.clear();
+      for (const b of buttons) await page.mouse.up({ button: b }).catch(() => {});
+      for (const k of keys) await page.keyboard.up(k).catch(() => {});
+      return;
+    }
+    // Picture size only (never reaches the page): kept even before the first paint or while blocked, so the next
+    // cast() uses it; a restart now only when the tab is shown live.
+    if (ev.kind === 'view') {
+      if (detached || rec.closed || page.isClosed()) return;
+      const o = { format: 'jpeg', quality: SHARP_QUALITY, maxWidth: ev.w, maxHeight: ev.h }, c = rec.castOpts;
+      if (c && c.maxWidth === o.maxWidth && c.maxHeight === o.maxHeight) return;
+      rec.castOpts = o; recast(rec).catch(() => {}); // not awaited: the queue must not wait for the restart
+      return;
+    }
+    // Checked again before every step that reaches the page: a block, a navigation or a release can land while an
+    // earlier step is awaited. Every input needs the page shown live (keys and text too: never typed blind).
+    const gen = held.gen;
+    const ok = () => {
+      if (detached || rec.closed || page.isClosed() || held.gen !== gen) return false;
+      if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return false; }
+      if (rec.liveGen !== rec.epoch) return false;
+      return !ev.view || ev.view.epoch === rec.epoch; // pointer input: its frame is of the current document epoch
+    };
+    if (!ok()) return;
+    let x, y;
+    if (ev.kind === 'mouse' || ev.kind === 'wheel') {
+      const v = ev.view; if (!v) return;
+      x = Math.min(ev.x * v.w, v.w - 1); y = Math.min(ev.y * v.h, v.h - 1);
+    }
+    switch (ev.kind) {
+      case 'reload': await page.reload({ waitUntil: 'commit' }).catch(() => {}); return;
+      case 'mouse':
+        if (ev.action === 'up' && !held.buttons.has(ev.button)) return; // its down was dropped
+        await page.mouse.move(x, y);
+        if (ev.action === 'move' || !ok()) return;
+        if (ev.action === 'down') { held.buttons.add(ev.button); await page.mouse.down({ button: ev.button, clickCount: ev.clicks }); }
+        else { held.buttons.delete(ev.button); await page.mouse.up({ button: ev.button, clickCount: ev.clicks }); }
+        return;
+      case 'wheel': await page.mouse.move(x, y); if (ok()) await page.mouse.wheel(ev.dx, ev.dy); return;
+      case 'text': await page.keyboard.insertText(ev.text); return;
+      case 'key':
+        if (ev.action === 'up') { if (held.keys.delete(ev.key)) await page.keyboard.up(ev.key); return; }
+        // Held before the await: Playwright marks it pressed at once, so a release must find it even if this times out.
+        held.keys.add(ev.key);
+        try { await page.keyboard.down(ev.key); } catch (e) {
+          held.keys.delete(ev.key);
+          // A character outside Playwright's US layout (ç, é, €...): typed as text, like keyboard.type() does.
+          if (/Unknown key/.test(String(e?.message)) && [...ev.key].length === 1 && ok()) await page.keyboard.insertText(ev.key);
+        }
+    }
   }
 
   function dispose(rec) {

@@ -62,11 +62,24 @@
     }
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2"
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "20.19.43",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "jscpd": "5.4.3",
+    "knip": "6.55.0",
+    "typescript": "7.0.2"
   },
   "scripts": {
     "demo": "node bin/e2e.bot.mjs demo",
-    "test": "node test/run.mjs",
-    "deploy:site": "scripts/deploy-site.sh"
+    "test": "node --test-force-exit test/run.mjs",
+    "e2e": "node test/e2e.mjs",
+    "deploy:site": "scripts/deploy-site.sh",
+    "lint": "eslint . --max-warnings 0",
+    "typecheck": "tsc -p .",
+    "cpd": "jscpd --fail-on-empty bin src test demo site",
+    "knip": "knip",
+    "check": "scripts/check.sh"
   }
 }

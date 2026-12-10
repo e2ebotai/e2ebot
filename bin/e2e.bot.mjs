@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { liveView, launchChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
+import { liveView, launchChromium, launchPersistentChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2e.bot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -24,6 +24,11 @@ Options:
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2E_BOT_VALUES=1
   --full-urls        Show query strings and URL fragments.               Env: E2E_BOT_FULL_URLS=1
+  --interactive      Let the dashboard opened with the printed control link click, scroll and type into the
+                     tabs (to fill forms or pass a human check). Blocked tabs stay out of reach.
+                                                                         Env: E2E_BOT_INTERACTIVE=1
+  --profile <dir>    Keep cookies and logins in this folder between runs (headless persistent Chromium profile).
+                     Use a dedicated folder, never your everyday Chrome profile.   Env: E2E_BOT_PROFILE
   -v, --version
   -h, --help
 
@@ -50,9 +55,11 @@ function parse(argv) {
     };
     if (k === '--block') { const r = splitList(val()); if (!r.length) fail('--block needs at least one rule'); o.block.push(...r); }
     else if (k === '--port') { try { o.port = parsePort(val()); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); } }
+    else if (k === '--profile') o.profile = val();
     else if (k === '--no-open' && inline === undefined) o.open = false;
     else if (k === '--values' && inline === undefined) o.values = true;
     else if (k === '--full-urls' && inline === undefined) o.fullUrls = true;
+    else if (k === '--interactive' && inline === undefined) o.interactive = true;
     else if ((k === '-h' || k === '--help') && inline === undefined) o.help = true;
     else if ((k === '-v' || k === '--version') && inline === undefined) o.version = true;
     else fail(`unknown option ${a}`);
@@ -70,7 +77,7 @@ if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2e.bot run <script.mjs> [args...]');
 // Options here plus E2E_BOT_* (validated now, so a bad env value fails before anything starts).
-let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, block: o.block }); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
+let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2e.bot: ', '')); }
 
 let scriptUrl = null;
 if (cmd === 'run') {
@@ -103,26 +110,29 @@ process.on('SIGHUP', () => shutdown(129));
 try {
   if (cmd === 'demo') { demo = await import('../demo/demo.mjs'); await demo.start(); } // any free port
   if (closing) await closing;
-  browserStart = launchChromium({ handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }); // shutdown() closes it
+  const launchOpts = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }; // shutdown() closes it
+  // With a profile the context is the browser (closing it closes Chromium) and its blank first page is reused.
+  browserStart = opts.profile ? launchPersistentChromium(opts.profile, launchOpts) : launchChromium(launchOpts);
   browser = await browserStart;
   if (closing) await closing;
-  const context = await browser.newContext();
+  const context = opts.profile ? browser : await browser.newContext();
+  const firstPage = async () => (opts.profile && context.pages()[0]) || context.newPage();
   // liveView() adds E2E_BOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive: o.interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
 
-  if (cmd === 'demo') await demo.scenario(context);
+  if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, firstPage: opts.profile ? context.pages()[0] : undefined });
   else if (cmd === 'open') {
-    for (const url of urls) await (await context.newPage()).goto(url).catch(e => console.log('[e2e.bot] ' + url + ': ' + e.message.split('\n')[0]));
+    for (const [i, url] of urls.entries()) await (await (i === 0 ? firstPage() : context.newPage())).goto(url).catch(e => console.log('[e2e.bot] ' + url + ': ' + e.message.split('\n')[0]));
     console.log('[e2e.bot] streaming; Ctrl-C to stop');
     await new Promise(() => {});
   } else {
     const mod = await import(scriptUrl);
     if (typeof mod.default !== 'function') throw new Error(pos[0] + ' must export a default (async) function');
-    await mod.default({ context, page: await context.newPage(), live: view.live, args: o.rest });
+    await mod.default({ context, page: await firstPage(), live: view.live, args: o.rest });
   }
   await shutdown(0);
 } catch (e) {
-  if (!closing) { console.error('[e2e.bot] ' + (e?.stack || e)); await shutdown(1); }
+  if (!closing) { console.error('[e2e.bot] ' + (e?.code === 'PROFILE_IN_USE' ? e.message : e?.stack || e)); await shutdown(1); }
 }

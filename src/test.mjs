@@ -1,6 +1,6 @@
 // Playwright Test fixture. `import { test, expect } from 'e2e.bot/test'` streams every test's pages to the dashboard,
 // or merge `fixtures` into your own test: `base.extend(fixtures)` / `mergeTests(...)`.
-// Options: `use: { e2eBot: { block, port, open, values, fullUrls, origins, logFile } }` in playwright.config, plus the
+// Options: `use: { e2eBot: { block, port, open, values, fullUrls, origins, logFile, interactive } }` in playwright.config, plus the
 // E2E_BOT_* environment variables (config options win; block rules from both are combined).
 // Off when CI is set, unless E2E_BOT=1; E2E_BOT=0 turns it off everywhere.
 // One dashboard watches one worker: only the first parallel worker streams (use --workers=1 to see every test).
@@ -23,11 +23,12 @@ export const fixtures = {
     let o, live;
     try {
       o = mergeOptions(e2eBot);
-      live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile });
+      live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, interactive: !!o.interactive });
       await live.listen();
     } catch (e) { log(e.message + ': live view disabled for this worker'); await live?.close(); return use(null); }
     try {
       log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
+      if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
       if (o.open !== false) await showDashboard(live, { log, waitMs: o.waitMs });
       await use({ live, options: o });
     } finally { await live.close(); }

@@ -6,9 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
-import { createLive, attachLive, liveView, launchChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
+import { parseInput } from '../src/live-server.mjs';
+import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2E_BOT_OPEN = '0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -18,7 +19,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (fn, ms = 8000, what = 'condition') => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return; await sleep(50); } throw new Error('timeout: ' + what); };
 
 // ---- local site --------------------------------------------------------------------------------------------------
-let site, BASE;
+let site, BASE; const hits = {};
 const html = (b, s = '') => `<!doctype html><meta charset=utf-8><title>t</title><body>${b}${s}`;
 const PAGES = {
   '/ok': html('<h1>ok</h1><div id=c></div>', '<script>setInterval(()=>c.textContent=Date.now(),50)</script>'),
@@ -32,11 +33,13 @@ const PAGES = {
 <label for=lab>Access token</label><input id=lab><span id=lbl3>${'help '.repeat(120)}</span><span id=lbl4>Access token</span><input id=al2 aria-labelledby="lbl3 lbl4"><span id=lbl2>One-time code</span><input id=al aria-labelledby=lbl2>`),
   '/titled': '<!doctype html><title>t</title><script>document.title = "Go " + location.origin + "/next?sid=t-SECRET-8 or " + location.origin + "/secret-login/x or about:blank?sid=t-SECRET-9 (" + location.origin + "/secret-login). blob:" + location.origin + "/secret-login/z"</script>',
   '/login-host': html('<h1>login host</h1><iframe id=f src="/login"></iframe>'),
+  '/input': html(`<form id=f onsubmit="event.preventDefault();document.title='submitted:'+t.value"><input id=t style="position:absolute;left:20px;top:20px;width:300px;height:40px">
+<input type=checkbox id=cb style="position:absolute;left:400px;top:300px;width:40px;height:40px"></form>`, `<script>cb.addEventListener('click',e=>{window.trusted=e.isTrusted})</script>`),
   '/static': html('<h1 style="font-size:80px">static</h1>'),
 };
 before(async () => {
   site = http.createServer((q, r) => {
-    const u = q.url.split('?')[0];
+    const u = q.url.split('?')[0]; hits[u] = (hits[u] || 0) + 1;
     if (u === '/redirect') return r.writeHead(302, { location: '/login' }).end();
     if (u === '/nocontent') return r.writeHead(204).end();
     if (u === '/sso-redirect') return r.writeHead(302, { location: '/slow-ok' }).end();
@@ -54,9 +57,13 @@ after(() => site.close());
 // ---- viewer ------------------------------------------------------------------------------------------------------
 function viewer(port, origin = ORIGIN) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin });
-  const v = { ws, msgs: [], frames: new Map(), last: new Map(), closeCode: null, status: null };
+  const v = { ws, msgs: [], frames: new Map(), last: new Map(), seq: new Map(), closeCode: null, status: null };
   ws.on('message', (d, bin) => {
-    if (bin) { const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); v.frames.set(id, (v.frames.get(id) || 0) + 1); v.last.set(id, d.subarray(3 + n)); }
+    if (bin) {
+      const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); const x = d[0] === 2 ? 4 : 0;
+      if (x) v.seq.set(id, d.readUInt32BE(3 + n));
+      v.frames.set(id, (v.frames.get(id) || 0) + 1); v.last.set(id, d.subarray(3 + n + x));
+    }
     else v.msgs.push(JSON.parse(d.toString()));
   });
   ws.on('close', c => { v.closeCode = c; });
@@ -70,6 +77,7 @@ function viewer(port, origin = ORIGIN) {
 
 // Width and height from a JPEG's SOF marker.
 function jpegSize(b) {
+  if (!b) return null; // no frame yet
   for (let i = 2; i + 9 < b.length;) {
     if (b[i] !== 0xff) return null;
     const m = b[i + 1];
@@ -83,10 +91,10 @@ let browser;
 before(async () => { browser = await launchChromium(); });
 after(async () => { await browser?.close(); });
 
-async function setup(opts = {}) {
-  const live = createLive({ port: 0 }); await live.listen();
+async function setup(opts = {}, liveOpts = {}, ctxOpts = {}) {
+  const live = createLive({ port: 0, ...liveOpts }); await live.listen();
   const v = viewer(live.port); await v.open();
-  const ctx = await browser.newContext();
+  const ctx = await browser.newContext(ctxOpts);
   const att = await attachLive(ctx, { live, ...opts });
   const s = { live, v, ctx, att, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
   unclosed.add(s); return s;
@@ -205,6 +213,310 @@ test('live server: JSONL log written once per message, mode 600', async () => {
   assert.equal(fs.readFileSync(target, 'utf8'), ''); fs.unlinkSync(link); fs.unlinkSync(target);
 });
 
+// ---- remote input ------------------------------------------------------------------------------------------------
+const claimOf = live => decodeURIComponent(new URL(live.controlUrl).hash.slice('#control='.length)).split('.').pop();
+const sendj = (v, o) => v.ws.send(JSON.stringify(o));
+const lastOf = (v, type, f = () => true) => [...v.msgs].reverse().find(m => m.type === type && f(m));
+const setupInteractive = (opts = {}, ctxOpts = {}) => setup(opts, { interactive: true }, { viewport: { width: 800, height: 600 }, ...ctxOpts });
+// A second socket of the same dashboard session as s.v (it holds the claim but is not the owner).
+async function joinControl(s) {
+  const other = viewer(s.live.port); await other.open();
+  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  return other;
+}
+// Claims control on viewer v, takes the page's tab and waits for a frame of it; returns its tab id.
+async function control(s, page, v = s.v) {
+  const id = s.att.tabIdOf(page);
+  if (!lastOf(v, 'control', m => m.on)) { sendj(v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(v, 'control'), 3000, 'control'); }
+  sendj(v, { type: 'take', tabId: id }); await until(() => lastOf(v, 'owner', m => m.tabId === id), 3000, 'owner');
+  await until(() => v.seq.has(id), 8000, 'frame with seq');
+  return id;
+}
+const click = (v, id, x, y, seq = v.seq.get(id)) => {
+  for (const action of ['move', 'down', 'up']) sendj(v, { type: 'mouse', tabId: id, action, button: action === 'move' ? 'none' : 'left', clicks: 1, x: x / 800, y: y / 600, seq });
+};
+
+test('remote input: off by default (messages ignored, no control link, frames unchanged)', async () => {
+  const s = await setup();
+  assert.equal(s.live.controlUrl, null);
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
+  await until(() => s.v.frames.get(id) > 0, 8000, 'frame');
+  assert.equal(s.v.seq.size, 0, 'type 1 frames (no seq)');
+  sendj(s.v, { type: 'hello', control: 'x' }); sendj(s.v, { type: 'take', tabId: id }); click(s.v, id, 420, 320, 1);
+  await sleep(500);
+  assert.ok(!lastOf(s.v, 'control') && !lastOf(s.v, 'owner'));
+  assert.equal(await p.locator('#cb').isChecked(), false);
+  assert.equal(s.v.ws.readyState, 1);
+  await s.done();
+});
+
+test('remote input: claim is single use; a wrong token stays read-only, a second hello closes; junk never crashes', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
+  // Wrong token (another length too: the compare must not throw).
+  const bad = viewer(s.live.port); await bad.open();
+  sendj(bad, { type: 'hello', control: 'short' }); await until(() => lastOf(bad, 'control'), 3000, 'refusal');
+  assert.equal(lastOf(bad, 'control').on, false); assert.equal(bad.ws.readyState, 1, 'still watching');
+  sendj(bad, { type: 'take', tabId: id }); await sleep(200); assert.ok(!lastOf(bad, 'owner'), 'no control without a token');
+  sendj(bad, { type: 'hello', control: claimOf(s.live) }); await until(() => bad.closeCode !== null, 3000, 'closed');
+  assert.equal(bad.closeCode, 1008);
+  // Junk: binary and oversized before hello close the socket; bad JSON and bad shapes are dropped. The runner lives.
+  for (const [junk, closes] of [[Buffer.from([1, 2, 3]), true], ['x'.repeat(2000), true], ['{', true], ['[]', false], ['null', false], ['{"type":"mouse","tabId":"' + id + '","x":2}', false]]) {
+    const j = viewer(s.live.port); await j.open(); j.ws.send(junk); await sleep(150);
+    assert.equal(j.ws.readyState !== 1, closes, 'junk ' + String(junk).slice(0, 20)); j.ws.close();
+  }
+  const n0 = s.v.frames.get(id) || 0; await p.evaluate(() => { document.body.append('more'); });
+  await until(() => (s.v.frames.get(id) || 0) > n0, 5000, 'still streaming after junk');
+  // The claim works once, and gives a session token that works on other sockets.
+  sendj(s.v, { type: 'hello', control: claimOf(s.live) });
+  await until(() => lastOf(s.v, 'control'), 3000, 'control');
+  const ok = lastOf(s.v, 'control'); assert.equal(ok.on, true); assert.ok(typeof ok.session === 'string' && ok.session.length >= 20);
+  assert.match(s.live.controlUrl, /#control=run-[^.]+\.used$/, 'claim spent');
+  const again = viewer(s.live.port); await again.open();
+  sendj(again, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(again, 'control'), 3000);
+  assert.equal(lastOf(again, 'control').on, false, 'spent claim refused');
+  const sess = viewer(s.live.port); await sess.open();
+  sendj(sess, { type: 'hello', control: ok.session }); await until(() => lastOf(sess, 'control'), 3000);
+  assert.equal(lastOf(sess, 'control').on, true);
+  assert.ok(!JSON.stringify(s.v.msgs.filter(m => m.type === 'event')).includes(ok.session), 'token never in events');
+  for (const x of [bad, again, sess]) x.ws.close();
+  await s.done();
+});
+
+test('remote input: trusted click, key presses, Enter submits, composed text', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  click(s.v, id, 420, 320);
+  await until(() => p.locator('#cb').isChecked(), 3000, 'checkbox checked');
+  assert.equal(await p.evaluate(() => window.trusted), true, 'isTrusted');
+  click(s.v, id, 170, 40);
+  for (const [action, key] of [['down', 'h'], ['up', 'h'], ['down', 'Shift'], ['down', 'I'], ['up', 'I'], ['up', 'Shift']]) sendj(s.v, { type: 'key', tabId: id, action, key });
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'ç' }); // outside the US layout: typed as text
+  sendj(s.v, { type: 'text', tabId: id, text: 'é!' });
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Enter' }); sendj(s.v, { type: 'key', tabId: id, action: 'up', key: 'Enter' });
+  await until(async () => (await p.title()) === 'submitted:hIçé!', 3000, 'submitted: ' + await p.title().catch(() => ''));
+  await p.evaluate(() => { document.body.style.height = '3000px'; });
+  sendj(s.v, { type: 'wheel', tabId: id, x: 0.5, y: 0.5, dx: 0, dy: 400, seq: s.v.seq.get(id) });
+  await until(() => p.evaluate(() => scrollY > 0), 3000, 'wheel scrolled');
+  const evs = s.v.eventsOf(id).filter(e => e.type === 'node:input');
+  assert.ok(evs.some(e => e.kind === 'click') && evs.some(e => e.kind === 'text'));
+  assert.ok(!JSON.stringify(evs).includes('é!'), 'typed text never in events');
+  await s.done();
+});
+
+test('remote input: parseInput drops every malformed message', () => {
+  const ok = { type: 'mouse', tabId: 't', action: 'down', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq: 3 };
+  assert.ok(parseInput(ok));
+  for (const bad of [null, [], 'x', { ...ok, tabId: '' }, { ...ok, tabId: 'x'.repeat(65) }, { ...ok, x: 1.01 }, { ...ok, y: -0.1 }, { ...ok, x: NaN },
+    { ...ok, seq: 1.5 }, { ...ok, seq: -1 }, { ...ok, seq: undefined }, { ...ok, clicks: 4 }, { ...ok, action: 'up', clicks: { a: 1 } }, { ...ok, action: 'up', clicks: 1e9 },
+    { ...ok, button: 'none' }, { ...ok, action: 'drag' }, { type: 'key', tabId: 't', action: 'down', key: 'x'.repeat(33) }, { type: 'key', tabId: 't', action: 'press', key: 'a' },
+    { type: 'text', tabId: 't', text: '' }, { type: 'text', tabId: 't', text: 'x'.repeat(4097) }, { type: 'wheel', tabId: 't', x: 0, y: 0, seq: 1, dx: Infinity, dy: 0 }, { type: 'eval', tabId: 't' }])
+    assert.equal(parseInput(bad), null, JSON.stringify(bad));
+  assert.deepEqual(parseInput({ type: 'mouse', tabId: 't', action: 'move', button: 'left', clicks: 9, x: 0, y: 1, seq: 0 }), { kind: 'mouse', tabId: 't', action: 'move', x: 0, y: 1, seq: 0, button: 'none', clicks: 1 });
+  assert.equal(parseInput({ type: 'wheel', tabId: 't', x: 0, y: 0, seq: 1, dx: -1e6, dy: 1e6 }).dy, 2000);
+});
+
+test('remote input: held keys go up when control ends (release, detach); only the owner socket drives the tab', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  // Another socket of the same dashboard session is not the owner: its input is dropped.
+  const other = await joinControl(s);
+  await until(() => other.seq.has(id), 5000, 'frame on other');
+  click(other, id, 420, 320); await sleep(400);
+  assert.equal(await p.locator('#cb').isChecked(), false, 'non-owner input dropped');
+  other.ws.close();
+  // Shift held, then released by giving the tab back: the script's own typing is not shifted.
+  await p.click('#t');
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(200);
+  sendj(s.v, { type: 'release', tabId: id }); await until(() => lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 3000);
+  const shifted = async () => {
+    await p.evaluate(() => { window.sh = null; addEventListener('keydown', e => { if (e.code === 'KeyZ') window.sh = e.shiftKey; }, { capture: true, once: true }); });
+    await p.keyboard.press('KeyZ'); return p.evaluate(() => window.sh);
+  };
+  await sleep(200); assert.equal(await shifted(), false, 'Shift released on release');
+  // Shift held, then the attachment goes away: released too.
+  await control(s, p);
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(200);
+  await s.att.detach(); await sleep(200);
+  assert.equal(await shifted(), false, 'Shift released on detach');
+  await s.done();
+});
+
+test('remote input: control ends when the tab closes; a step in flight stops when the tab gets blocked', async () => {
+  const s = await setupInteractive({ block: [BASE + '/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  // A mouse press whose move is still in flight when the page navigates to a blocked URL never presses there.
+  const move = p.mouse.move.bind(p.mouse); let slow = true;
+  p.mouse.move = async (...a) => { if (slow) { slow = false; await sleep(2500); } return move(...a); };
+  sendj(s.v, { type: 'mouse', tabId: id, action: 'down', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq: s.v.seq.get(id) });
+  await sleep(100); await p.goto(BASE + '/login'); await until(() => s.live.isBlocked(id), 3000, 'blocked');
+  await p.evaluate(() => { window.downs = 0; addEventListener('mousedown', () => window.downs++, true); });
+  await sleep(3000);
+  assert.equal(await p.evaluate(() => window.downs), 0, 'no press on the blocked page');
+  p.mouse.move = move;
+  const q = await s.ctx.newPage(); await q.goto(BASE + '/input'); const id2 = await control(s, q);
+  await q.close();
+  await until(() => lastOf(s.v, 'owner', m => m.tabId === id2 && m.mine === false), 3000, 'control ended on close');
+  await s.done();
+});
+
+test('remote input: blocked tabs cannot be taken; input on a frame from before a block is dropped', async () => {
+  const s = await setupInteractive({ block: [BASE + '/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p); const old = s.v.seq.get(id);
+  await p.goto(BASE + '/login');
+  await until(() => lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 3000, 'control lost on block');
+  sendj(s.v, { type: 'take', tabId: id }); await sleep(300);
+  assert.equal(lastOf(s.v, 'owner', m => m.tabId === id).mine, false, 'blocked tab refused');
+  await p.click('#u'); click(s.v, id, 100, 100, old); sendj(s.v, { type: 'text', tabId: id, text: 'LEAK' }); await sleep(300);
+  assert.equal(await p.locator('#u').inputValue(), '', 'no input reaches a blocked page');
+  await p.goto(BASE + '/input');
+  await until(() => !s.live.isBlocked(id), 5000, 'unblocked');
+  s.v.seq.delete(id); await control(s, p);
+  const dropped = s.live.stats.inputsDropped;
+  click(s.v, id, 420, 320, old); await sleep(500);
+  assert.equal(await p.locator('#cb').isChecked(), false, 'stale frame seq dropped');
+  assert.ok(s.live.stats.inputsDropped > dropped);
+  click(s.v, id, 420, 320); await until(() => p.locator('#cb').isChecked(), 3000, 'fresh frame works');
+  await s.done();
+});
+
+// ---- windows, reload, sharper picture ----------------------------------------------------------------------------
+const tabMsgs = (v, id) => v.msgs.filter(m => (m.type === 'tab' && m.tab.tabId === id) || (m.type === 'blocked' && m.tabId === id));
+
+test('windows: tabs of a context share win, another context gets another; a popup names its opener; blocked messages carry win', async () => {
+  const s = await setup({ block: [BASE + '/login'] });
+  const p1 = await s.ctx.newPage(); await p1.goto(BASE + '/ok');
+  const p2 = await s.ctx.newPage(); await p2.goto(BASE + '/other');
+  const [a, b] = [s.att.tabIdOf(p1), s.att.tabIdOf(p2)];
+  const [pop] = await Promise.all([s.ctx.waitForEvent('page'), p1.evaluate(u => { window.open(u); }, BASE + '/ok')]);
+  await pop.waitForLoadState(); const c = s.att.tabIdOf(pop);
+  const ctx2 = await browser.newContext(); const att2 = await attachLive(ctx2, { live: s.live });
+  const q = await ctx2.newPage(); await q.goto(BASE + '/ok'); const d = att2.tabIdOf(q);
+  await until(() => [a, b, c, d].every(id => tabMsgs(s.v, id).length), 5000, 'tab messages');
+  const win = id => tabMsgs(s.v, id).at(-1).tab?.win;
+  assert.match(win(a), /^win\d+$/); assert.equal(win(a), win(b)); assert.equal(win(a), win(c)); assert.notEqual(win(d), win(a));
+  assert.equal(tabMsgs(s.v, c).at(-1).tab.opener, a, 'popup opener');
+  assert.ok(tabMsgs(s.v, a).every(m => m.tab.opener === undefined) && tabMsgs(s.v, b).every(m => m.tab.opener === undefined), 'no opener key without opener');
+  assert.ok(!tabMsgs(s.v, c).some(m => !m.tab.win), 'win on every message of a tab, from the first');
+  const late = viewer(s.live.port); await late.open(); await until(() => late.msgs.some(m => m.type === 'snapshot'));
+  const snap = late.msgs[0].tabs.find(t => t.tabId === c); assert.equal(snap.win, win(a)); assert.equal(snap.opener, a);
+  late.ws.close();
+  await p2.goto(BASE + '/login');
+  await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === b), 5000, 'blocked');
+  const bl = s.v.msgs.find(m => m.type === 'blocked' && m.tabId === b); assert.equal(bl.win, win(a)); assert.equal(bl.opener, undefined);
+  assert.ok(!JSON.stringify({ win: bl.win }).includes('http'), 'ids only');
+  await att2.detach(); await ctx2.close(); await s.done();
+});
+
+test('windows: live.open stores win and opener; the first tab message carries them', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const w1 = live.newWinId(), w2 = live.newWinId(); assert.notEqual(w1, w2);
+  live.open('tabX', { win: w1, opener: 'tabY' }); live.update('tabX', { url: 'https://a.test/' });
+  await until(() => tabMsgs(v, 'tabX').length, 3000);
+  assert.deepEqual(tabMsgs(v, 'tabX')[0].tab, { tabId: 'tabX', url: 'https://a.test/', title: '', status: 'open', win: w1, opener: 'tabY' });
+  await live.close();
+});
+
+test('remote input: reload by the owner only; parseInput shapes; a blocked tab is not reloaded', async () => {
+  assert.deepEqual(parseInput({ type: 'reload', tabId: 't' }), { kind: 'reload', tabId: 't' });
+  for (const bad of [{ type: 'reload' }, { type: 'reload', tabId: '' }, { type: 'reload', tabId: 5 }]) assert.equal(parseInput(bad), null);
+  const s = await setupInteractive({ block: [BASE + '/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
+  await p.evaluate(() => { window.marker = 1; });
+  const other = viewer(s.live.port); await other.open();
+  await control(s, p);
+  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  sendj(other, { type: 'reload', tabId: id }); await sleep(600);
+  assert.equal(await p.evaluate(() => window.marker), 1, 'non-owner reload dropped');
+  sendj(s.v, { type: 'reload', tabId: id });
+  await until(async () => (await p.evaluate(() => window.marker).catch(() => 1)) === undefined, 5000, 'owner reload');
+  assert.ok(s.v.eventsOf(id).some(e => e.type === 'node:input' && e.kind === 'reload'));
+  // Blocked: control is gone, and a reload sent anyway does not reach the page.
+  await p.goto(BASE + '/login'); await until(() => s.live.isBlocked(id), 5000, 'blocked');
+  const n = hits['/login']; sendj(s.v, { type: 'reload', tabId: id }); await sleep(600);
+  assert.equal(hits['/login'], n, 'blocked tab not reloaded');
+  other.ws.close(); await s.done();
+});
+
+test('remote input: take with w,h sharpens the picture of the controlled tab; view resizes it; release restores it; bad sizes are dropped', async () => {
+  const ok = { type: 'take', tabId: 't', w: 1280, h: 800 };
+  assert.deepEqual(parseInput(ok), { kind: 'take', tabId: 't', w: 1280, h: 800 });
+  assert.deepEqual(parseInput({ type: 'take', tabId: 't' }), { kind: 'take', tabId: 't' });
+  assert.deepEqual(parseInput({ ...ok, w: 10, h: 99999 }), { kind: 'take', tabId: 't', w: 320, h: 1600 }, 'clamped');
+  assert.deepEqual(parseInput({ type: 'view', tabId: 't', w: 5000, h: 5 }), { kind: 'view', tabId: 't', w: 2560, h: 240 });
+  for (const bad of [{ ...ok, h: undefined }, { ...ok, w: undefined }, { ...ok, w: 1280.5 }, { ...ok, w: NaN }, { ...ok, h: '800' }, { ...ok, w: null }, { ...ok, w: Infinity },
+    { type: 'view', tabId: 't' }, { type: 'view', tabId: 't', w: 500 }, { type: 'view', tabId: 't', w: 500, h: 1.5 }, { type: 'view', tabId: 't', w: '500', h: 500 }])
+    assert.equal(parseInput(bad), null, JSON.stringify(bad));
+  const s = await setupInteractive({}, { viewport: { width: 1280, height: 800 } });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  const width = () => jpegSize(s.v.last.get(id))?.w;
+  await until(() => s.v.last.has(id), 8000, 'frame'); await sleep(500);
+  assert.ok(width() <= 900, 'default size ' + width());
+  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
+  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
+  await until(() => width() > 900, 8000, 'sharper frames, width ' + width());
+  assert.ok(width() <= 1280);
+  sendj(s.v, { type: 'view', tabId: id, w: 1000, h: 700 });
+  await until(() => width() > 900 && width() <= 1000, 8000, 'view size, width ' + width());
+  // Input still maps on the sharper frames (the geometry is the CSS viewport, not the picture size).
+  const seq0 = s.v.seq.get(id); await until(() => s.v.seq.get(id) > seq0, 5000);
+  sendj(s.v, { type: 'release', tabId: id });
+  await until(async () => { const n = s.v.frames.get(id); await sleep(400); return width() <= 900 && s.v.frames.get(id) > n; }, 8000, 'default size again, width ' + width());
+  // A non-owner's view is dropped.
+  const other = viewer(s.live.port); await other.open(); sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  sendj(other, { type: 'view', tabId: id, w: 1280, h: 800 }); await sleep(800); assert.ok(width() <= 900, 'non-owner view dropped');
+  other.ws.close(); await s.done();
+});
+
+test('remote input: a non-owner release is answered mine:false and leaves the owner alone', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  const other = await joinControl(s);
+  sendj(other, { type: 'release', tabId: id }); await until(() => lastOf(other, 'owner', m => m.tabId === id && m.mine === false), 3000, 'non-owner reply');
+  assert.equal(other.msgs.filter(m => m.type === 'owner').length, 1, 'exactly one reply');
+  await sleep(300);
+  assert.ok(!lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 'real owner untouched');
+  click(s.v, id, 420, 320); await until(async () => await p.locator('#cb').isChecked(), 3000, 'owner still drives');
+  other.ws.close(); await s.done();
+});
+
+test('remote input: a slow release does not clear the view of a newer owner', async () => {
+  const s = await setupInteractive({}, { viewport: { width: 1280, height: 800 } });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  const width = () => jpegSize(s.v.last.get(id))?.w;
+  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
+  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 }); await until(() => width() > 900, 8000, 'sharp');
+  sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(300);
+  const up = p.keyboard.up.bind(p.keyboard); p.keyboard.up = async k => { await sleep(3500); return up(k); }; // outlasts the 2 s dispatch timeout
+  sendj(s.v, { type: 'release', tabId: id }); await sleep(100);
+  sendj(s.v, { type: 'take', tabId: id, w: 1000, h: 700 });
+  await until(() => width() > 900 && width() <= 1000, 8000, 'new owner view');
+  await sleep(5000); // the slow release has ended by now
+  const n = s.v.frames.get(id); await until(() => s.v.frames.get(id) > n + 2, 5000);
+  assert.ok(width() > 900 && width() <= 1000, 'view kept, width ' + width());
+  await s.done();
+});
+
+test('remote input: sharper picture ends with the control (block) and never restarts a blocked tab', async () => {
+  const s = await setupInteractive({ block: [BASE + '/login'] }, { viewport: { width: 1280, height: 800 } });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
+  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 });
+  await until(() => s.v.last.has(id) && jpegSize(s.v.last.get(id)).w > 900, 8000, 'sharp');
+  await p.goto(BASE + '/login'); await until(() => s.live.isBlocked(id), 5000, 'blocked');
+  const n = s.v.frames.get(id) || 0; await sleep(1500);
+  assert.equal(s.v.frames.get(id) || 0, n, 'no frames of a blocked tab');
+  await p.goto(BASE + '/ok'); await until(() => !s.live.isBlocked(id), 5000, 'unblocked');
+  const n2 = s.v.frames.get(id); await until(() => s.v.frames.get(id) > n2 + 1, 8000, 'frames again');
+  assert.ok(jpegSize(s.v.last.get(id)).w <= 900, 'default size after the block ended control');
+  await s.done();
+});
+
 // ---- streaming and blocking --------------------------------------------------------------------------------------
 test('streams frames and events; tab ids are unique; close removes the tab', async () => {
   const s = await setup();
@@ -220,16 +532,57 @@ test('streams frames and events; tab ids are unique; close removes the tab', asy
   await s.done();
 });
 
-test('fallback screenshots of a static page are scaled like the screencast', async () => {
+test('fallback frames of a static page are scaled like the screencast and never change the page\'s metrics', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
+  // A scaled Page.captureScreenshot emulates other device metrics while it shoots: a visible --cdp window flickered.
+  await ctx.addInitScript(() => { const ev = window.__metricsEv = [], r = t => ev.push(t + ':' + devicePixelRatio);
+    addEventListener('resize', () => r('resize')); visualViewport?.addEventListener('resize', () => r('vv'));
+    matchMedia('(resolution: 2dppx)').addEventListener('change', () => r('dpr')); });
   const att = await attachLive(ctx, { live });
   const p = await ctx.newPage(); await p.goto(BASE + '/static'); const id = att.tabIdOf(p);
   await until(() => v.frames.get(id) > 0, 8000, 'first frame'); const f0 = v.frames.get(id);
-  await until(() => v.frames.get(id) > f0 + 1, 8000, 'fallback frames');
+  await until(() => v.frames.get(id) > f0 + 2, 8000, 'fallback frames');
   const size = jpegSize(v.last.get(id));
   assert.ok(size && size.w <= 900 && size.h <= 700, JSON.stringify(size));
+  assert.deepEqual(await p.evaluate(() => window.__metricsEv), [], 'the page saw its metrics change');
   await att.detach(); await ctx.close(); await live.close();
+});
+
+test('unblock: a static page that comes after a block keeps getting frames', async () => {
+  const s = await setup({ block: ['/login'] });
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
+  await until(() => s.v.frames.get(id) > 0, 8000, 'first frame');
+  await p.goto(BASE + '/login').catch(() => {});
+  await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  await p.goto(BASE + '/static');
+  await until(() => s.v.msgs.some(m => m.type === 'tab' && m.tab.tabId === id && m.tab.status === 'open' && m.tab.url === BASE + '/static'), 8000, 'unblocked');
+  const f0 = s.v.frames.get(id) || 0;
+  // A static page paints nothing after the confirmed paint: only the fallback can show it, again and again.
+  await until(() => s.v.frames.get(id) > f0, 5000, 'a frame of the static page');
+  const f1 = s.v.frames.get(id);
+  await until(() => s.v.frames.get(id) > f1 + 1, 5000, 'more fallback frames');
+  await s.done();
+});
+
+test('remote input: a controlled tab with a size streams ~30 fps, 10 fps otherwise', async () => {
+  const s = await setupInteractive({}, { viewport: { width: 1280, height: 800 } });
+  const p = await s.ctx.newPage();
+  await p.goto(BASE + '/ok'); await p.evaluate(() => { let n = 0; const f = () => { document.body.style.background = `hsl(${(n += 7) % 360} 80% 60%)`; requestAnimationFrame(f); }; f(); });
+  const id = s.att.tabIdOf(p);
+  const rate = async () => { await sleep(500); const n = s.v.frames.get(id) || 0; await sleep(2000); return ((s.v.frames.get(id) || 0) - n) / 2; };
+  await until(() => s.v.last.has(id), 8000, 'frame');
+  const before = await rate();
+  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
+  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
+  await until(() => jpegSize(s.v.last.get(id)).w > 900, 8000, 'sharp');
+  const owned = await rate();
+  sendj(s.v, { type: 'release', tabId: id });
+  await until(() => jpegSize(s.v.last.get(id)).w <= 900, 8000, 'default size');
+  const after = await rate();
+  console.log(`# fps before ${before}, owned ${owned}, after release ${after}`);
+  assert.ok(before <= 12, 'default rate ' + before); assert.ok(owned > 8 && owned > 1.8 * before, 'owned rate ' + owned + ' vs ' + before); assert.ok(after <= 12, 'rate after release ' + after);
+  await s.done();
 });
 
 test('page cannot break the server through the binding', async () => {
@@ -738,6 +1091,75 @@ test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 10
   await until(() => v.closeCode !== null, 3000); assert.equal(v.closeCode, 1001);
 });
 
+test('launchPersistentChromium: a profile keeps its storage between launches; a profile in use is refused; CLI --profile', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-prof-'));
+  try {
+    const profile = path.join(dir, 'p', 'q'); // created when missing
+    let ctx = await launchPersistentChromium(profile);
+    try {
+      assert.equal(ctx.pages().length, 1, 'blank first page');
+      const pg = ctx.pages()[0]; await pg.goto(BASE + '/ok'); await pg.evaluate(() => localStorage.setItem('k', 'kept'));
+      await assert.rejects(launchPersistentChromium(profile), e => e.code === 'PROFILE_IN_USE' && /is in use by another browser/.test(e.message));
+    } finally { await ctx.close(); }
+    ctx = await launchPersistentChromium(profile);
+    try { const pg = ctx.pages()[0]; await pg.goto(BASE + '/ok'); assert.equal(await pg.evaluate(() => localStorage.getItem('k')), 'kept'); } finally { await ctx.close(); }
+    let r = await cli(['open', '--profile']); assert.equal(r.status, 2); assert.match(r.stderr, /--profile needs a value/);
+    const script = path.join(dir, 's.mjs');
+    fs.writeFileSync(script, `export default async ({ context, page }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('PAGES=' + context.pages().length + ' KEPT=' + await page.evaluate(() => localStorage.getItem('k'))); };`);
+    r = await cli(['run', '--port', '0', '--profile', profile, script]);
+    assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /PAGES=1 KEPT=kept/, 'the blank first page is reused, the profile is the one given');
+    r = await cli(['run', '--port', '0', script], { E2E_BOT_PROFILE: profile }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /KEPT=kept/, 'E2E_BOT_PROFILE');
+    const busy = await launchPersistentChromium(profile);
+    try { r = await cli(['run', '--port', '0', '--profile', profile, script]); assert.equal(r.status, 1); assert.match(r.stderr, /is in use by another browser/); } finally { await busy.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('launchPersistentChromium: lock is atomic; a stale lock (dead pid) is taken over; a symlinked lock is refused', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-lock-'));
+  try {
+    const profile = path.join(dir, 'p'); const lock = path.join(profile, '.e2e-bot.lock');
+    const first = await launchPersistentChromium(profile);
+    try {
+      const [a, b] = await Promise.allSettled([launchPersistentChromium(profile), launchPersistentChromium(profile)]);
+      for (const r of [a, b]) { assert.equal(r.status, 'rejected'); assert.equal(r.reason.code, 'PROFILE_IN_USE'); }
+      assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid), 'the holder keeps its lock');
+    } finally { await first.close(); }
+    assert.ok(!fs.existsSync(lock), 'lock removed on close');
+    const dead = spawn(process.execPath, ['-e', '']); await new Promise(r => dead.on('exit', r));
+    fs.writeFileSync(lock, String(dead.pid));
+    const again = await launchPersistentChromium(profile); // stale: taken over
+    try { assert.equal(fs.readFileSync(lock, 'utf8'), String(process.pid)); } finally { await again.close(); }
+    for (const junk of ['', 'garbage', ' ']) { // an empty or unparseable lock is never stale: fail closed
+      fs.writeFileSync(lock, junk);
+      await assert.rejects(launchPersistentChromium(profile), e => e.code === 'PROFILE_IN_USE', JSON.stringify(junk));
+      assert.equal(fs.readFileSync(lock, 'utf8'), junk, 'the unreadable lock is left alone'); fs.unlinkSync(lock);
+    }
+    assert.deepEqual(fs.readdirSync(profile).filter(f => f.startsWith('.e2e-bot.lock.')), [], 'no temp file left behind');
+    const target = path.join(dir, 'target'); fs.writeFileSync(target, String(dead.pid)); fs.symlinkSync(target, lock);
+    await assert.rejects(launchPersistentChromium(profile), e => e.code === 'PROFILE_IN_USE');
+    assert.equal(fs.readFileSync(target, 'utf8'), String(dead.pid), 'symlink target untouched'); assert.ok(fs.lstatSync(lock).isSymbolicLink(), 'symlink not removed');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('launchPersistentChromium: two processes racing for one new profile: exactly one wins, the other gets PROFILE_IN_USE', { timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-bot-race-'));
+  const idx = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.mjs')).href;
+  const child = `import fs from 'node:fs'; import { launchPersistentChromium } from ${JSON.stringify(idx)};
+    const [profile, go] = process.argv.slice(1); while (!fs.existsSync(go)) await new Promise(r => setTimeout(r, 2));
+    try { const c = await launchPersistentChromium(profile); console.log('RESULT=OK'); await new Promise(r => setTimeout(r, 1500)); await c.close(); }
+    catch (e) { console.log('RESULT=' + (e.code || e.message)); }`;
+  try {
+    for (let round = 0; round < 3; round++) {
+      const profile = path.join(dir, 'p' + round), go = path.join(dir, 'go' + round);
+      const run = () => new Promise(res => { let out = ''; const ch = spawn(process.execPath, ['--input-type=module', '-e', child, profile, go], { stdio: ['ignore', 'pipe', 'inherit'] }); ch.stdout.on('data', d => out += d); ch.on('exit', () => res(out)); });
+      const both = Promise.all([run(), run()]);
+      await sleep(1500); fs.writeFileSync(go, '');
+      const outs = (await both).map(o => /RESULT=(\S+)/.exec(o)?.[1]).sort();
+      assert.deepEqual(outs, ['OK', 'PROFILE_IN_USE'], `round ${round}: ${outs}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 // ---- Playwright Test fixture -------------------------------------------------------------------------------------
 test('fixture: worker 0 streams, other workers warn; disabled with E2E_BOT=0', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
@@ -807,13 +1229,17 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
     const bctx = await browser.newContext(); const att = await attachLive(bctx, { live, block: ['/login'] });
     const a = await bctx.newPage(); await a.goto(BASE + '/ok'); const b = await bctx.newPage(); await b.goto(BASE + '/login');
     live.event(att.tabIdOf(a), { type: 'weird', ts: 'not-a-date' });
-    await pg.waitForFunction(() => document.querySelectorAll('.card').length === 2 && document.querySelector('.card:not(.noframe) canvas'), null, { timeout: 10000 });
-    assert.equal(await pg.evaluate(() => document.querySelectorAll('.card.blocked').length), 1);
-    assert.match(await pg.evaluate(() => document.querySelector('.card.blocked h2').textContent), /blocked/);
+    await pg.waitForFunction(() => document.querySelectorAll('.card').length === 1 && document.querySelectorAll('.card .tab').length === 2 && document.querySelector('.card .tab.blocked'), null, { timeout: 10000 });
+    await pg.click('.tab:not(.blocked)'); // a new tab takes focus: the blocked one is active until then
+    await pg.waitForFunction(() => document.querySelector('canvas.active:not(.noframe)'), null, { timeout: 10000 });
     assert.ok((await pg.evaluate(() => document.body.innerText)).includes('--:--:--.--- weird'), 'bad ts guarded');
+    assert.equal(await pg.evaluate(() => document.querySelectorAll('.tab.blocked').length), 1);
+    await pg.click('.tab.blocked'); // the blocked tab is the active one: the card header shows it
+    await pg.waitForFunction(() => document.querySelector('.card.blocked h2'), null, { timeout: 5000 });
+    assert.match(await pg.evaluate(() => document.querySelector('.card.blocked h2').textContent), /blocked/);
     await a.close();
-    await pg.waitForFunction(() => document.querySelectorAll('.card.closed').length === 1);
-    await pg.waitForFunction(() => document.querySelectorAll('.card').length === 1, null, { timeout: 6000 });
+    await pg.waitForFunction(() => document.querySelectorAll('.tab.closed').length === 1);
+    await pg.waitForFunction(() => document.querySelectorAll('.tab').length === 1, null, { timeout: 6000 });
     await att.detach(); await bctx.close(); await live.close();
     await pg.waitForFunction(() => document.querySelectorAll('.card').length === 0 && document.body.dataset.state !== 'live');
     assert.deepEqual(errs.filter(e => !/ERR_CONNECTION_REFUSED|WebSocket connection/.test(e)), []);

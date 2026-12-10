@@ -1,0 +1,14 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "demo/demo.mjs",
+    "site/dashboard.js"
+  ],
+  "project": [
+    "bin/**/*.mjs",
+    "src/**/*.{mjs,js}",
+    "test/**/*.mjs",
+    "demo/**/*.mjs",
+    "site/**/*.js"
+  ]
+}

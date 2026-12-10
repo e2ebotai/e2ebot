@@ -1,4 +1,4 @@
-import type { Browser, LaunchOptions } from 'playwright-core';
+import type { Browser, BrowserContext, BrowserType, LaunchOptions } from 'playwright-core';
 
 /** Any Playwright BrowserContext (playwright, playwright-core or @playwright/test, whatever their version). */
 export interface BrowserContextLike {
@@ -28,6 +28,11 @@ export interface LiveServerOptions {
    */
   logFile?: string;
   runId?: string;
+  /**
+   * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,
+   * scroll and type into the tabs. Blocked tabs never receive input. Env: E2E_BOT_INTERACTIVE=1. Default false.
+   */
+  interactive?: boolean;
 }
 
 export interface LiveServer {
@@ -36,6 +41,11 @@ export interface LiveServer {
   readonly origins: string[];
   /** Dashboard URL for this server (adds ?port= for a non-default port). */
   readonly dashboardUrl: string;
+  readonly interactive: boolean;
+  /** Dashboard URL with this run's single-use control claim (interactive mode), else null. */
+  readonly controlUrl: string | null;
+  /** Registers the input handler of a tab (used by attachLive); returns the function that removes it. */
+  onInput(tabId: string, fn: (ev: object) => unknown): () => void;
   /** True once close() was called. */
   readonly closed: boolean;
   readonly stats: { framesSent: number; framesSkipped: number; rejected: number; accepted: number; viewersDropped: number; logLinesDropped: number };
@@ -43,6 +53,13 @@ export interface LiveServer {
   waitViewer(ms: number): Promise<boolean>;
   listen(): Promise<number>;
   newTabId(): string;
+  /** New window id ('win1', 'win2'...): one per attached BrowserContext, never reused. */
+  newWinId(): string;
+  /**
+   * Creates the tab record with its window id and its opener's tab id (null for none). Called once per tab, before
+   * update/event/frame. `win` and `opener` (when set) appear in `tab`/`blocked` messages, snapshots and the JSONL log.
+   */
+  open(tabId: string, info?: { win?: string; opener?: string | null }): void;
   update(tabId: string, patch: { url?: string; title?: string }): void;
   event(tabId: string, ev: Record<string, unknown>): void;
   /**
@@ -52,7 +69,8 @@ export interface LiveServer {
    */
   block(tabId: string, on: boolean, url?: string | null): void;
   isBlocked(tabId: string): boolean;
-  frame(tabId: string, jpeg: Uint8Array): void;
+  /** `view`: the block epoch and CSS viewport size the frame shows; input on a frame without it is dropped. */
+  frame(tabId: string, jpeg: Uint8Array, view?: { epoch: number; w: number; h: number } | null): void;
   closeTab(tabId: string): void;
   close(): Promise<void>;
 }
@@ -65,7 +83,7 @@ export interface AttachOptions {
   values?: boolean;
   /** Keep query strings and token-like fragments in URLs. Default false. */
   fullUrls?: boolean;
-  /** Screenshot pages that stop producing screencast frames. Default true. */
+  /** Restart the screencast of pages that stop producing frames (the name is historical: no screenshots are taken). Default true. */
   fallbackShots?: boolean;
   /** Keep every page "focused" so background tabs keep painting. Default true. */
   emulateFocus?: boolean;
@@ -105,6 +123,11 @@ export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promis
 export function showDashboard(live: LiveServer, opts?: { waitMs?: number; log?: (msg: string) => void; signal?: AbortSignal }): Promise<void>;
 export function openUrl(url: string, log?: (msg: string) => void): void;
 export function launchChromium(opts?: LaunchOptions): Promise<Browser>;
+/**
+ * Headless Chromium with a persistent profile in `dir` (created if missing; cookies and logins stay there). Returns its
+ * BrowserContext, whose first page is blank. Rejects with `code: 'PROFILE_IN_USE'` when another browser holds the profile.
+ */
+export function launchPersistentChromium(dir: string, opts?: NonNullable<Parameters<BrowserType['launchPersistentContext']>[1]>): Promise<BrowserContext>;
 /** A rule that throws counts as a match. */
 /** Compiled block rules: true when a URL is blocked (a rule that throws counts as a match). */
 export interface BlockMatch {
@@ -121,7 +144,8 @@ export interface BlockMatch {
 }
 export function blockMatcher(rules?: BlockRule[]): BlockMatch;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
-export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions>;
+/** `profile` (E2E_BOT_PROFILE) is read by the CLI only. */
+export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions> & { profile?: string };
 /** Explicit options over E2E_BOT_* variables (undefined ones do not count); block rules from both are combined. */
 export function mergeOptions<T extends object & { [K in keyof T]: K extends keyof LiveViewOptions ? LiveViewOptions[K] : unknown } = {}>(opts?: T, env?: Record<string, string | undefined>): Omit<T, keyof LiveViewOptions> & Omit<LiveViewOptions, 'block'> & { block: BlockRule[] };
 export function splitList(s: string | undefined): string[];

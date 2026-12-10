@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Enabled with: git config core.hooksPath .githooks
+# Checks the working tree; stage everything you want checked (git stash -k to test only the staged version).
+set -euo pipefail
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"
