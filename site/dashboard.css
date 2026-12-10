@@ -9,7 +9,7 @@ main{flex:1;min-height:0;overflow:auto;position:relative;display:flex;flex-direc
 
 /* Empty states: one per body[data-state]; the idle one only while no run is on screen. */
 .empty{display:none;flex:1;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px;max-width:620px;margin:0 auto}
-body[data-state=prompt] #es-prompt,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,body[data-state=badport] #es-badport,
+body[data-state=prompt] #es-prompt,body[data-state=none] #es-none,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,body[data-state=badport] #es-badport,
 body[data-state=connecting]:not(.has-cards) #es-connecting,body[data-state=live]:not(.has-cards) #es-connecting,body[data-state=idle]:not(.has-cards) #es-idle{display:flex}
 .empty h2{font-size:22px;margin:16px 0 8px;color:#f2f2f2}
 .empty p{margin:6px 0;color:#c8c8c8}
@@ -31,6 +31,13 @@ button{font:inherit;cursor:pointer}
 @keyframes spin{to{transform:rotate(1turn)}}
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important}.bw-cursor{display:none}}
+
+/* Runs page: one section per run, a compact header, then its rows. */
+.run{flex:none;display:flex;flex-direction:column;gap:6px;min-width:0}.run[hidden]{display:none}
+.rh{display:flex;align-items:baseline;gap:10px;padding:0 2px;font-size:12px;color:#999;min-width:0}
+.rl{color:#f2f2f2;font-size:13px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rid{font:11px ui-monospace,Menlo,monospace;flex:none}.rn{margin-left:auto;flex:none}
+.run>.row{flex:none;height:300px}
 
 /* Live grid: one row per window (equal heights), one tile per tab (equal widths) side by side. */
 #grid{display:none;flex:1;min-height:0;flex-direction:column;gap:10px;padding:10px;overflow-y:auto}

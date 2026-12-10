@@ -44,7 +44,7 @@ const SITE = path.join(REPO, 'site');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 const csp = fs.readFileSync(path.join(SITE, '_headers'), 'utf8').match(/Content-Security-Policy: (.*)/)[1];
 const sitePort = await listen(http.createServer((q, r) => {
-  const p = q.url.split('?')[0]; const f = path.join(SITE, p === '/' ? 'index.html' : path.basename(p));
+  const p = q.url.split('?')[0]; const f = path.join(SITE, p === '/' ? 'index.html' : p === '/runs' ? 'runs.html' : path.basename(p));
   if (!fs.existsSync(f)) return r.writeHead(404).end();
   r.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream', 'content-security-policy': csp }).end(fs.readFileSync(f));
 }));
