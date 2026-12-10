@@ -42,7 +42,8 @@ npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits w
   Check the environment too: an inherited `E2EBOT_VALUES=1`, `E2EBOT_FULL_URLS=1` or `E2EBOT_BLOCK` applies, and so do the legacy `E2E_BOT_*` names.
   Do not turn on `--values` or `--full-urls` unless asked.
 - `--interactive` (or `E2EBOT_INTERACTIVE=1`) lets the person drive a tab from the dashboard (human checks, forms).
-  Use it only when the person asked to take over. The line `[e2ebot] interactive: control link (single use) <url>`
+  Use it only when the person asked to take over. `demo` turns it on by default (and ends with a 5 minute human check):
+  pass `--no-interactive` (or set `E2EBOT_INTERACTIVE=0`) for an unattended demo. `open` and `run` stay opt-in. The line `[e2ebot] interactive: control link (single use) <url>`
   holds a token: give that URL to the person only, never log it elsewhere. Wait for the effect of their action in
   the script (`page.waitForURL`, `locator.waitFor`); the JSONL log shows `node:input` events (`take`, `release`,
   `click`, `text`, `key`, `reload`; kind only).

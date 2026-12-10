@@ -50,19 +50,26 @@ export async function scenario(ctx, { durationMs = 60000, interactive = false, f
   const p1 = firstPage || await ctx.newPage(); await p1.goto(base + '/test/a');
   for (let i = 0; i < 2; i++) await (await ctx.newPage()).goto(base + '/test/clock');
   const login = await ctx.newPage(); await login.goto(base + '/test/login'); await login.fill('#u', 'demo-user');
+  // The person may click in the dashboard during the scripted part (the demo is interactive by default): a step whose page
+  // changed is skipped with one log line, never a timeout that ends the run.
+  if (interactive) p1.setDefaultTimeout(8000);
+  const alive = pg => { try { return !pg.isClosed() && (ctx.browser()?.isConnected() ?? true); } catch { return false; } };
+  // Only for an interactive demo whose browser is still up; otherwise (--no-interactive, closed page, crash) the error ends the run as before.
+  const step = async (name, pg, fn) => { try { await fn(); } catch (e) { if (!interactive || !alive(pg) || /crash|closed|disconnected/i.test(e?.message || '')) throw e; log(`[e2ebot] demo: step ${name} skipped, page changed by the person`); } };
   await p1.bringToFront(); await sleep(1500);
-  for (let i = 0; i < 4; i++) { await p1.click('#cnt'); await sleep(500); }
-  await p1.click('#t'); await p1.keyboard.type('hello', { delay: 100 }); await sleep(800);
-  await p1.click('#p'); await p1.keyboard.type('not-a-secret', { delay: 100 }); await sleep(1000);
-  await p1.click('#spa'); await sleep(1500);
-  await Promise.all([ctx.waitForEvent('page'), p1.click('#pop')]); await sleep(3000);
-  const p2 = await ctx.newPage(); await p2.goto(base + '/test/csp'); await sleep(3000);
-  await p1.bringToFront(); await p1.click('#lnk'); await p1.waitForURL('**/test/b'); await sleep(5000);
+  await step('counter', p1, async () => { for (let i = 0; i < 4; i++) { await p1.click('#cnt'); await sleep(500); } });
+  await step('text', p1, async () => { await p1.click('#t'); await p1.keyboard.type('hello', { delay: 100 }); await sleep(800); });
+  await step('password', p1, async () => { await p1.click('#p'); await p1.keyboard.type('not-a-secret', { delay: 100 }); await sleep(1000); });
+  await step('spa', p1, async () => { await p1.click('#spa'); await sleep(1500); });
+  await step('popup', p1, async () => { const pop = ctx.waitForEvent('page', { timeout: 8000 }); pop.catch(() => {}); await p1.click('#pop'); await pop; await sleep(3000); });
+  const p2 = await ctx.newPage();
+  await step('csp', p2, async () => { await p2.goto(base + '/test/csp'); await sleep(3000); });
+  await step('link', p1, async () => { await p1.bringToFront(); await p1.click('#lnk'); await p1.waitForURL('**/test/b'); await sleep(5000); });
   await sleep(Math.max(0, durationMs - (Date.now() - t0)));
   if (!interactive) return;
   // The bot tries the human check itself (and fails), then waits up to 5 minutes for a person to pass it.
   const h = await ctx.newPage(); await h.goto(base + '/test/human');
-  await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go');
+  await step('human check', h, async () => { await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go'); });
   log('[e2ebot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
   const ok = await h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false);
   log('[e2ebot] demo: human check ' + (ok ? 'passed' : 'not passed'));

@@ -20,6 +20,12 @@ const MAX_FIELD = 2048;
 const MAX_PRE_HELLO = 1024; // bytes a socket may send before it holds control
 const MAX_INPUT_QUEUE = 256; // per tab; overflow drops the queue and releases held buttons and keys
 const INPUT_TIMEOUT = 2000; // ms a single dispatch may take before the queue moves on
+/**
+ * Was `seq` issued in the current block epoch? `last` is the newest seq sent, `start` the first of the epoch (u32 arithmetic,
+ * as the seq counter itself wraps). 0 is never issued (the counter skips it).
+ * Accepted limit: an epoch longer than 2^31 frames (about 2 years at 30 fps) is not handled.
+ */
+export const issuedInEpoch = (seq, last, start) => seq >= 1 && ((last - start) >>> 0) < 0x80000000 && ((last - seq) >>> 0) <= ((last - start) >>> 0);
 const FRAME_METAS = 64; // geometry of the last frames sent per tab, looked up by the seq an input names
 const MIN_VIEW = [320, 240], MAX_VIEW = [2560, 1600]; // device pixels of the controlled card's picture
 const MOUSE_ACTIONS = new Set(['move', 'down', 'up']);
@@ -39,7 +45,7 @@ const viewSize = (m, required) => {
 export function parseInput(m) {
   if (!m || typeof m !== 'object' || Array.isArray(m) || !short(m.tabId, 64)) return null;
   const seq = m.seq;
-  const at = () => frac(m.x) && frac(m.y) && Number.isInteger(seq) && seq >= 0;
+  const at = () => frac(m.x) && frac(m.y) && Number.isInteger(seq) && seq >= 0 && seq <= 0xffffffff;
   switch (m.type) {
     case 'release': case 'reload': return { kind: m.type, tabId: m.tabId };
     case 'take': { const v = viewSize(m, false); return v === null ? null : v ? { kind: 'take', tabId: m.tabId, ...v } : { kind: 'take', tabId: m.tabId }; }
@@ -255,8 +261,8 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
         if (on && typeof url === 'string' && str(url) !== t.url) { t.url = str(url); bcast(blockedMsg(t)); }
         return;
       }
-      t.status = on ? 'blocked' : 'open';
-      if (on) { t.frame = null; t.views?.clear(); for (const c of clients) c.pending.delete(tabId); t.openUrl = t.url; const o = owners.get(tabId); if (o) release(tabId, o); }
+      t.status = on ? 'blocked' : 'open'; t.epochStartSeq = ((t.seq ?? 0) + 1) >>> 0 || 1; // frames from before this block or unblock are another epoch
+      if (on) { t.frame = null; t.views?.clear(); t.lastView = null; for (const c of clients) c.pending.delete(tabId); t.openUrl = t.url; const o = owners.get(tabId); if (o) release(tabId, o); }
       if (typeof url === 'string') t.url = str(url); else if (!on) t.url = t.openUrl ?? t.url;
       bcast(on ? blockedMsg(t) : { type: 'tab', tab: tabInfo(t) });
     },
@@ -270,7 +276,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       const t = tab(tabId); if (t.status === 'blocked') return;
       let seq;
       if (interactive) {
-        seq = t.seq = ((t.seq ?? 0) + 1) >>> 0; (t.views ||= new Map()).set(seq, view || null);
+        seq = t.seq = ((t.seq ?? 0) + 1) >>> 0 || 1; (t.views ||= new Map()).set(seq, view || null); if (view) t.lastView = view;
         if (t.views.size > FRAME_METAS) t.views.delete(t.views.keys().next().value);
       }
       const msg = Buffer.concat([header(tabId, seq), buf]); t.frame = msg;
@@ -352,7 +358,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
         ws.control = true; sendJson(ws, { type: 'control', on: true });
       } else {
         ws.helloFailed = true; sendJson(ws, { type: 'control', on: false });
-        if (spent && v && crypto.timingSafeEqual(spent, digest(v))) console.error('[e2ebot] the control link was presented again after it was used: if the dashboard you opened has no "Take control" buttons, someone else used it; stop the run');
+        if (spent && v && crypto.timingSafeEqual(spent, digest(v))) console.error('[e2ebot] the control link was presented again after it was used: if the dashboard you opened shows Take control greyed out (disabled), someone else used the link: stop the run');
         return;
       }
       log(JSON.stringify({ type: 'control', ts: Date.now() })); // a dashboard took control of this run
@@ -373,7 +379,10 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     if (ev.kind === 'release') { if (owners.get(tabId) !== ws) return void sendJson(ws, { type: 'owner', tabId, mine: false }); return void release(tabId, ws); }
     if (owners.get(tabId) !== ws || isBlocked(tabId)) { stats.inputsDropped++; return; }
     if (ev.seq !== undefined) {
-      const view = tabs.get(tabId).views?.get(ev.seq);
+      const tb = tabs.get(tabId);
+      // A mouse release whose frame left the cache still goes through, with the latest geometry (else the button stays held).
+      let view = tb.views?.get(ev.seq);
+      if (view === undefined && ev.kind === 'mouse' && ev.action === 'up' && issuedInEpoch(ev.seq, tb.seq ?? 0, tb.epochStartSeq ?? 1)) view = tb.lastView; // issued here, same epoch
       if (!view) { stats.inputsDropped++; return; } // unknown frame, or a frame without geometry: never guess
       ev.view = view;
     }

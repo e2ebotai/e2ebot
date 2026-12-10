@@ -1,4 +1,4 @@
-// e2ebot dashboard: connects to the local live server and shows one card per browser window (its tabs in a strip).
+// e2ebot dashboard: connects to the local live server and shows one row per browser window, one live tile per tab.
 const qp = new URLSearchParams(location.search).get('port');
 const BAD_PORT = qp !== null && !(/^\d{1,5}$/.test(qp) && +qp >= 1 && +qp <= 65535); // shown as an error, never guessed
 const PORT = qp !== null && !BAD_PORT ? +qp : 8787;
@@ -17,7 +17,7 @@ const store = { get: k => { try { return sessionStorage.getItem(k); } catch { re
   if (m) { try { store.set(KEY_CLAIM, decodeURIComponent(m[1])); } catch {} history.replaceState(null, '', location.pathname + location.search); }
 }
 const TOP = window.top === window; // framed by another page: never take control (clickjacking)
-let control = false, helloKey = null;
+let control = false, refused = false, helloKey = null;
 
 const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
 const T = PT ? {
@@ -25,7 +25,7 @@ const T = PT ? {
   connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
-  take: 'Assumir controle', reload: 'Recarregar', strip: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada',
+  take: 'Assumir controle', reload: 'Recarregar', tabsLabel: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada', noControl: 'Inicie a execução com --interactive para assumir o controle',
   html: {
     promptTitle: 'Autorize o acesso ao bot',
     promptText: 'O Chrome está perguntando se <b>e2e.bot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
@@ -49,7 +49,7 @@ const T = PT ? {
   connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
-  take: 'Take control', reload: 'Reload', strip: 'Tabs', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab',
+  take: 'Take control', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control',
   html: null, // index.html is in English
 };
 
@@ -66,8 +66,8 @@ function translate() {
   document.querySelectorAll('.copy').forEach(el => { el.textContent = T.copy; });
 }
 
-// A window (one BrowserContext) is one card: tab strip, toolbar, the active tab's picture, its event log. Every tab
-// keeps its own canvas, frame state and log; only the active one is shown. Input always targets the active tab.
+// A window (one BrowserContext) is one row: a bar, a tile per tab side by side (title line and live canvas), the active
+// tab's event log. Every tab keeps its own canvas, frame state and log. Input always targets the active tab's tile.
 const wins = new Map(), cards = new Map(), early = new Map(); // winKey -> window, tabId -> tab, tabId -> what arrived before its tab
 let runId = null, delay = 250, fails = 0, everOpen = false, timer = null, ws = null, booting = false;
 
@@ -76,9 +76,7 @@ function setState(s) {
   $('connecting-text').textContent = s === 'live' ? T.liveText : T.connectingText;
 }
 function layout() {
-  const n = wins.size; document.body.classList.toggle('has-cards', n > 0);
-  const cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
-  const g = $('grid').style; g.setProperty('--cols', cols); g.setProperty('--rows', Math.max(1, Math.ceil(n / cols)));
+  document.body.classList.toggle('has-cards', wins.size > 0);
   $('count').textContent = cards.size ? cards.size + ' ' + (cards.size === 1 ? T.tab : T.tabs) : '';
 }
 const el = (tag, cls, p) => { const e = document.createElement(tag); if (cls) e.className = cls; if (p) p.append(e); return e; };
@@ -86,25 +84,29 @@ const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } }
 
 function winOf(key) {
   let w = wins.get(key); if (w) return w;
-  const card = el('div', 'card'), strip = el('div', 'strip', card), bar = el('div', 'bar', card);
-  strip.setAttribute('role', 'tablist'); strip.setAttribute('aria-label', T.strip);
+  const row = el('div', 'row'), bar = el('div', 'bar', row), wl = el('span', 'wl', bar);
   const rb = el('button', 'reload', bar), h = el('h2', '', bar), btn = el('button', 'take', bar);
+  wl.textContent = key.startsWith('tab:') ? '' : key;
   rb.type = btn.type = 'button'; rb.textContent = '↻'; rb.title = T.reload; rb.setAttribute('aria-label', T.reload); rb.hidden = true;
-  const view = el('div', 'view', card), kb = el('textarea', 'kb', card), logs = el('div', 'logs', card);
-  $('grid').append(card);
-  w = { key, el: card, strip, h, rb, btn, view, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, rel: new Map(), down: new Set(), keys: new Map(), vt: 0, vs: '' };
-  w.ro = new ResizeObserver(() => { clearTimeout(w.vt); w.vt = setTimeout(() => sendView(w), 300); }); w.ro.observe(view);
+  const tiles = el('div', 'tiles', row), kb = el('textarea', 'kb', row), logs = el('div', 'logs', row);
+  tiles.setAttribute('role', 'tablist'); tiles.setAttribute('aria-label', T.tabsLabel);
+  $('grid').append(row);
+  w = { key, el: row, tiles, h, rb, btn, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, rel: new Map(), down: new Set(), keys: new Map(), vt: 0, vs: '' };
+  // Observes the picture area of every tile (the one that changes size on take, give back and resize is the active one).
+  w.ro = new ResizeObserver(() => { clearTimeout(w.vt); w.vt = setTimeout(() => sendView(w), 300); });
   wins.set(key, w); wireInput(w); layout(); return w;
 }
 // info: the tab or blocked message (win, opener). A tab without a window (older runner) is a window of its own.
 function card(tabId, info) {
   let c = cards.get(tabId); if (c) return c;
   const w = winOf(typeof info.win === 'string' && info.win ? info.win : 'tab:' + tabId);
-  const tabEl = el('button', 'tab', w.strip), fav = el('span', 'fav', tabEl), ttl = el('span', 'ttl', tabEl);
-  tabEl.type = 'button'; tabEl.setAttribute('role', 'tab');
-  const cv = el('canvas', 'noframe hidden', w.view), ph = el('div', 'ph hidden', w.view), log = el('div', 'log hidden', w.logs);
-  c = { w, tabId, tabEl, fav, ttl, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
-  cards.set(tabId, c); w.tabs.push(c); wireCanvas(w, c); tabEl.addEventListener('click', () => { if (c.status !== 'closed') activate(w, c); });
+  const tile = el('div', 'tile', w.tiles), th = el('div', 'thead', tile), fav = el('span', 'fav', th), ttl = el('span', 'ttl', th);
+  tile.setAttribute('role', 'tab'); tile.tabIndex = 0;
+  const view = el('div', 'view', tile), cv = el('canvas', 'noframe', view), ph = el('div', 'ph', view), log = el('div', 'log hidden', w.logs);
+  c = { w, tabId, tile, fav, ttl, view, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
+  cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
+  tile.addEventListener('click', () => { if (c.status !== 'closed') activate(w, c); });
+  tile.addEventListener('keydown', e => { if (e.target === tile && (e.key === 'Enter' || e.key === ' ') && c.status !== 'closed') { e.preventDefault(); activate(w, c); } });
   head(c); if (!w.active || !booting) activate(w, c); // a new tab takes focus, as in Chrome (a snapshot focuses the first)
   const e = early.get(tabId); early.delete(tabId);
   if (e) { e.evs.forEach(ev => addEvent(tabId, ev)); if (e.frame) onFrame(e.frame); }
@@ -118,24 +120,30 @@ function headWin(w) {
 const head = c => {
   const w = c.w, host = hostOf(c.url), blocked = c.status === 'blocked';
   c.fav.textContent = host ? host[0].toUpperCase() : '·';
-  c.ttl.textContent = blocked ? (host || c.tabId) + ' · ' + T.blocked : c.title || host || c.tabId; c.tabEl.title = c.ttl.textContent;
-  c.tabEl.classList.toggle('blocked', blocked); c.tabEl.classList.toggle('closed', c.status === 'closed');
-  c.tabEl.disabled = c.status === 'closed'; c.tabEl.setAttribute('aria-disabled', c.status === 'closed');
+  c.ttl.textContent = blocked ? (host || c.tabId) + ' · ' + T.blocked : c.title || host || c.tabId; c.tile.title = c.ttl.textContent;
+  c.tile.classList.toggle('blocked', blocked); c.tile.classList.toggle('closed', c.status === 'closed');
+  c.tile.setAttribute('aria-disabled', c.status === 'closed'); c.tile.tabIndex = c.status === 'closed' ? -1 : 0;
   if (blocked) { c.next = null; c.gen++; c.cv.classList.add('noframe'); c.cv.width = 0; }
   c.ph.textContent = blocked ? T.blocked : T.waitingFrame;
   if (c.status !== 'open' && w.owned === c) lose(w);
   if (w.active === c) headWin(w);
   ctlUi(w);
 };
+// Scrolls the row sideways (only) so that c's tile is inside it; the page never scrolls.
+function showTile(w, c) {
+  const r = w.tiles.getBoundingClientRect(), t = c?.tile.getBoundingClientRect(); if (!t || !t.width) return;
+  if (t.left < r.left) w.tiles.scrollLeft -= r.left - t.left; else if (t.right > r.right) w.tiles.scrollLeft += t.right - r.right;
+}
 // Makes c the shown tab. Control follows it: held keys go up and the old tab is released before the new one is taken.
 function activate(w, c) {
   if (w.active === c) return;
   if (w.owned) letGo(w);
   resetKb(w); w.active = c;
   for (const t of w.tabs) {
-    const on = t === c; t.cv.classList.toggle('active', on); t.cv.classList.toggle('hidden', !on); t.ph.classList.toggle('hidden', !on); t.log.classList.toggle('hidden', !on);
-    t.tabEl.classList.toggle('active', on); t.tabEl.setAttribute('aria-selected', on);
+    const on = t === c; t.cv.classList.toggle('active', on); t.log.classList.toggle('hidden', !on);
+    t.tile.classList.toggle('active', on); t.tile.setAttribute('aria-selected', on);
   }
+  showTile(w, c); // a new active tab must be visible in its row
   headWin(w); if (w.ctl) retake(w); ctlUi(w);
 }
 function tabUpdate(t) {
@@ -156,7 +164,7 @@ function closeCard(tabId) {
   setTimeout(() => {
     if (cards.get(tabId) !== c) return;
     const n = w.active === c ? successor(w, c) : null;
-    cards.delete(tabId); w.tabs.splice(w.tabs.indexOf(c), 1); c.tabEl.remove(); c.cv.remove(); c.ph.remove(); c.log.remove();
+    cards.delete(tabId); w.tabs.splice(w.tabs.indexOf(c), 1); w.ro.unobserve(c.view); c.tile.remove(); c.log.remove();
     if (w.active === c) { w.active = null; if (n) activate(w, n); else headWin(w); }
     if (!w.tabs.length) { clearTimeout(w.vt); w.ro.disconnect(); w.el.remove(); wins.delete(w.key); ctlLayout(); }
     layout();
@@ -179,7 +187,7 @@ function reset() {
   wins.clear(); cards.clear(); early.clear(); layout(); ctlLayout();
 }
 // Runner gone (Ctrl-C, crash, permission revoked): drop its tabs so the empty state shows, as after a reload.
-function endRun() { reset(); runId = null; control = false; $('run').textContent = ''; }
+function endRun() { reset(); runId = null; control = false; refused = false; $('run').textContent = ''; }
 function onFrame(buf) {
   if (buf.byteLength < 3) return;
   const dv = new DataView(buf); const kind = dv.getUint8(0), n = dv.getUint16(1);
@@ -214,26 +222,33 @@ function hello(sock) {
 }
 function onControl(m) {
   if (m.on === true) {
-    control = true;
+    control = true; refused = false;
     if (typeof m.session === 'string') { store.set(KEY_SESSION, runId + '.' + m.session); store.del(KEY_CLAIM); }
-  } else { control = false; if (helloKey) store.del(helloKey); $('run').textContent = (runId || '') + ' · ' + T.refused; }
+  } else { control = false; refused = true; if (helloKey) store.del(helloKey); $('run').textContent = (runId || '') + ' · ' + T.refused; }
   for (const w of wins.values()) ctlUi(w);
 }
 // The tab input may go to: owned, still the active one and open.
 const tgt = w => { const c = w.owned; return c && c === w.active && c.status === 'open' ? c : null; };
 function ctlUi(w) {
-  const c = w.active;
-  w.btn.hidden = !control || (!w.ctl && c?.status !== 'open');
-  w.btn.textContent = w.ctl ? T.release : T.take; w.btn.classList.toggle('on', w.ctl);
+  const c = w.active, b = w.btn;
+  b.textContent = w.ctl ? T.release : T.take; b.classList.toggle('on', w.ctl);
+  if (control) { b.disabled = false; b.title = ''; b.removeAttribute('aria-description'); b.hidden = !w.ctl && c?.status !== 'open'; }
+  else { // no control: say why (the run was not started with --interactive, or its link was already used)
+    const why = refused ? T.refused : T.noControl; b.hidden = false; b.disabled = true; b.title = why; b.setAttribute('aria-description', why);
+  }
   w.rb.hidden = !w.ctl; w.rb.disabled = !tgt(w);
 }
+// The controlled window's active tile fills the area under the header; everything else is hidden (CSS, by these classes).
 function ctlLayout() {
-  let any = false; for (const w of wins.values()) { w.el.classList.toggle('ctl', w.ctl); any ||= w.ctl; }
+  const ws = [...wins.values()], any = ws.some(w => w.ctl), tiles = [];
+  for (const w of ws) if (w.ctl && !w.el.classList.contains('ctl')) w.sl = w.tiles.scrollLeft; // the hidden tiles shrink the row: keep its scroll for give back
+  for (const w of ws) { if (!w.ctl && w.el.classList.contains('ctl') && w.sl !== undefined) tiles.push(w); w.el.classList.toggle('ctl', !!w.ctl); }
   document.body.classList.toggle('has-ctl', any);
+  for (const w of tiles) { w.tiles.scrollLeft = w.sl; w.sl = undefined; showTile(w, w.active); } // control may have followed a popup // after the layout is back (the row is shown again)
 }
-// Device pixels of the picture area, clamped as the runner does.
+// Device pixels of the active tile's picture area, clamped as the runner does.
 function size(w) {
-  const r = w.view.getBoundingClientRect(), d = window.devicePixelRatio || 1, cl = (v, a, b) => Math.min(b, Math.max(a, Math.round(v)));
+  const r = (w.active?.view || w.el).getBoundingClientRect(), d = window.devicePixelRatio || 1, cl = (v, a, b) => Math.min(b, Math.max(a, Math.round(v)));
   return { w: cl(r.width * d, 320, 2560), h: cl(r.height * d, 240, 1600) };
 }
 function retake(w) {
@@ -264,7 +279,7 @@ function lose(w) { resetKb(w); w.owned = null; w.down.clear(); w.keys.clear(); w
 function giveBack(w) { letGo(w); w.ctl = false; ctlUi(w); ctlLayout(); }
 function takeWin(w) {
   for (const o of wins.values()) if (o !== w && o.ctl) giveBack(o); // one controlled window at a time
-  w.ctl = true; retake(w); ctlUi(w); ctlLayout();
+  w.ctl = true; ctlUi(w); ctlLayout(); retake(w); // the big layout first: the size sent is the expanded tile's
 }
 function onOwner(m) {
   const c = cards.get(m.tabId); if (!c) return; const w = c.w;
@@ -361,7 +376,7 @@ function connect() {
   sock.onmessage = e => {
     if (typeof e.data !== 'string') return void onFrame(e.data);
     let m; try { m = JSON.parse(e.data); } catch { return; }
-    if (m.type === 'snapshot') { reset(); control = false; runId = m.runId; $('run').textContent = runId || ''; booting = true; (m.tabs || []).forEach(tabUpdate); booting = false; (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); hello(sock); }
+    if (m.type === 'snapshot') { reset(); control = false; refused = false; runId = m.runId; $('run').textContent = runId || ''; booting = true; (m.tabs || []).forEach(tabUpdate); booting = false; (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); hello(sock); }
     else if (m.type === 'control') onControl(m);
     else if (m.type === 'owner') onOwner(m);
     else if (m.type === 'tab') tabUpdate(m.tab);

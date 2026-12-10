@@ -26,6 +26,7 @@ Options:
   --full-urls        Show query strings and URL fragments.               Env: E2EBOT_FULL_URLS=1
   --interactive      Let the dashboard opened with the printed control link click, scroll and type into the
                      tabs (to fill forms or pass a human check). Blocked tabs stay out of reach.
+                     On by default for "demo"; turn it off with --no-interactive or E2EBOT_INTERACTIVE=0.
                                                                          Env: E2EBOT_INTERACTIVE=1
   --profile <dir>    Keep cookies and logins in this folder between runs (headless persistent Chromium profile).
                      Use a dedicated folder, never your everyday Chrome profile.   Env: E2EBOT_PROFILE
@@ -60,6 +61,7 @@ function parse(argv) {
     else if (k === '--values' && inline === undefined) o.values = true;
     else if (k === '--full-urls' && inline === undefined) o.fullUrls = true;
     else if (k === '--interactive' && inline === undefined) o.interactive = true;
+    else if (k === '--no-interactive' && inline === undefined) o.interactive = false;
     else if ((k === '-h' || k === '--help') && inline === undefined) o.help = true;
     else if ((k === '-v' || k === '--version') && inline === undefined) o.version = true;
     else fail(`unknown option ${a}`);
@@ -78,6 +80,7 @@ if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
 // Options here plus E2EBOT_* (validated now, so a bad env value fails before anything starts).
 let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+const interactive = cmd === 'demo' ? opts.interactive ?? true : opts.interactive; // demo: on unless turned off explicitly
 
 let scriptUrl = null;
 if (cmd === 'run') {
@@ -110,7 +113,8 @@ process.on('SIGHUP', () => shutdown(129));
 try {
   if (cmd === 'demo') { demo = await import('../demo/demo.mjs'); await demo.start(); } // any free port
   if (closing) await closing;
-  const launchOpts = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }; // shutdown() closes it
+  // shutdown() closes it. The CLI browser renders at 2x (frames up to 2x the CSS viewport; the CSS viewport and click geometry stay the same).
+  const launchOpts = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, args: ['--force-device-scale-factor=2'] };
   // With a profile the context is the browser (closing it closes Chromium) and its blank first page is reused.
   browserStart = opts.profile ? launchPersistentChromium(opts.profile, launchOpts) : launchChromium(launchOpts);
   browser = await browserStart;
@@ -118,7 +122,7 @@ try {
   const context = opts.profile ? browser : await browser.newContext();
   const firstPage = async () => (opts.profile && context.pages()[0]) || context.newPage();
   // liveView() adds E2EBOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive: o.interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
 

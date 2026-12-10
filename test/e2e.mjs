@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(process.argv[2] || path.join(HERE, '..'));
@@ -13,8 +13,21 @@ const { chromium } = createRequire(path.join(HERE, '..', 'package.json'))('playw
 const SCRATCH = process.env.E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-e2e-'));
 fs.mkdirSync(SCRATCH, { recursive: true });
 const RUN = path.join(SCRATCH, 'run-' + Date.now()); fs.mkdirSync(RUN);
+const SHOTS = process.env.E2E_SHOTS || path.join(SCRATCH, 'shots'); fs.mkdirSync(SHOTS, { recursive: true });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let failures = 0;
+// The control link is single use but still a secret: every printed line has it redacted, and the run ends with a guard.
+// A slice of CLI output can start or end inside the token (no marker): every token the harness sees is remembered, and any
+// prefix or suffix of it (10+ chars) is redacted too. Out of scope: Playwright's DEBUG=pw:api logging prints page.goto URLs.
+const printed = [], secrets = new Set(); const rawLog = console.log.bind(console);
+const addSecrets = out => { for (const m of out.matchAll(/#control=(\S+)/g)) { secrets.add(m[1]); for (const p of m[1].split('.')) if (p.length >= 20) secrets.add(p); } };
+const redact = s => {
+  s = s.replace(/#control=\S+/g, '#control=<redacted>');
+  for (const t of secrets) for (let k = t.length; k >= 10; k--) for (const part of [t.slice(0, k), t.slice(-k)]) if (s.includes(part)) s = s.split(part).join('<redacted>');
+  return s;
+};
+const leaks = line => [...secrets].some(t => { for (let i = 0; i + 12 <= t.length; i++) if (line.includes(t.slice(i, i + 12))) return true; return false; }); // any 12-char window
+console.log = (...a) => { const t = redact(a.map(x => typeof x === 'string' ? x : String(x)).join(' ')); printed.push(t); rawLog(t); };
 const check = (name, ok, detail = '') => { if (!ok) failures++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); return ok; };
 
 async function waitFor(fn, ms = 15000, step = 200) {
@@ -43,6 +56,7 @@ if(location.search.includes('auto'))setInterval(()=>b.click(),1000)</script>`),
   '/opener': html('Opener', '<a id=l href=/pop target=_blank onclick="window.open(\'/pop\',\'_blank\');return false" style="position:fixed;left:0;top:0;width:50vw;height:20vh;font-size:40px;background:#ddf">open popup</a>'),
   '/pop': html('Popup', '<input id=i autofocus oninput="document.title=\'val:\'+this.value" style="position:fixed;left:0;top:0;width:50vw;height:15vh;font-size:40px"><button id=c onclick="window.close()" style="position:fixed;left:0;top:30vh;width:50vw;height:15vh;font-size:40px">close me</button>'),
   '/static': html('Static', '<h1>Static</h1><p>Nothing here ever changes.</p>'),
+  '/click': html('Click', '<button id=b onclick="console.log(\'clicked-ctl\')" style="position:fixed;left:25vw;top:50vh;width:50vw;height:30vh;font-size:40px">click me</button>'),
   '/slow': html('Slow', '<h1>Slow</h1><div id=clock></div>', `<script>setInterval(()=>clock.textContent=Date.now(),150)</script>`),
 };
 const pagesPort = await listen(http.createServer((q, r) => {
@@ -73,7 +87,7 @@ function cli(args, { env = {}, label } = {}) {
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
-  proc.stdout.on('data', d => { h.out += d; }); proc.stderr.on('data', d => { h.out += d; });
+  const got = d => { h.out += d; addSecrets(h.out); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
   h.port = waitFor(() => { const m = h.out.match(/live view on ws:\/\/127\.0\.0.1:(\d+)\/live/); return m && +m[1]; }, 60000, 100);
   return h;
 }
@@ -90,65 +104,65 @@ async function stop(h, sig = 'SIGINT') {
 
 // ---- dashboard ----
 let dashBrowser; const stopped = new Set();
-async function openDash(livePort, step, h, { hash = '', viewport } = {}) {
-  const ctx = await dashBrowser.newContext(viewport ? { viewport } : {}); const issues = [];
+async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor } = {}) {
+  const ctx = await dashBrowser.newContext({ ...(viewport && { viewport }), ...(deviceScaleFactor && { deviceScaleFactor }) }); const issues = [];
+  const cur = { step }, sent = []; // cur.step: the step tag of the warnings (change it with d.step); sent: what the dashboard sent
   // Count the frames each card draws (data-n on its canvas).
   await ctx.addInitScript(() => { const d = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function (...a) { this.canvas.dataset.n = (+this.canvas.dataset.n || 0) + 1; return d.apply(this, a); }; });
   const page = await ctx.newPage();
-  const note = s => { if (!stopped.has(ctx) && !h.exit) issues.push(`[${step}] ${s}`); }; // after the CLI stops, errors are expected
+  const note = s => { if (!stopped.has(ctx) && !h.exit) issues.push(`[${cur.step}] ${s}`); }; // after the CLI stops, errors are expected
   page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`); });
   page.on('pageerror', e => note('pageerror: ' + e.message));
   page.on('requestfailed', r => note(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
   page.on('response', r => { if (r.status() >= 400) note(`http ${r.status()}: ${r.url()}`); });
+  page.on('websocket', ws => ws.on('framesent', e => { try { sent.push(JSON.parse(e.payload)); } catch {} }));
   await page.goto(`${SITE_ORIGIN}/?port=${livePort}${hash}`);
   const ok = await waitFor(() => page.evaluate(() => document.body.dataset.state === 'live'), 15000);
-  return { ctx, page, issues, connected: ok };
+  return { ctx, page, issues, connected: ok, sent, step: s => { cur.step = s; } };
 }
-// One entry per tab. The dashboard shows one .card per window with a .strip of button.tab, one canvas and one .log per tab
-// (only the active tab's is visible) and one h2 (the active tab's). Each tab is activated in turn so its h2 can be read, then the
-// original active tab is restored. A dashboard without a strip (master) has one card per tab: the card is the tab.
+// One entry per tab. The dashboard shows one .row per window with a .tile per tab (its title line and canvas) and one .log per tab (only the
+// active tab's is shown), and one h2 (the active tab's). Each tile is activated in turn so the h2 can be read, then the original active tile is restored.
+// Both DOMs: the new one (.row > .tile) and master's (.card > .strip button.tab, canvas.active), so the harness gives a baseline there.
 const snap = page => page.evaluate(() => {
   const out = [];
-  document.querySelectorAll('.card').forEach((c, wi) => {
-    const tabs = [...c.querySelectorAll('.strip button.tab')], cvs = [...c.querySelectorAll('canvas')], logs = [...c.querySelectorAll('.log')];
-    const h2 = c.querySelector('h2'), act = tabs.find(t => t.classList.contains('active'));
-    const tab = (i, tb) => { const cv = cvs[i]; return {
-      win: wi, tabs: tabs.length, strip: !!tb, head: h2.textContent, w: cv.width, h: cv.height, n: +cv.dataset.n || 0,
-      cls: (tb ? tb.className + ' ' : '') + cv.className + ' ' + (tb ? '' : c.className),
-      hidden: cv.classList.contains('hidden'), canvasActive: cv.classList.contains('active'), logHidden: logs[i].classList.contains('hidden'),
-      tabActive: !tb || tb.classList.contains('active'), log: [...logs[i].querySelectorAll('div')].map(d => d.textContent),
+  document.querySelectorAll('.row, .card').forEach((r, wi) => {
+    const old = r.classList.contains('card'), tiles = [...r.querySelectorAll(old ? '.strip button.tab' : '.tile')], cvs = [...r.querySelectorAll('canvas')], logs = [...r.querySelectorAll('.log')];
+    const h2 = r.querySelector('h2'), act = tiles.find(t => t.classList.contains('active'));
+    const tab = (i, t) => { const cv = cvs[i]; return {
+      win: wi, tabs: tiles.length, strip: !!t, head: h2.textContent, w: cv.width, h: cv.height, n: +cv.dataset.n || 0,
+      cls: (t ? t.className + ' ' : '') + cv.className + ' ' + (t ? '' : r.className),
+      hidden: cv.classList.contains(old ? 'hidden' : 'noframe'), canvasActive: cv.classList.contains('active'), logHidden: logs[i].classList.contains('hidden'),
+      tabActive: !t || t.classList.contains('active'), log: [...logs[i].querySelectorAll('div')].map(d => d.textContent),
     }; };
-    if (!tabs.length) { out.push(tab(0, null)); return; }
-    const shown = tabs.map((t, i) => tab(i, t)); // as displayed, before any click
-    tabs.forEach((t, i) => { t.click(); shown[i].head = h2.textContent; });
+    if (!tiles.length) { out.push(tab(0, null)); return; }
+    const shown = tiles.map((t, i) => tab(i, t)); // as displayed, before any click
+    tiles.forEach((t, i) => { t.click(); shown[i].head = h2.textContent; });
     act?.click(); out.push(...shown);
   });
   return out;
 });
-// Structure of the dashboard (new layout): windows, tab counts, exactly one shown tab/canvas/log per window and h2 of the shown tab.
-const structure = page => page.evaluate(() => [...document.querySelectorAll('.card')].map(c => {
-  const tabs = [...c.querySelectorAll('.strip button.tab')], cvs = [...c.querySelectorAll('canvas')], logs = [...c.querySelectorAll('.log')];
-  const i = tabs.findIndex(t => t.classList.contains('active'));
-  return { tabs: tabs.length, canvases: cvs.length, logs: logs.length, h2s: c.querySelectorAll('h2').length,
-    activeTabs: tabs.filter(t => t.classList.contains('active')).length, shownCanvases: cvs.filter(v => !v.classList.contains('hidden')).length,
-    activeCanvases: cvs.filter(v => v.classList.contains('active')).length, shownLogs: logs.filter(v => !v.classList.contains('hidden')).length,
-    sameIndex: i >= 0 && !cvs[i].classList.contains('hidden') && !logs[i].classList.contains('hidden'), head: c.querySelector('h2').textContent };
+// Structure of the dashboard: windows, tab counts, exactly one active tile/canvas and shown log per window and the h2 of the active tab.
+const structure = page => page.evaluate(() => [...document.querySelectorAll('.row, .card')].map(r => {
+  const old = r.classList.contains('card'), tiles = [...r.querySelectorAll(old ? '.strip button.tab' : '.tile')], cvs = [...r.querySelectorAll('canvas')], logs = [...r.querySelectorAll('.log')];
+  const i = tiles.findIndex(t => t.classList.contains('active'));
+  return { tabs: tiles.length, canvases: cvs.length, logs: logs.length, h2s: r.querySelectorAll('h2').length,
+    activeTabs: tiles.filter(t => t.classList.contains('active')).length, activeCanvases: cvs.filter(v => v.classList.contains('active')).length,
+    shownLogs: logs.filter(v => !v.classList.contains('hidden')).length,
+    sameIndex: i >= 0 && cvs[i].classList.contains('active') && !logs[i].classList.contains('hidden'), head: r.querySelector('h2').textContent };
 }));
 const painted = c => !/\bnoframe\b/.test(c.cls) && c.w > 0 && c.h > 0 && !c.cls.includes('closed');
 const byUrl = (cards, s) => cards.filter(c => c.head.includes(s));
 function report(step, issues) { console.log(issues.length ? issues.map(i => '  ISSUE ' + i).join('\n') : `  (dashboard clean in step ${step})`); }
 
 
-// New layout only (a strip is present): one card per window, one canvas/log per tab, exactly one of each shown, h2 follows it.
-async function checkStructure(step, page, nTabs, nCards) {
+// One row per window, one canvas/log per tab, exactly one active tile and shown log per window, h2 follows the active tab.
+async function checkStructure(step, page, nTabs, nRows) {
   const st = await structure(page);
-  if (!st.length || !st[0].tabs) return skipNew(step);
-  check(`${step}: ${nCards} window card(s), one h2 each`, st.length === nCards && st.every(c => c.h2s === 1), JSON.stringify(st.map(c => c.h2s)));
+  check(`${step}: ${nRows} window row(s), one h2 each`, st.length === nRows && st.every(c => c.h2s === 1), JSON.stringify(st.map(c => c.h2s)));
   check(`${step}: ${nTabs} tabs, one canvas and one log per tab`, st.reduce((a, c) => a + c.tabs, 0) === nTabs && st.every(c => c.canvases === c.tabs && c.logs === c.tabs), JSON.stringify(st));
-  check(`${step}: exactly one tab, canvas (class active) and log shown per window, h2 of the shown tab`, st.every(c => c.activeTabs === 1 && c.shownCanvases === 1 && c.activeCanvases === 1 && c.shownLogs === 1 && c.sameIndex && c.head.length > 0), JSON.stringify(st));
+  check(`${step}: exactly one active tile, canvas and shown log per window, h2 of the active tab`, st.every(c => c.activeTabs === 1 && c.activeCanvases === 1 && c.shownLogs === 1 && c.sameIndex && c.head.length > 0), JSON.stringify(st));
 }
-const skipNew = step => console.log(`n/a   ${step}: structure (this dashboard has no tab strip)`);
 
 // ---- scenarios ----
 async function scenarioDemo() {
@@ -157,6 +171,7 @@ async function scenarioDemo() {
   if (!check('a demo: live port printed', !!port, port || h.out.slice(-300))) { await stop(h); return; }
   const d = await openDash(port, 'demo', h);
   check('a demo: dashboard connected', d.connected);
+  if (hasInteractive()) check('a demo: interactive by default (control link printed, no flags)', await waitFor(() => /interactive: control link \(single use\) http/.test(h.out), 5000, 100), h.out.slice(0, 300).replace(/#control=\S+/, '#control=…'));
   const got = await waitFor(async () => { const s = await snap(d.page); return s.length >= 3 && s.some(painted) && s.some(c => c.log.length > 3) && s; }, 25000);
   const s = got || await snap(d.page);
   check('a demo: tabs shown (>=3)', s.length >= 3, `${s.length} tabs`);
@@ -185,7 +200,7 @@ async function scenarioOpen() {
   const s = ok || await snap(d.page);
   const home = byUrl(s, '/home')[0], login = s.find(c => c.cls.includes('blocked'));
   check('b open: 2 tabs', s.length === 2, s.map(c => c.head).join(' | '));
-  await checkStructure('b open', d.page, 2, s[0]?.strip ? 1 : 2);
+  await checkStructure('b open', d.page, 2, 1);
   check('b open: normal card has frames', !!home && painted(home), home && `${home.w}x${home.h}`);
   check('b open: click event in dashboard', !!home && home.log.some(l => / click /.test(l)), home?.log.slice(0, 3).join(' / '));
   check('b open: console event in dashboard', !!home && home.log.some(l => /console\.log.*clicked-b/.test(l)));
@@ -197,14 +212,14 @@ async function scenarioOpen() {
   check('b open: SIGINT exits 130, no leftover process', ex?.code === 130 && !h.leftover.length, JSON.stringify(ex) + ' leftover=' + h.leftover);
   report('open', d.issues); await d.ctx.close();
   // A static page emits no screencast frames by itself: the fallback must keep it alive. Wait for its header to show /static and for its
-  // `load` event, settle, then the counter must advance in two separate 3 s windows (fallback fires ~1/s), canvas <= 900x700.
+  // `load` event, settle, then the counter must advance in two separate 3 s windows (fallback fires ~1/s), canvas <= 1600x1200.
   const h2 = cli(['open', '--port', '0', '--no-open', P('/static')]); let d2;
   try {
     const port2 = await h2.port;
     if (check('b static: live port printed', !!port2, h2.out.slice(-300))) {
       d2 = await openDash(port2, 'static', h2);
-      // The card whose h2 shows /static (one card per tab on master, one per window with a strip on the new dashboard).
-      const cur = () => d2.page.evaluate(() => { const c = [...document.querySelectorAll('.card')].find(c => c.querySelector('h2')?.textContent.includes('/static')); const cv = c?.querySelector('canvas.active, canvas:not(.hidden)') || c?.querySelector('canvas');
+      // The row whose h2 shows /static.
+      const cur = () => d2.page.evaluate(() => { const c = [...document.querySelectorAll('.row, .card')].find(c => c.querySelector('h2')?.textContent.includes('/static')); const cv = c?.querySelector('.tile.active canvas, canvas.active');
         return cv && { n: +cv.dataset.n || 0, w: cv.width, h: cv.height, loaded: [...c.querySelectorAll('.log div')].some(d => /\bload\b/.test(d.textContent)) }; });
       const ready = await waitFor(async () => { const f = await cur(); return f && f.loaded && f.w > 0 && f.n > 0; }, 20000);
       await sleep(1500);
@@ -212,7 +227,7 @@ async function scenarioOpen() {
       const f1 = f0 && await waitFor(async () => { const f = await cur(); return f.n > f0.n && f; }, 3000);
       const f2 = f1 && await waitFor(async () => { const f = await cur(); return f.n > f1.n && f; }, 3000);
       const fl = f2 || f1 || f0 || await cur();
-      check('b static: static tab keeps getting frames (two 3 s windows), canvas <= 900x700', !!f2 && fl.w <= 900 && fl.h <= 700, `ready=${!!ready} n0=${f0?.n} n1=${f1?.n} n2=${f2?.n} ${fl?.w}x${fl?.h}`);
+      check('b static: static tab keeps getting frames (two 3 s windows), canvas <= 1600x1200', !!f2 && fl.w <= 1600 && fl.h <= 1200, `ready=${!!ready} n0=${f0?.n} n1=${f1?.n} n2=${f2?.n} ${fl?.w}x${fl?.h}`);
     }
   } finally {
     if (d2) stopped.add(d2.ctx);
@@ -258,13 +273,13 @@ async function scenarioRun() {
 }
 
 // Interactive: --interactive, the control link the runner prints (its dashboard origin swapped for the local one).
-// Only a dashboard with a tab strip and a runner with --interactive have it (master: n/a).
-const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'strip'") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
+// Only a dashboard with tiles and a runner with --interactive have it (older checkouts: n/a).
+const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'tiles'") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
 const jsonl = f => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const inputs = (f, kind, tabId) => jsonl(f).filter(e => e.type === 'event' && e.ev.type === 'node:input' && e.ev.kind === kind && (!tabId || e.tabId === tabId));
 async function scenarioInteractive() {
   console.log('\n== d. interactive (take control, popup follow, typing, reload, give back)');
-  if (!hasInteractive()) { console.log('n/a   d interactive: this checkout has no --interactive / tab strip'); return []; }
+  if (!hasInteractive()) { console.log('n/a   d interactive: this checkout has no --interactive / tiles'); return []; }
   const logFile = path.join(RUN, 'interactive.jsonl');
   const h = cli(['open', '--interactive', '--port', '0', '--no-open', P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
   if (!check('d interactive: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
@@ -272,8 +287,9 @@ async function scenarioInteractive() {
   if (!check('d interactive: control link printed', !!link, h.out.slice(-300))) { await stop(h); return []; }
   const d = await openDash(port, 'interactive', h, { hash: link, viewport: { width: 1300, height: 900 } }); const page = d.page;
   check('d interactive: dashboard connected', d.connected);
+  d.step('interactive');
   await waitFor(() => page.evaluate(() => !!document.querySelector('canvas.active:not(.noframe)')), 20000);
-  const tabsOf = () => page.$$eval('.strip button.tab', ts => ts.map(t => t.textContent + (t.classList.contains('active') ? '*' : '')));
+  const tabsOf = () => page.$$eval('.tile', ts => ts.map(t => t.textContent + (t.classList.contains('active') ? '*' : '')));
   const frac = async (fx, fy) => { const b = await page.evaluate(() => { const c = document.querySelector('canvas.active'), r = c.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, W: c.width, H: c.height }; });
     const k = Math.min(b.w / b.W, b.h / b.H), dw = b.W * k; await page.mouse.click(b.l + (b.w - dw) / 2 + fx * dw, b.t + fy * b.H * k); };
   await page.click('.take'); await sleep(1500);
@@ -281,6 +297,8 @@ async function scenarioInteractive() {
   // the log's node:input event has no w/h: the size shows in the frames the runner then sends
   check('d interactive: take logged and the controlled canvas is wider than 900 px', take0.length === 1 && (await page.evaluate(() => document.querySelector('canvas.active').width)) > 900, JSON.stringify(take0.map(t => t.ev)));
   const first = take0[0]?.tabId;
+  const take1 = d.sent.find(m => m.type === 'take');
+  check('d interactive: the first take already carries the expanded size (>= 1000 px wide)', !!take1 && take1.w >= 1000, JSON.stringify(take1));
   await frac(0.1, 0.05);
   check('d interactive: popup opened and active, control followed it', await waitFor(async () => { const t = await tabsOf(); const k = inputs(logFile, 'take'); return t.length === 2 && /\*$/.test(t[1]) && k.length === 2 && k[1].tabId !== first; }, 8000), (await tabsOf()).join('|'));
   const pop = inputs(logFile, 'take')[1]?.tabId;
@@ -295,7 +313,7 @@ async function scenarioInteractive() {
   await frac(0.1, 0.35); // close me
   check('d interactive: popup closed, opener active again and controlled', await waitFor(async () => { const t = await tabsOf(); const k = inputs(logFile, 'take'); return /\*$/.test(t[0] || '') && k.length === 3 && k[2].tabId === first; }, 8000), (await tabsOf()).join('|') + ' ' + inputs(logFile, 'take').length);
   const before = (await tabsOf()).join('|'), takes = inputs(logFile, 'take').length;
-  const disabled = await page.evaluate(() => { const t = [...document.querySelectorAll('.strip button.tab.closed')]; t.forEach(b => b.click()); return t.map(b => b.disabled && b.getAttribute('aria-disabled') === 'true'); });
+  const disabled = await page.evaluate(() => { const t = [...document.querySelectorAll('.tile.closed')]; t.forEach(b => b.click()); return t.map(b => b.getAttribute('aria-disabled') === 'true'); });
   await sleep(600);
   check('d interactive: clicking the closed tab (grace period) does nothing', disabled.length === 1 && disabled[0] && (await tabsOf()).join('|') === before && inputs(logFile, 'take').length === takes, `${disabled} ${before}`);
   const docs = () => jsonl(logFile).filter(e => e.type === 'event' && e.tabId === first && e.ev.type === 'doc-start').length, n0 = docs();
@@ -307,12 +325,203 @@ async function scenarioInteractive() {
   stopped.add(d.ctx); await stop(h); report('interactive', d.issues); await d.ctx.close(); return d.issues;
 }
 
+// Geometry helpers (run in the dashboard page).
+const boxes = page => page.evaluate(() => [...document.querySelectorAll('.row')].map(r => { const b = e => { const x = e.getBoundingClientRect(); return { x: x.x, y: x.y, w: x.width, h: x.height }; };
+  return { row: b(r), tiles: [...r.querySelectorAll('.tile')].map(b) }; }));
+const near = (a, b, tol = 2) => Math.abs(a - b) <= tol;
+const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, name), scale: 'css' });
+
+async function scenarioTiles() {
+  console.log('\n== e. one window, several tabs side by side (open, no --interactive)');
+  if (!hasInteractive()) { console.log('n/a   e tiles: this checkout has no tiles'); return []; }
+  const h = cli(['open', '--port', '0', '--no-open', P('/home?auto'), P('/slow'), P('/static')]); const port = await h.port;
+  if (!check('e tiles: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
+  const d = await openDash(port, 'tiles', h, { viewport: { width: 1440, height: 900 } }); const page = d.page;
+  check('e tiles: dashboard connected', d.connected);
+  const drawn = await waitFor(() => page.evaluate(() => { const t = [...document.querySelectorAll('.tile canvas')]; return t.length === 3 && t.every(c => c.width > 0 && +c.dataset.n > 0); }), 25000);
+  check('e tiles: 3 tiles in one row, every canvas drawn (width > 0)', !!drawn, JSON.stringify(await page.$$eval('.tile canvas', cs => cs.map(c => c.width))));
+  const bx = await boxes(page);
+  const t = bx[0]?.tiles || [];
+  check('e tiles: one row, tiles side by side with equal width and the same top', bx.length === 1 && t.length === 3 && t.every((x, i) => near(x.y, t[0].y, 1) && near(x.w, t[0].w) && x.w > 200 && (!i || x.x > t[i - 1].x + t[i - 1].w - 1)), JSON.stringify(t.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
+  check('e tiles: the row fills the width of the page', bx[0] && bx[0].row.w >= 1440 * 0.9, JSON.stringify(bx[0]?.row));
+  const act = () => page.$$eval('.tile', ts => ts.map(t => t.classList.contains('active') ? getComputedStyle(t).outlineWidth + ' ' + getComputedStyle(t).outlineStyle + ' ' + getComputedStyle(t).outlineColor : ''));
+  const a0 = await act();
+  check('e tiles: exactly one active tile, with a 2 px solid outline', a0.filter(Boolean).length === 1 && /^2px solid rgb\(/.test(a0.find(Boolean)) && !/0, 0, 0, 0/.test(a0.find(Boolean)), a0.join('|'));
+  const i0 = a0.findIndex(Boolean), i1 = (i0 + 1) % 3, head0 = await page.textContent('.row h2');
+  await page.click(`.tile:nth-child(${i1 + 1}) .thead`);
+  const a1 = await act();
+  check('e tiles: clicking another tile moves the active outline (and the row header)', a1.filter(Boolean).length === 1 && !!a1[i1] && (await page.textContent('.row h2')) !== head0, a1.map(Boolean).join(',') + ' ' + head0);
+  await checkStructure('e tiles', page, 3, 1);
+  await shot(page, '1-one-window-several-tabs.png');
+  // Without --interactive the Take control button is visible but disabled, with the reason.
+  const tb = await page.$eval('.take', b => { const r = b.getBoundingClientRect(); return { vis: !b.hidden && r.width > 0, dis: b.disabled, title: b.title, desc: b.getAttribute('aria-description'), text: b.textContent }; });
+  check('e tiles: no --interactive: Take control shown, disabled, with tooltip and aria-description', tb.vis && tb.dis && tb.text === 'Take control' && tb.title === 'Start the run with --interactive to take control' && tb.desc === tb.title, JSON.stringify(tb));
+  await page.click('.take', { force: true, timeout: 1500 }).catch(() => {}); await sleep(300);
+  check('e tiles: the disabled button does nothing', await page.evaluate(() => !document.body.classList.contains('has-ctl')) && !d.sent.some(m => m.type === 'take'));
+  // Under 760 px: rows stack, tiles wrap, the page does not scroll sideways.
+  await page.setViewportSize({ width: 600, height: 900 }); await sleep(500);
+  const nar = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, tiles: [...document.querySelectorAll('.tile')].map(t => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width]; }) }));
+  check('e tiles: under 760 px tiles wrap and the page has no horizontal scroll', nar.sw <= nar.cw && nar.tiles.every(x => x[0] >= 0 && x[0] + x[2] <= nar.cw + 1) && nar.tiles[1][1] > nar.tiles[0][1], JSON.stringify(nar));
+  stopped.add(d.ctx); const ex = await stop(h);
+  check('e tiles: SIGINT exits 130, no leftover process', ex?.code === 130 && !h.leftover.length, JSON.stringify(ex) + ' leftover=' + h.leftover);
+  report('tiles', d.issues); await d.ctx.close(); return d.issues;
+}
+
+// Two windows (two BrowserContexts) with --interactive: rows, take control (full-area layout, size sent after it), frames at the sharper
+// device scale factor, give back. A `run` script adds a second context with attachLive (the CLI makes the first one, at scale factor 2).
+async function scenarioWindows() {
+  console.log('\n== f. two windows: rows, take control (expanded tile), sharper frames, give back');
+  if (!hasInteractive()) { console.log('n/a   f windows: this checkout has no --interactive / tiles'); return []; }
+  const logFile = path.join(RUN, 'windows.jsonl'), script = path.join(RUN, 'windows.mjs');
+  fs.writeFileSync(script, `import { attachLive } from ${JSON.stringify(pathToFileURL(path.join(REPO, 'src', 'index.mjs')).href)};
+export default async ({ context, page, live }) => {
+  console.log('dsf ' + await page.evaluate(() => devicePixelRatio) + ' vp ' + page.viewportSize().width);
+  await page.goto(${JSON.stringify(P('/click'))});
+  await (await context.newPage()).goto(${JSON.stringify(P('/home?auto'))});
+  await (await context.newPage()).goto(${JSON.stringify(P('/slow'))});
+  const c2 = await context.browser().newContext({ viewport: { width: 1024, height: 640 } }); await attachLive(c2, { live });
+  await (await c2.newPage()).goto(${JSON.stringify(P('/static'))});
+  await (await c2.newPage()).goto(${JSON.stringify(P('/slow'))});
+  await new Promise(r => setTimeout(r, 240000));
+};`);
+  const h = cli(['run', '--interactive', '--port', '0', '--no-open', script], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
+  if (!check('f windows: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
+  const link = await waitFor(() => (h.out.match(/control link[^\n]*?(http:\/\/127\.0\.0\.1:\d+\/\?port=\d+(#control=\S+))/) || [])[2], 15000, 100);
+  if (!check('f windows: control link printed', !!link, h.out.slice(-300))) { await stop(h); return []; }
+  const d = await openDash(port, 'windows', h, { hash: link, viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 }); const page = d.page;
+  check('f windows: dashboard connected', d.connected);
+  const ready = await waitFor(() => page.evaluate(() => document.querySelectorAll('.row').length === 2 && document.querySelectorAll('.tile').length === 5 && [...document.querySelectorAll('.tile canvas')].every(c => c.width > 0 && +c.dataset.n > 0)), 30000);
+  check('f windows: 2 rows, 5 tiles, every canvas drawn', !!ready, JSON.stringify(await page.$$eval('.row', rs => rs.map(r => [...r.querySelectorAll('canvas')].map(c => c.width)))));
+  check('f windows: the CSS viewport stays 1280 wide', /vp 1280/.test(h.out), (h.out.match(/dsf \d+ vp \d+/) || [])[0]);
+  await checkStructure('f windows', page, 5, 2);
+  const out = await boxes(page), r = out.map(x => x.row);
+  check('f windows: rows share the height equally, tiles per row 3 and 2, no row overlaps', out.length === 2 && near(r[0].h, r[1].h, 2) && r[1].y >= r[0].y + r[0].h - 1 && out[0].tiles.length === 3 && out[1].tiles.length === 2, JSON.stringify(r.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
+  check('f windows: each row has its own active outline', await page.evaluate(() => [...document.querySelectorAll('.row')].every(r => r.querySelectorAll('.tile.active').length === 1 && getComputedStyle(r.querySelector('.tile.active')).outlineWidth === '2px')));
+  const takeBtns = await page.$$eval('.take', bs => bs.map(b => !b.hidden && !b.disabled));
+  check('f windows: with the control link both rows can take control', takeBtns.length === 2 && takeBtns.every(Boolean), takeBtns.join());
+  await shot(page, '2-two-windows.png');
+  // Make the "Click" tab (window 1) the active one, then take control.
+  await page.click('.tile:has(.ttl:text-is("Click")) .thead');
+  check('f windows: clicking the Click tile makes it the active one of its row', await page.evaluate(() => document.querySelector('.row:first-child .tile.active .ttl')?.textContent === 'Click'), 'row1 active');
+  const before = await boxes(page), tileBefore = before[0].tiles.find((_, i) => i === 0);
+  const nSent = d.sent.length;
+  await page.click('.row:first-child .take'); d.step('windows control');
+  await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000);
+  const ctl = await page.evaluate(() => { const r = document.querySelector('.row.ctl'), t = r?.querySelector('.tile.active'), x = t?.getBoundingClientRect(), hd = document.querySelector('header').getBoundingClientRect();
+    return { tile: x && { x: x.x, y: x.y, w: x.width, h: x.height }, hdr: hd.height, vw: innerWidth, vh: innerHeight, otherRows: [...document.querySelectorAll('.row:not(.ctl)')].map(o => getComputedStyle(o).display), otherTiles: [...(r?.querySelectorAll('.tile:not(.active)') || [])].map(o => getComputedStyle(o).display),
+      view: t?.querySelector('.view').getBoundingClientRect().toJSON(), title: t?.querySelector('.ttl').textContent }; });
+  const availH = ctl.vh - ctl.hdr;
+  check('f windows: controlled tile fills >= 90% of the width and of the height under the header', ctl.tile && ctl.tile.w >= 0.9 * ctl.vw && ctl.tile.h >= 0.9 * availH && ctl.tile.y >= ctl.hdr - 1, JSON.stringify({ ...ctl.tile, vw: ctl.vw, availH }));
+  check('f windows: the header stays visible; other rows and tiles are hidden', ctl.hdr > 20 && ctl.otherRows.every(x => x === 'none') && ctl.otherTiles.every(x => x === 'none') && ctl.title === 'Click', JSON.stringify({ r: ctl.otherRows, t: ctl.otherTiles, title: ctl.title }));
+  const takes = await waitFor(() => { const t = d.sent.slice(nSent).filter(m => m.type === 'take'); return t.length && t; }, 5000, 100) || [];
+  const want = { w: Math.min(2560, Math.round(ctl.view.width * 2)), h: Math.min(1600, Math.round(ctl.view.height * 2)) };
+  check('f windows: the take size is the expanded tile\'s device-pixel size (larger than the small tile before)', takes.length >= 1 && near(takes[0].w, want.w, 3) && near(takes[0].h, want.h, 3) && takes[0].w > tileBefore.w * 2, JSON.stringify({ first: takes[0], want, small: [tileBefore.w * 2, tileBefore.h * 2].map(Math.round) }));
+  check('f windows: the runner logged exactly one take', await waitFor(() => inputs(logFile, 'take').length === 1, 5000), String(inputs(logFile, 'take').length));
+  const wide = await waitFor(async () => (await page.evaluate(() => document.querySelector('.row.ctl .tile.active canvas').width)) >= 1920, 15000, 200);
+  const sharp = await waitFor(() => page.evaluate(() => document.querySelector('.row.ctl .tile.active canvas').width), 15000, 200);
+  check('f windows: controlled canvas is >= 1.5x the CSS viewport width (CLI browser renders at 2x)', !!wide, `canvas ${sharp}px for a 1280 css px viewport`);
+  // A click on the canvas lands on the page button (pointer mapping with the sharper frames).
+  const geo = await page.evaluate(() => { const c = document.querySelector('.row.ctl .tile.active canvas'), r = c.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, W: c.width, H: c.height }; });
+  const k = Math.min(geo.w / geo.W, geo.h / geo.H), dw = geo.W * k;
+  await page.mouse.click(geo.l + (geo.w - dw) / 2 + 0.5 * dw, geo.t + 0.65 * geo.H * k);
+  check('f windows: a click on the expanded tile reaches the page (device scale factor 2 mapping)', await waitFor(() => jsonl(logFile).some(e => e.type === 'event' && e.ev.type === 'console.log' && /clicked-ctl/.test(JSON.stringify(e.ev))), 8000, 200), 'no clicked-ctl in the runner log');
+  await shot(page, '3-control-mode.png');
+  // Resizing the page resizes the expanded tile: a view message follows with the new device-pixel size.
+  const nView = d.sent.length; await page.setViewportSize({ width: 1200, height: 800 });
+  const vw = await waitFor(() => d.sent.slice(nView).find(m => m.type === 'view'), 5000, 100);
+  const nv = await page.evaluate(() => document.querySelector('.row.ctl .tile.active .view').getBoundingClientRect().toJSON());
+  check('f windows: resizing sends a view message with the new tile size', !!vw && near(vw.w, Math.round(nv.width * 2), 3) && near(vw.h, Math.round(nv.height * 2), 3), JSON.stringify({ vw, nv: [nv.width * 2, nv.height * 2] }));
+  await page.setViewportSize({ width: 1440, height: 900 }); await sleep(600);
+  await page.click('.row.ctl .take'); d.step('windows give back');
+  await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000);
+  await sleep(500);
+  const after = await boxes(page);
+  const same = after.length === before.length && after.every((o, i) => o.tiles.length === before[i].tiles.length && near(o.row.x, before[i].row.x) && near(o.row.y, before[i].row.y) && near(o.row.w, before[i].row.w) && near(o.row.h, before[i].row.h) && o.tiles.every((t, j) => ['x', 'y', 'w', 'h'].every(f => near(t[f], before[i].tiles[j][f]))));
+  check('f windows: give back restores the same rows and tiles (count and boxes within 2 px)', same, JSON.stringify({ before: before.map(b => b.tiles.map(t => Math.round(t.x))), after: after.map(b => b.tiles.map(t => Math.round(t.x))) }));
+  check('f windows: after give back Take control is offered again in both rows and the runner logged a release', (await page.$$eval('.take', bs => bs.map(b => b.textContent + (b.disabled ? '!' : '')))).join() === 'Take control,Take control' && await waitFor(() => inputs(logFile, 'release').length >= 1, 5000), '');
+  await shot(page, '4-after-give-back.png');
+  stopped.add(d.ctx); const ex = await stop(h);
+  check('f windows: SIGINT exits 130, no leftover process', ex?.code === 130 && !h.leftover.length, JSON.stringify(ex) + ' leftover=' + h.leftover);
+  report('windows', d.issues); await d.ctx.close(); return d.issues;
+}
+
+// A row with more tiles than fit scrolls sideways: a new active tab is scrolled into view, and give back restores the scroll.
+async function scenarioScroll() {
+  console.log('\n== h. row scroll: active tile visible, give back restores scrollLeft');
+  if (!hasInteractive()) { console.log('n/a   h scroll: this checkout has no --interactive / tiles'); return []; }
+  const script = path.join(RUN, 'scroll.mjs');
+  fs.writeFileSync(script, `export default async ({ context, page }) => {
+  await page.goto(${JSON.stringify(P('/click'))});
+  for (let i = 0; i < 5; i++) await (await context.newPage()).goto(${JSON.stringify(P('/slow'))});
+  await new Promise(r => setTimeout(r, 120000));
+};`);
+  const h = cli(['run', '--interactive', '--port', '0', '--no-open', script]); const port = await h.port;
+  if (!check('h scroll: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
+  const link = await waitFor(() => (h.out.match(/control link[^\n]*?(http:\/\/127\.0\.0\.1:\d+\/\?port=\d+(#control=\S+))/) || [])[2], 15000, 100);
+  if (!check('h scroll: control link printed', !!link, h.out.slice(-300))) { await stop(h); return []; }
+  const d = await openDash(port, 'scroll', h, { hash: link, viewport: { width: 1000, height: 700 } }); const page = d.page;
+  await waitFor(() => page.evaluate(() => document.querySelectorAll('.tile').length === 6), 30000);
+  await sleep(800);
+  // Activate the last tile on purpose, with a DOM click (Playwright's click would scroll it into view itself): only showTile() can bring it in sight.
+  await page.evaluate(() => { document.querySelector('.tile').click(); }); await sleep(300);
+  await page.evaluate(() => { document.querySelector('.tiles').scrollLeft = 0; }); await sleep(200);
+  await page.evaluate(() => { document.querySelector('.tile:last-child').click(); }); await sleep(400);
+  const inside = () => page.evaluate(() => { const r = document.querySelector('.tiles').getBoundingClientRect(), t = document.querySelector('.tile.active').getBoundingClientRect(); return t.left >= r.left - 2 && t.right <= r.right + 2; });
+  const ov = await page.evaluate(() => { const t = document.querySelector('.tiles'); return { sw: t.scrollWidth, cw: t.clientWidth, sl: t.scrollLeft }; });
+  check('h scroll: 6 tiles overflow the row, and the newest (active) tile is scrolled into view', ov.sw > ov.cw + 50 && ov.sl > 0 && await inside(), JSON.stringify(ov));
+  const before = await page.evaluate(() => document.querySelector('.tiles').scrollLeft);
+  await page.click('.take'); d.step('scroll control');
+  await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000); await sleep(400);
+  await page.click('.row.ctl .take'); d.step('scroll give back');
+  await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000); await sleep(400);
+  const after = await page.evaluate(() => document.querySelector('.tiles').scrollLeft);
+  check('h scroll: give back restores scrollLeft (within 2 px) and the active tile is inside the row', near(after, before, 2) && await inside(), JSON.stringify({ before, after }));
+  // A short viewport: the controlled row has no 240 px minimum, so it fits and the picture is shown whole (contain).
+  await page.setViewportSize({ width: 900, height: 200 }); await sleep(300);
+  await page.click('.take'); d.step('scroll short viewport');
+  await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000); await sleep(600);
+  const sh = await page.evaluate(() => { const r = document.querySelector('.row.ctl').getBoundingClientRect(), v = document.querySelector('.row.ctl .tile.active .view').getBoundingClientRect(); return { rowBottom: r.bottom, vh: innerHeight, viewH: v.height, viewBottom: v.bottom, sy: document.documentElement.scrollHeight }; });
+  check('h scroll: in control mode at 900x200 the row fits the viewport and the picture area has height', sh.rowBottom <= sh.vh + 1 && sh.viewH > 20 && sh.viewBottom <= sh.vh + 1, JSON.stringify(sh));
+  await page.click('.row.ctl .take'); d.step('scroll give back 2');
+  await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000);
+  await page.setViewportSize({ width: 1000, height: 700 }); await sleep(300);
+  // Keyboard: Enter and Space activate a tile; a closed tile is not focusable (tabindex -1) and aria-disabled.
+  const kb = await page.evaluate(() => { const t = [...document.querySelectorAll('.tile')][0]; t.focus(); return { ti: t.tabIndex }; });
+  await page.keyboard.press('Enter');
+  check('h scroll: Enter on a focused tile activates it', await page.evaluate(() => document.querySelectorAll('.tile')[0].classList.contains('active')), JSON.stringify(kb));
+  await page.evaluate(() => document.querySelectorAll('.tile')[2].focus()); await page.keyboard.press('Space');
+  check('h scroll: Space on a focused tile activates it', await page.evaluate(() => document.querySelectorAll('.tile')[2].classList.contains('active')));
+  const fo = await page.evaluate(() => { const t = document.querySelectorAll('.tile')[3]; t.focus(); return getComputedStyle(t).outlineStyle; });
+  await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab');
+  const fv = await page.evaluate(() => { const t = document.activeElement; return t?.classList.contains('tile') ? getComputedStyle(t).outlineStyle : 'n/a:' + t?.tagName; });
+  check('h scroll: a keyboard-focused tile shows a dashed focus outline, distinct from the solid active one', fv === 'dashed', fo + ' ' + fv);
+  stopped.add(d.ctx); const ex = await stop(h);
+  check('h scroll: SIGINT exits 130, no leftover process', ex?.code === 130 && !h.leftover.length, JSON.stringify(ex) + ' leftover=' + h.leftover);
+  report('scroll', d.issues); await d.ctx.close(); return d.issues;
+}
+
+
+// `demo` is interactive unless turned off: --no-interactive and E2EBOT_INTERACTIVE=0 (any falsy spelling) keep it view only; open stays opt-in.
+async function scenarioOptOut() {
+  console.log('\n== g. demo interactive by default, opt-out, open stays opt-in');
+  if (!hasInteractive()) { console.log('n/a   g opt-out: this checkout has no tiles / --interactive (master)'); return []; } // on this checkout it always runs
+  const issues = [];
+  for (const [name, args, env, want] of [['demo --no-interactive', ['demo', '--no-interactive'], {}, false], ['demo E2EBOT_INTERACTIVE=Off', ['demo'], { E2EBOT_INTERACTIVE: 'Off' }, false], ['demo E2EBOT_INTERACTIVE=1', ['demo'], { E2EBOT_INTERACTIVE: '1' }, true], ['open (no flag)', ['open', P('/static')], {}, false]]) {
+    const h = cli([...args, '--port', '0', '--no-open'], { env }); const port = await h.port;
+    if (!check(`g ${name}: live port printed`, !!port, h.out.slice(-300))) { await stop(h); continue; }
+    await sleep(1200);
+    check(`g ${name}: ${want ? 'prints' : 'does not print'} the control link`, /control link/.test(h.out) === want, h.out.replace(/#control=\S+/, '#control=…').slice(0, 300));
+    const ex = await stop(h); check(`g ${name}: SIGINT exits 130, no leftover process`, ex?.code === 130 && !h.leftover.length, JSON.stringify(ex) + ' leftover=' + h.leftover);
+  }
+  return issues;
+}
+
 // ---- main ----
 console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioInteractive]) {
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut]) {
     try { all.push(...((await sc()) || [])); } catch (e) { check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
   }
 } finally {
@@ -326,4 +535,5 @@ const ALLOWED = [
 const bad = all.filter(i => !ALLOWED.some(re => re.test(i)));
 console.log(`\nDashboard console/network issues total: ${all.length} (${bad.length} unexpected)`); for (const i of all) console.log('  ' + i);
 check('no unexpected dashboard console errors, page errors or failed requests', bad.length === 0, bad.slice(0, 3).join(' | '));
+check('no printed harness line holds a control token (whole, prefix, suffix or any 12-char window)', (!hasInteractive() || secrets.size > 0) && !printed.some(l => /#control=(?!<redacted>)/.test(l) || leaks(l)), hasInteractive() ? `${secrets.size} known token strings` : 'n/a: no control link on this checkout');
 console.log(failures ? `\n${failures} FAIL` : '\nall PASS'); process.exit(failures ? 1 : 0);

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
-import { parseInput } from '../src/live-server.mjs';
+import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
@@ -362,11 +362,57 @@ test('remote input: trusted click, key presses, Enter submits, composed text', a
   await s.done();
 });
 
+test('remote input: a mouse up naming an evicted frame still releases the button; other input on it is dropped', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  await p.evaluate(() => { window.ev = []; for (const t of ['mousedown', 'mouseup', 'wheel']) addEventListener(t, () => window.ev.push(t), true); });
+  const old = s.v.seq.get(id), at = (action, extra = {}) => sendj(s.v, { type: 'mouse', tabId: id, action, button: action === 'move' ? 'none' : 'left', clicks: 1, x: 0.5, y: 0.5, seq: old, ...extra });
+  at('move'); at('down');
+  await until(async () => (await p.evaluate(() => window.ev)).includes('mousedown'), 3000, 'mouse down');
+  for (let i = 0; i < 70; i++) s.live.frame(id, Buffer.from('x'), null); // more frames than the geometry cache keeps: seq `old` is gone
+  at('up');
+  await until(async () => (await p.evaluate(() => window.ev)).includes('mouseup'), 3000, 'mouse up released the button');
+  sendj(s.v, { type: 'wheel', tabId: id, x: 0.5, y: 0.5, dx: 0, dy: 100, seq: old }); await sleep(500);
+  assert.ok(!(await p.evaluate(() => window.ev)).includes('wheel'), 'a wheel on an evicted frame stays dropped');
+  await s.done();
+});
+
+test('remote input: the mouse-up fallback needs a seq the server issued in the current block epoch', async () => {
+  const s = await setupInteractive();
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
+  const id = await control(s, p);
+  const old = s.v.seq.get(id), up = seq => sendj(s.v, { type: 'mouse', tabId: id, action: 'up', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq });
+  const dropped = async f => { const n = s.live.stats.inputsDropped; f(); await sleep(300); return s.live.stats.inputsDropped - n; };
+  for (let i = 0; i < 70; i++) s.live.frame(id, Buffer.from('x'), { epoch: 1, w: 800, h: 600 }); // evicts `old`, sets the latest geometry
+  const last = s.live.stats.inputsDropped;
+  up(old); await sleep(300); assert.equal(s.live.stats.inputsDropped, last, 'evicted but issued: not dropped');
+  assert.equal(await dropped(() => up(999999)), 1, 'a never-issued seq is dropped');
+  s.live.block(id, true); s.live.block(id, false); // new epoch; the owner was released by the block
+  const owners = () => s.v.msgs.filter(m => m.type === 'owner' && m.tabId === id && m.mine === true).length, had = owners();
+  sendj(s.v, { type: 'take', tabId: id }); await until(() => owners() > had, 3000, 'a new mine:true after the unblock and retake');
+  s.live.frame(id, Buffer.from('x'), { epoch: 2, w: 800, h: 600 });
+  assert.equal(await dropped(() => up(old)), 1, 'a seq from before the block is dropped');
+  assert.equal(await dropped(() => up(0)), 1, 'seq 0 was never issued');
+  assert.equal(await dropped(() => up(4294967301)), 1, 'a seq above u32 is dropped by parseInput');
+  await s.done();
+});
+
+test('issuedInEpoch: u32 wraparound, seq 0, never-issued and pre-epoch seqs', () => {
+  assert.equal(issuedInEpoch(5, 10, 3), true); assert.equal(issuedInEpoch(2, 10, 3), false); assert.equal(issuedInEpoch(11, 10, 3), false);
+  assert.equal(issuedInEpoch(0, 10, 0), false, 'seq 0 never issued');
+  // Block at 0xfffffffd: the epoch starts at 0xfffffffe; the counter has wrapped to 2 since.
+  assert.equal(issuedInEpoch(0xffffffff, 2, 0xfffffffe), true, 'before the wrap, same epoch');
+  assert.equal(issuedInEpoch(1, 2, 0xfffffffe), true, 'after the wrap, same epoch');
+  assert.equal(issuedInEpoch(0xfffffffd, 2, 0xfffffffe), false, 'from before the block');
+  assert.equal(issuedInEpoch(3, 2, 0xfffffffe), false, 'not issued yet');
+});
+
 test('remote input: parseInput drops every malformed message', () => {
   const ok = { type: 'mouse', tabId: 't', action: 'down', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq: 3 };
   assert.ok(parseInput(ok));
   for (const bad of [null, [], 'x', { ...ok, tabId: '' }, { ...ok, tabId: 'x'.repeat(65) }, { ...ok, x: 1.01 }, { ...ok, y: -0.1 }, { ...ok, x: NaN },
-    { ...ok, seq: 1.5 }, { ...ok, seq: -1 }, { ...ok, seq: undefined }, { ...ok, clicks: 4 }, { ...ok, action: 'up', clicks: { a: 1 } }, { ...ok, action: 'up', clicks: 1e9 },
+    { ...ok, seq: 1.5 }, { ...ok, seq: -1 }, { ...ok, seq: 0x100000000 }, { ...ok, action: "up", seq: 4294967301 }, { ...ok, seq: undefined }, { ...ok, clicks: 4 }, { ...ok, action: 'up', clicks: { a: 1 } }, { ...ok, action: 'up', clicks: 1e9 },
     { ...ok, button: 'none' }, { ...ok, action: 'drag' }, { type: 'key', tabId: 't', action: 'down', key: 'x'.repeat(33) }, { type: 'key', tabId: 't', action: 'press', key: 'a' },
     { type: 'text', tabId: 't', text: '' }, { type: 'text', tabId: 't', text: 'x'.repeat(4097) }, { type: 'wheel', tabId: 't', x: 0, y: 0, seq: 1, dx: Infinity, dy: 0 }, { type: 'eval', tabId: 't' }])
     assert.equal(parseInput(bad), null, JSON.stringify(bad));
@@ -512,20 +558,19 @@ test('remote input: take with w,h sharpens the picture of the controlled tab; vi
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   const width = () => jpegSize(s.v.last.get(id))?.w;
   await until(() => s.v.last.has(id), 8000, 'frame'); await sleep(500);
-  assert.ok(width() <= 900, 'default size ' + width());
+  assert.ok(width() > 1000 && width() <= 1600, 'default size ' + width());
   sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
-  await until(() => width() > 900, 8000, 'sharper frames, width ' + width());
-  assert.ok(width() <= 1280);
-  sendj(s.v, { type: 'view', tabId: id, w: 1000, h: 700 });
-  await until(() => width() > 900 && width() <= 1000, 8000, 'view size, width ' + width());
+  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
+  await until(() => width() <= 900, 8000, 'controlled size, width ' + width());
+  sendj(s.v, { type: 'view', tabId: id, w: 700, h: 500 });
+  await until(() => width() > 600 && width() <= 700, 8000, 'view size, width ' + width());
   // Input still maps on the sharper frames (the geometry is the CSS viewport, not the picture size).
   const seq0 = s.v.seq.get(id); await until(() => s.v.seq.get(id) > seq0, 5000);
   sendj(s.v, { type: 'release', tabId: id });
-  await until(async () => { const n = s.v.frames.get(id); await sleep(400); return width() <= 900 && s.v.frames.get(id) > n; }, 8000, 'default size again, width ' + width());
+  await until(async () => { const n = s.v.frames.get(id); await sleep(400); return width() > 1000 && s.v.frames.get(id) > n; }, 8000, 'default size again, width ' + width());
   // A non-owner's view is dropped.
   const other = viewer(s.live.port); await other.open(); sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
-  sendj(other, { type: 'view', tabId: id, w: 1280, h: 800 }); await sleep(800); assert.ok(width() <= 900, 'non-owner view dropped');
+  sendj(other, { type: 'view', tabId: id, w: 600, h: 400 }); await sleep(800); assert.ok(width() > 1000, 'non-owner view dropped');
   other.ws.close(); await s.done();
 });
 
@@ -547,15 +592,15 @@ test('remote input: a slow release does not clear the view of a newer owner', as
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   const width = () => jpegSize(s.v.last.get(id))?.w;
   sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 }); await until(() => width() > 900, 8000, 'sharp');
+  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 }); await until(() => width() <= 900, 8000, 'controlled size');
   sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(300);
   const up = p.keyboard.up.bind(p.keyboard); p.keyboard.up = async k => { await sleep(3500); return up(k); }; // outlasts the 2 s dispatch timeout
   sendj(s.v, { type: 'release', tabId: id }); await sleep(100);
-  sendj(s.v, { type: 'take', tabId: id, w: 1000, h: 700 });
-  await until(() => width() > 900 && width() <= 1000, 8000, 'new owner view');
+  sendj(s.v, { type: 'take', tabId: id, w: 700, h: 500 });
+  await until(() => width() > 600 && width() <= 700, 8000, 'new owner view');
   await sleep(5000); // the slow release has ended by now
   const n = s.v.frames.get(id); await until(() => s.v.frames.get(id) > n + 2, 5000);
-  assert.ok(width() > 900 && width() <= 1000, 'view kept, width ' + width());
+  assert.ok(width() > 600 && width() <= 700, 'view kept, width ' + width());
   await s.done();
 });
 
@@ -563,14 +608,14 @@ test('remote input: sharper picture ends with the control (block) and never rest
   const s = await setupInteractive({ block: [BASE + '/login'] }, { viewport: { width: 1280, height: 800 } });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 });
-  await until(() => s.v.last.has(id) && jpegSize(s.v.last.get(id)).w > 900, 8000, 'sharp');
+  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 });
+  await until(() => s.v.last.has(id) && jpegSize(s.v.last.get(id)).w <= 900, 8000, 'controlled size');
   await p.goto(BASE + '/login'); await until(() => s.live.isBlocked(id), 5000, 'blocked');
   const n = s.v.frames.get(id) || 0; await sleep(1500);
   assert.equal(s.v.frames.get(id) || 0, n, 'no frames of a blocked tab');
   await p.goto(BASE + '/ok'); await until(() => !s.live.isBlocked(id), 5000, 'unblocked');
   const n2 = s.v.frames.get(id); await until(() => s.v.frames.get(id) > n2 + 1, 8000, 'frames again');
-  assert.ok(jpegSize(s.v.last.get(id)).w <= 900, 'default size after the block ended control');
+  assert.ok(jpegSize(s.v.last.get(id)).w > 1000, 'default size after the block ended control');
   await s.done();
 });
 
@@ -601,7 +646,7 @@ test('fallback frames of a static page are scaled like the screencast and never 
   await until(() => v.frames.get(id) > 0, 8000, 'first frame'); const f0 = v.frames.get(id);
   await until(() => v.frames.get(id) > f0 + 2, 8000, 'fallback frames');
   const size = jpegSize(v.last.get(id));
-  assert.ok(size && size.w <= 900 && size.h <= 700, JSON.stringify(size));
+  assert.ok(size && size.w <= 1600 && size.h <= 1200, JSON.stringify(size));
   assert.deepEqual(await p.evaluate(() => window.__metricsEv), [], 'the page saw its metrics change');
   await att.detach(); await ctx.close(); await live.close();
 });
@@ -631,11 +676,11 @@ test('remote input: a controlled tab with a size streams ~30 fps, 10 fps otherwi
   await until(() => s.v.last.has(id), 8000, 'frame');
   const before = await rate();
   sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 1280, h: 800 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
-  await until(() => jpegSize(s.v.last.get(id)).w > 900, 8000, 'sharp');
+  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
+  await until(() => jpegSize(s.v.last.get(id)).w <= 900, 8000, 'controlled size');
   const owned = await rate();
   sendj(s.v, { type: 'release', tabId: id });
-  await until(() => jpegSize(s.v.last.get(id)).w <= 900, 8000, 'default size');
+  await until(() => jpegSize(s.v.last.get(id)).w > 1000, 8000, 'default size');
   const after = await rate();
   console.log(`# fps before ${before}, owned ${owned}, after release ${after}`);
   assert.ok(before <= 12, 'default rate ' + before); assert.ok(owned > 8 && owned > 1.8 * before, 'owned rate ' + owned + ' vs ' + before); assert.ok(after <= 12, 'rate after release ' + after);
@@ -1336,19 +1381,19 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
     const bctx = await browser.newContext(); const att = await attachLive(bctx, { live, block: ['/login'] });
     const a = await bctx.newPage(); await a.goto(BASE + '/ok'); const b = await bctx.newPage(); await b.goto(BASE + '/login');
     live.event(att.tabIdOf(a), { type: 'weird', ts: 'not-a-date' });
-    await pg.waitForFunction(() => document.querySelectorAll('.card').length === 1 && document.querySelectorAll('.card .tab').length === 2 && document.querySelector('.card .tab.blocked'), null, { timeout: 10000 });
-    await pg.click('.tab:not(.blocked)'); // a new tab takes focus: the blocked one is active until then
+    await pg.waitForFunction(() => document.querySelectorAll('.row').length === 1 && document.querySelectorAll('.row .tile').length === 2 && document.querySelector('.row .tile.blocked'), null, { timeout: 10000 });
+    await pg.click('.tile:not(.blocked)'); // a new tab takes focus: the blocked one is active until then
     await pg.waitForFunction(() => document.querySelector('canvas.active:not(.noframe)'), null, { timeout: 10000 });
     assert.ok((await pg.evaluate(() => document.body.innerText)).includes('--:--:--.--- weird'), 'bad ts guarded');
-    assert.equal(await pg.evaluate(() => document.querySelectorAll('.tab.blocked').length), 1);
-    await pg.click('.tab.blocked'); // the blocked tab is the active one: the card header shows it
-    await pg.waitForFunction(() => document.querySelector('.card.blocked h2'), null, { timeout: 5000 });
-    assert.match(await pg.evaluate(() => document.querySelector('.card.blocked h2').textContent), /blocked/);
+    assert.equal(await pg.evaluate(() => document.querySelectorAll('.tile.blocked').length), 1);
+    await pg.click('.tile.blocked'); // the blocked tab is the active one: the card header shows it
+    await pg.waitForFunction(() => document.querySelector('.row.blocked h2'), null, { timeout: 5000 });
+    assert.match(await pg.evaluate(() => document.querySelector('.row.blocked h2').textContent), /blocked/);
     await a.close();
-    await pg.waitForFunction(() => document.querySelectorAll('.tab.closed').length === 1);
-    await pg.waitForFunction(() => document.querySelectorAll('.tab').length === 1, null, { timeout: 6000 });
+    await pg.waitForFunction(() => document.querySelectorAll('.tile.closed').length === 1);
+    await pg.waitForFunction(() => document.querySelectorAll('.tile').length === 1, null, { timeout: 6000 });
     await att.detach(); await bctx.close(); await live.close();
-    await pg.waitForFunction(() => document.querySelectorAll('.card').length === 0 && document.body.dataset.state !== 'live');
+    await pg.waitForFunction(() => document.querySelectorAll('.row').length === 0 && document.body.dataset.state !== 'live');
     assert.deepEqual(errs.filter(e => !/ERR_CONNECTION_REFUSED|WebSocket connection/.test(e)), []);
     await ctx.close();
   } finally { dash.close(); }

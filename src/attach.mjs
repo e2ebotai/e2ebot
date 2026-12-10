@@ -6,7 +6,7 @@ import fs from 'node:fs';
 const sleep = ms => new Promise(r => setTimeout(r, ms).unref?.()); // never keeps the process alive on its own
 const tapSrc = fs.readFileSync(new URL('./tap.js', import.meta.url), 'utf8');
 const TAP_LATE = `(${tapSrc})({ late: true })`;
-const SCREENCAST = { format: 'jpeg', quality: 55, maxWidth: 900, maxHeight: 700 };
+const SCREENCAST = { format: 'jpeg', quality: 80, maxWidth: 1600, maxHeight: 1200 };
 const contexts = new WeakMap(); // BrowserContext -> { handler, ready }: the binding and init script are registered once
 const RESERVED = () => {}; // handler placeholder while an attach is in progress
 
@@ -331,7 +331,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       } while (rec.recastAgain);
     } finally { rec.recasting = false; }
   }
-  const SHARP_QUALITY = 85;
+  const SHARP_QUALITY = 90;
 
   const emitNode = (rec, type, d = {}) => {
     if (detached || rec.closed || rec.blocked) return;

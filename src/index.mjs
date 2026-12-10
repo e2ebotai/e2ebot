@@ -12,6 +12,7 @@ export { createLive, attachLive, showDashboard, openUrl, blockMatcher, cleanUrl,
 
 export const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
 const flag = v => v === '1' || v === 'true';
+const off = v => ['0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase());
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
 export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
@@ -26,6 +27,7 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   if (flag(env.E2EBOT_VALUES)) o.values = true;
   if (flag(env.E2EBOT_FULL_URLS)) o.fullUrls = true;
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
+  else if (off(env.E2EBOT_INTERACTIVE)) o.interactive = false; // an explicit "no": the demo then stays view only
   if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
   return o;
 }

@@ -31,7 +31,7 @@ One socket, both directions. Frames and events flow as before; input goes the ot
 Input lets anyone who can send it drive the browser with the script's cookies. It is **off by default** and gated
 twice.
 
-1. **Opt-in**: `--interactive` (CLI), `E2EBOT_INTERACTIVE=1`, `interactive: true` (`liveView`, `createLive`,
+1. **Opt-in**: `--interactive` (CLI; `npx e2ebot demo` turns it on by default, `--no-interactive` or `E2EBOT_INTERACTIVE=0|false|no|off` turns it off), `E2EBOT_INTERACTIVE=1`, `interactive: true` (`liveView`, `createLive`,
    Playwright Test `use.e2ebot`). Without it the server ignores every message (as before) and `maxPayload` stays 1 KiB.
 2. **Single-use claim, then a session token.** With `interactive`, `createLive` makes a random claim (128 bits,
    base64url). `live.controlUrl` is the dashboard URL plus `#control=<runId>.<claim>`; the runner prints it and opens
@@ -87,8 +87,8 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
 - Control ends on `release`, when the owner socket closes, when the tab is blocked or closes, and when the attachment
   goes away. Each end releases held mouse buttons and keys in the page (no stuck Shift or pressed button).
 - A blocked tab (`--block`) can never be taken: the runner answers `{"type":"owner","tabId","mine":false}`.
-- While an owner has sent a size, the tab's screencast runs as JPEG q85 at up to `w`×`h` (restarted; the viewport and
-  device scale factor are untouched). It returns to the default (q55, 900×700) on release, owner gone, block, close,
+- While an owner has sent a size, the tab's screencast runs as JPEG q90 at up to `w`×`h` (restarted; the viewport and
+  device scale factor are untouched). It returns to the default (q80, 1600×1200) on release, owner gone, block, close,
   detach or queue overflow, and is never restarted while blocked.
 
 ## Runner side
@@ -118,23 +118,31 @@ pinch zoom, page scale ≠ 1 or an offset viewport has no geometry, so it cannot
 
 ## Dashboard side (`site/`)
 
-- One card per window (`win` of the tab and snapshot messages; a tab without it is a window of its own). Top to bottom:
-  a tab strip (a badge with the first letter of the host and the title, truncated; the active one highlighted; blocked
-  tabs show `host · blocked`; closed tabs fade and leave after the grace period), the toolbar (reload button, the one
-  `h2` with `tabId · status · url` of the active tab, Take control / Give back), the picture, the active tab's event
-  log. Every tab keeps its own canvas, frame state, `seq` and log; the visible canvas has class `active`, the others
-  `hidden`. Clicking a strip tab activates it. A new tab becomes active (Chrome focuses new tabs and popups); when the
-  active tab closes, the active one becomes its opener if still open, else the tab to its right, else to its left.
-- Control is per window: **Take control** sets `win.ctl` and sends `take{tabId: active, w, h}` (`w`,`h`: the picture
-  area in device pixels, clamped like the runner does); **Give back** clears it and sends `release`. While `win.ctl`,
-  whenever the active tab changes (click, new tab, closed tab) the dashboard sends the key ups held on the old tab,
-  `release` for it (the runner lets go of held buttons) and then `take` for the new one, so control follows a popup
-  and comes back to the opener. A tab that cannot be taken (blocked) stays active without control and is taken again
-  when it opens. `owner mine:false` for the active open tab clears `win.ctl` (taken elsewhere or refused); the
-  `mine:false` answering the dashboard's own `release` is counted and ignored. Taking another window gives the first
-  back. Input goes only to the owned, active, open tab; a stale `mine:true` is answered with `release`.
-- While controlled, the card is the only one shown, large, with an amber border; a resize of the picture area sends
-  `view{tabId,w,h}` (debounced 300 ms). The reload button (shown only while controlled) sends `reload{tabId: active}`.
+- One row per window (`win` of the tab and snapshot messages; a tab without it is a window of its own); rows share the
+  height equally. A row has a slim bar (window label, the one `h2` with `tabId · status · url` of the active tab, the
+  reload button, Take control / Give back), all tabs of the window side by side as tiles of equal width (min 220 px,
+  the row scrolls sideways beyond that; under 760 px rows stack and tiles wrap), and the active tab's event log
+  (about 70 px). A tile has a title line (a badge with the first letter of the host and the title; blocked tabs show
+  `host · blocked`; closed tabs fade and leave after the grace period) and that tab's live canvas: every open tab is
+  drawn, not only the active one. The active tile has a 2 px blue outline (class `active`). Every tab keeps its own
+  canvas, frame state, `seq` and log. Clicking a tile activates it. A new tab becomes active (Chrome focuses new tabs
+  and popups); when the active tab closes, the active one becomes its opener if still open, else the tab to its right,
+  else to its left.
+- Control is per window: **Take control** sets `win.ctl`, applies the control layout and only then sends
+  `take{tabId: active, w, h}` (`w`,`h`: the expanded tile's picture area in device pixels, clamped like the runner does);
+  **Give back** clears it and sends `release`. While `win.ctl`, whenever the active tab changes (click, new tab, closed
+  tab) the dashboard sends the key ups held on the old tab, `release` for it (the runner lets go of held buttons) and
+  then `take` for the new one, so control follows a popup and comes back to the opener. A tab that cannot be taken
+  (blocked) stays active without control and is taken again when it opens. `owner mine:false` for the active open tab
+  clears `win.ctl` (taken elsewhere or refused); the `mine:false` answering the dashboard's own `release` is counted
+  and ignored. Taking another window gives the first back. Input goes only to the owned, active, open tab; a stale
+  `mine:true` is answered with `release`.
+- Without a control link (no `--interactive`, or a refused claim) every row shows the Take control button disabled,
+  with a tooltip and `aria-description`: "Start the run with --interactive to take control" (or the refused text).
+- While controlled, the window's active tile is the only thing shown under the page header: it fills the whole area, with
+  an amber border, and its log stays under it; the other rows and tiles are hidden, and Give back brings the same
+  grid back. A resize of the picture area sends `view{tabId,w,h}` (debounced 300 ms). The reload button (shown only
+  while controlled) sends `reload{tabId: active}`.
 - Pointer: `pointerdown` captures the pointer; `mousedown` sends `down` with `e.detail` as click count (double/triple
   click); moves are throttled to one per animation frame. The canvas uses `object-fit: contain; object-position: top
   center`, so the image rectangle is computed from `canvas.width/height` and `getBoundingClientRect`; a press outside
@@ -156,7 +164,7 @@ await page.goto('https://site.test/signup');
 await page.waitForURL('**/welcome', { timeout: 0 }); // person solves the check from the dashboard
 ```
 
-`npx e2ebot demo --interactive` ends with a toy check (`/test/human`): the checkbox only accepts a trusted click after
+`npx e2ebot demo` (interactive by default) ends with a toy check (`/test/human`): the checkbox only accepts a trusted click after
 real mouse movement; the bot fails it, then waits 5 minutes for a person.
 
 ## Security summary (fail closed)
@@ -177,8 +185,12 @@ real mouse movement; the bot fails it, then waits 5 minutes for a person.
    pairing code confirmed in the terminal, or a dashboard served from `127.0.0.1` by the runner, would close it.
 2. Bot checks may still fail because the browser is headless (fingerprint), whatever the input quality. A headed or
    the person's own Chrome over CDP is a separate track.
-3. Latency: frames come as the page changes, at most 10 per second (30 while a tab is controlled with a size), JPEG q55 up to 900×700 (q85 at the card's size
+3. Latency: frames come as the page changes, at most 10 per second (30 while a tab is controlled with a size), JPEG q80 up to 1600×1200 (q90 at the tile's size
    while controlled). Fine for clicks and typing and for a slider CAPTCHA.
 4. JavaScript dialogs (`alert`, `confirm`) are not shown; the script handles them as before.
 5. AltGr on Windows arrives as Ctrl+Alt; HTML5 drag-and-drop and file pickers do not work.
 6. A `live.ask(page, 'Solve the check')` banner on the card, resolved on `release`, would let the script ask for help.
+
+## Device scale factor 2
+
+The CLI starts its own Chromium with `--force-device-scale-factor=2`, so it renders at 2x. Frames are up to 2x the CSS viewport. Tiles stay under the SCREENCAST cap (1600x1200). The controlled tab gets up to the viewer's device size, clamped at 2560x1600. The CSS viewport does not change. Frame geometry (`deviceWidth` and `deviceHeight`) stays in CSS pixels. The dashboard sends pointer positions as fractions of the frame, so click mapping is the same at any scale. Browsers that you launch yourself keep their own settings.

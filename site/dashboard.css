@@ -32,32 +32,42 @@ button{font:inherit;cursor:pointer}
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important}.bw-cursor{display:none}}
 
-/* Live grid fills the viewport: --cols/--rows come from the tab count. */
-#grid{display:none;flex:1;min-height:0;gap:10px;padding:10px;grid-template-columns:repeat(var(--cols,3),minmax(0,1fr));grid-template-rows:repeat(var(--rows,1),minmax(260px,1fr))}
-body.has-cards #grid{display:grid}
+/* Live grid: one row per window (equal heights), one tile per tab (equal widths) side by side. */
+#grid{display:none;flex:1;min-height:0;flex-direction:column;gap:10px;padding:10px;overflow-y:auto}
+body.has-cards #grid{display:flex}
 body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=connecting]) #grid{display:none}
-@media (max-width:760px){#grid{grid-template-columns:1fr;grid-template-rows:none;grid-auto-rows:420px}}
-.card{background:#1b1b1b;border:1px solid #333;border-radius:6px;overflow:hidden;display:flex;flex-direction:column;min-height:0}
-.card h2{font-size:12px;margin:0;padding:6px 8px;background:#262626;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
-.card .bar{display:flex;align-items:center;background:#262626;flex:none;min-width:0}.card .bar h2{flex:1;min-width:0}
-.take{flex:none;margin:2px 6px;padding:1px 10px;border-radius:5px;border:1px solid #2f6f4a;background:#173524;color:#86efac;font-size:12px}.take:hover{background:#1f4a32}
-.take.on{border-color:#a16207;background:#422006;color:#fde68a}.take[hidden]{display:none}
+.row{flex:1 1 0;min-height:240px;display:flex;flex-direction:column;min-width:0;background:#1b1b1b;border:1px solid #333;border-radius:6px;overflow:hidden}
+.bar{display:flex;align-items:center;gap:6px;height:26px;background:#262626;flex:none;min-width:0;padding-left:8px}
+.wl{flex:none;color:#9ca3af;font-size:12px}.wl:empty{display:none}
+.row h2{flex:1;min-width:0;font-size:12px;margin:0;padding:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.take{flex:none;margin:2px 6px 2px 0;padding:0 10px;border-radius:5px;border:1px solid #2f6f4a;background:#173524;color:#86efac;font-size:12px;line-height:20px}.take:hover:not(:disabled){background:#1f4a32}
+.take.on{border-color:#a16207;background:#422006;color:#fde68a}.take[hidden]{display:none}.take:disabled{opacity:.5;cursor:not-allowed}
 .kb{position:absolute;left:-9999px;width:1px;height:1px;opacity:0}
-.card.ctl{border-color:#f59e0b;box-shadow:0 0 0 2px #f59e0b55}.card.ctl canvas.active{cursor:crosshair}
-body.has-ctl .card:not(.ctl){display:none}body.has-ctl #grid{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
-.view{flex:1;min-height:0;display:flex;flex-direction:column}
-.card canvas{flex:1;min-height:0;width:100%;height:100%;display:block;object-fit:contain;object-position:top center;background:#0d0d0d}
-.ph{flex:1;min-height:80px;display:none;align-items:center;justify-content:center;background:#2c2c2c;color:#aaa}
-.card canvas.noframe{display:none}.card canvas.noframe+.ph{display:flex}
-.card .hidden,.card canvas.hidden+.ph.hidden{display:none!important}
-.strip{display:flex;gap:2px;padding:4px 4px 0;background:#1d1d1d;overflow-x:auto;flex:none;scrollbar-width:none}
-.tab{display:flex;align-items:center;gap:6px;flex:0 1 160px;min-width:56px;padding:4px 10px;border:0;border-radius:8px 8px 0 0;background:#232323;color:#999;font-size:12px}.tab:hover{background:#2c2c2c}
-.tab.active{background:#262626;color:#f2f2f2}.tab.blocked{color:#fca5a5}.tab.closed{opacity:.55}
+.tiles{flex:1;min-height:0;display:flex;gap:6px;padding:6px;overflow-x:auto;overflow-y:hidden}
+.tile{flex:1 1 0;min-width:220px;min-height:0;display:flex;flex-direction:column;background:#161616;border:1px solid #333;border-radius:4px;outline:2px solid transparent;outline-offset:-2px;cursor:pointer;overflow:hidden}
+.tile.active{outline-color:#60a5fa;border-color:#60a5fa}
+.tile:focus-visible{outline:2px dashed #facc15;outline-offset:-2px}
+.tile.blocked .thead{color:#fca5a5}.tile.closed{opacity:.55}
+.thead{display:flex;align-items:center;gap:6px;height:22px;padding:0 8px;background:#232323;color:#bbb;font-size:12px;flex:none}.tile.active .thead{background:#262626;color:#f2f2f2}
 .fav{flex:none;width:16px;height:16px;border-radius:50%;background:#3a3a3a;color:#ddd;font-size:10px;line-height:16px;text-align:center}
 .ttl{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.reload{flex:none;margin:2px 0 2px 6px;padding:0 8px;border-radius:5px;border:1px solid #444;background:#2e2e2e;color:#ddd;font-size:14px;line-height:20px}.reload:hover:not(:disabled){background:#3a3a3a}.reload:disabled{opacity:.4;cursor:default}.reload[hidden]{display:none}
-.card.closed{opacity:.55}
-.log{flex:none;height:96px;overflow:auto;font:11px/1.45 ui-monospace,Menlo,monospace;padding:4px 8px;white-space:pre-wrap;background:#141414;border-top:1px solid #2a2a2a}
+/* The picture area is sized by layout only (canvas and placeholder fill it), so its size never depends on the frame. */
+.view{position:relative;flex:1;min-height:0}
+.view canvas{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:contain;object-position:top center;background:#0d0d0d}
+.ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#2c2c2c;color:#aaa}
+.view canvas.noframe{display:none}.view canvas.noframe+.ph{display:flex}
+.logs{flex:none;height:70px;background:#141414;border-top:1px solid #2a2a2a;min-height:0}
+.log{height:100%;overflow:auto;font:11px/1.45 ui-monospace,Menlo,monospace;padding:4px 8px;white-space:pre-wrap}.log.hidden{display:none}
+.reload{flex:none;padding:0 8px;border-radius:5px;border:1px solid #444;background:#2e2e2e;color:#ddd;font-size:14px;line-height:18px}.reload:hover:not(:disabled){background:#3a3a3a}.reload:disabled{opacity:.4;cursor:default}.reload[hidden]{display:none}
+/* Control: the controlled window's active tile fills the area under the header; other rows and tiles are hidden. */
+body.has-ctl .row:not(.ctl){display:none}body.has-ctl #grid{padding:0;gap:0;overflow:hidden}
+.row.ctl{flex:1;min-height:0;border-color:#f59e0b;border-radius:0;box-shadow:inset 0 0 0 2px #f59e0b55}
+.row.ctl .tiles{padding:0;gap:0;overflow:hidden}.row.ctl .tile:not(.active){display:none}.row.ctl .tile{min-width:0;border-radius:0;border:0;outline-color:#f59e0b}
+.row.ctl .logs{height:50px}.row.ctl canvas.active{cursor:crosshair}
+@media (max-width:760px){
+  #grid{overflow-y:auto}.row{flex:none;min-height:0}.tiles{flex-wrap:wrap;overflow:visible;flex:none}.tile{flex:1 1 100%;height:240px}
+  body.has-ctl .row.ctl{flex:1;min-height:0}body.has-ctl .row.ctl .tiles{flex:1;flex-wrap:nowrap}body.has-ctl .row.ctl .tile{height:auto;flex:1 1 0}
+}
 
 /* Simplified Chrome mockups with an animated click (coordinates inside a 460px-wide frame). */
 .bw{position:relative;flex:none;width:460px;max-width:100%;height:290px;margin:0 0 22px;border:1px solid #3a3a3a;border-radius:12px;overflow:hidden;background:#111;text-align:left;font:13px/1.35 system-ui,sans-serif;color:#e8eaed;box-shadow:0 12px 40px #0008}
