@@ -12,6 +12,7 @@ import { withLegacyEnv } from './legacy-env.mjs';
 export const RUNS_PORT = 8786;
 const MAX_FILE = 4096;
 const MAX_LABEL = 120;
+const MAX_BACKLOG = 1024 * 1024;
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 export const stateDir = () => process.env.E2EBOT_STATE_DIR || path.join(os.homedir(), '.e2ebot');
@@ -41,26 +42,47 @@ function ensureDir() {
   }
 }
 
+export const stateHash = () => crypto.createHash('sha256').update(path.resolve(stateDir())).digest('hex').slice(0, 12);
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const warnOnce = msg => { if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + msg); } };
+const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const TMP_MAX_AGE = 60000;
+const ours = st => typeof process.getuid !== 'function' || st.uid === process.getuid();
 
-/** Writes this run's record; returns { remove() }. Never throws: without a trusted directory nothing is registered. */
+// Reads one record file: a regular file of ours, not a symlink, within the size cap. Null otherwise.
+function readRecord(f) {
+  let fd;
+  try {
+    const l = fs.lstatSync(f);
+    if (!l.isFile() || l.size > MAX_FILE || !ours(l)) return null;
+    fd = fs.openSync(f, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_FILE || !ours(st) || st.ino !== l.ino || st.dev !== l.dev) return null;
+    return JSON.parse(fs.readFileSync(fd, 'utf8'));
+  } catch { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+
+/** Writes this run's record; returns { remove() }. Never throws: without a trusted directory or a safe, free id nothing is registered. */
 export function registerRun({ runId, port, label, origins }) {
-  const dir = ensureDir();
   const none = { remove() {} };
+  if (typeof runId !== 'string' || !SAFE_ID.test(runId) || runId === '.' || runId === '..') { warnOnce(`run id "${String(runId).slice(0, 40)}" is not usable as a file name; this run is not listed`); return none; }
+  const dir = ensureDir();
   if (!dir) return none;
   const file = path.join(dir, runId + '.json');
   const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
   try {
     const rec = { v: 1, runId, pid: process.pid, port, label: cleanLabel(label), origins, startedAt: Date.now() };
     fs.writeFileSync(tmp, JSON.stringify(rec), { flag: 'wx', mode: 0o600 });
-    fs.renameSync(tmp, file);
+    fs.linkSync(tmp, file); // exclusive: never replaces another run's record
+    fs.unlinkSync(tmp);
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch {}
-    if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + e.message); }
+    warnOnce(e.code === 'EEXIST' ? `run id ${runId} is already registered; this run is not listed` : e.message);
     return none;
   }
   let removed = false;
-  const unlink = () => { try { fs.unlinkSync(file); } catch {} };
+  // Only removes the file while it still holds this run's pid and id.
+  const unlink = () => { try { const r = readRecord(file); if (r && r.pid === process.pid && r.runId === runId) fs.unlinkSync(file); } catch {} };
   const onExit = () => unlink();
   process.on('exit', onExit);
   return { remove() { if (removed) return; removed = true; process.off('exit', onExit); unlink(); } };
@@ -78,12 +100,14 @@ export function readRuns() {
   let names; try { names = fs.readdirSync(dir); } catch { return []; }
   const out = [];
   for (const n of names) {
-    if (!n.endsWith('.json')) continue;
     const f = path.join(dir, n);
+    if (n.startsWith('.tmp-')) { // leftover of an interrupted atomic write
+      try { const st = fs.lstatSync(f); if (st.isFile() && ours(st) && Date.now() - st.mtimeMs > TMP_MAX_AGE) fs.unlinkSync(f); } catch {}
+      continue;
+    }
+    if (!n.endsWith('.json')) continue;
     try {
-      const st = fs.lstatSync(f);
-      if (!st.isFile() || st.size > MAX_FILE) continue;
-      const r = JSON.parse(fs.readFileSync(f, 'utf8'));
+      const r = readRecord(f);
       if (!valid(r) || r.runId + '.json' !== n) continue;
       if (!alive(r.pid)) { try { fs.unlinkSync(f); } catch {} continue; }
       out.push(r);
@@ -125,14 +149,15 @@ export function defaultLabel(cwd = process.cwd()) {
  * The index server: ws://127.0.0.1:<port>/runs sends { type: 'runs', runs } to each viewer (only the runs that list the
  * viewer's Origin), on connect and whenever that list changes. GET /status answers for health checks.
  */
-export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, pollMs = 1000, onIdle } = {}) {
+export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, pollMs = 1000, pingMs = 10000, onIdle } = {}) {
   const allowedSet = new Set((Array.isArray(origins) ? origins : String(origins || withLegacyEnv().E2EBOT_ORIGINS || 'https://e2e.bot').split(',')).map(s => s.trim()).filter(Boolean).map(s => new URL(s).origin));
   let boundPort = null, closed = false, runs = [], emptySince = Date.now(), timer = null;
   const clients = new Set();
   const hostOk = req => boundPort !== null && req.headers.host === `127.0.0.1:${boundPort}`;
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/status' && hostOk(req)) {
-      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ app: 'e2ebot-runs', version: VERSION, runs: runs.length, viewers: clients.size }));
+      emptySince = Date.now(); // a health check counts as activity: a just-confirmed index does not exit right away
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ app: 'e2ebot-runs', version: VERSION, runs: runs.length, viewers: clients.size, stateHash: stateHash(), origins: [...allowedSet] }));
     }
     res.writeHead(404).end();
   });
@@ -145,18 +170,22 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
   const push = ws => {
     if (ws.readyState !== 1) return;
     const msg = JSON.stringify({ type: 'runs', runs: visible(ws) });
+    if (ws.bufferedAmount > MAX_BACKLOG) { ws.terminate(); return; } // a stalled viewer is dropped
     if (msg !== ws.last) { ws.last = msg; ws.send(msg); }
   };
   wss.on('connection', (ws, req) => {
-    ws.origin = req.headers.origin; ws.last = null; clients.add(ws);
+    ws.origin = req.headers.origin; ws.last = null; ws.alive = true; clients.add(ws);
+    ws.on('pong', () => { ws.alive = true; });
     ws.on('close', () => clients.delete(ws)); ws.on('error', () => {}); ws.on('message', () => {});
     runs = readRuns(); push(ws);
   });
+  let hb = null;
+  const beat = () => { for (const c of clients) { if (!c.alive) { c.terminate(); continue; } c.alive = false; try { c.ping(); } catch {} } };
   const tick = () => {
     runs = readRuns();
     for (const c of clients) push(c);
     if (runs.length || clients.size) emptySince = Date.now();
-    else if (Date.now() - emptySince >= idleMs) { clearInterval(timer); onIdle?.(); }
+    else if (Date.now() - emptySince >= idleMs) { clearInterval(timer); clearInterval(hb); onIdle?.(); }
   };
   return {
     server, wss,
@@ -164,12 +193,12 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
     listen() {
       return new Promise((res, rej) => {
         const onErr = e => { server.off('listening', onOk); rej(e.code === 'EADDRINUSE' ? Object.assign(new Error(`e2ebot: port ${port} is in use`), { code: e.code }) : e); };
-        const onOk = () => { server.off('error', onErr); boundPort = server.address().port; runs = readRuns(); emptySince = Date.now(); timer = setInterval(tick, pollMs); timer.unref?.(); res(boundPort); };
+        const onOk = () => { server.off('error', onErr); boundPort = server.address().port; runs = readRuns(); emptySince = Date.now(); timer = setInterval(tick, pollMs); timer.unref?.(); hb = setInterval(beat, pingMs); hb.unref?.(); res(boundPort); };
         server.once('error', onErr).once('listening', onOk).listen(port, '127.0.0.1');
       });
     },
     async close() {
-      closed = true; clearInterval(timer);
+      closed = true; clearInterval(timer); clearInterval(hb);
       for (const c of clients) { try { c.terminate(); } catch {} }
       await new Promise(r => wss.close(() => r()));
       await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });

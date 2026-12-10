@@ -9,7 +9,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
-import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir } from '../src/runs.mjs';
+import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
@@ -1579,7 +1579,7 @@ test('runs index: Origin/Host checks, list on connect, updates, origin filtering
     assert.deepEqual(w.msgs[2].runs.map(r => r.runId), ['run-c']);
     const [code, body] = await get('/status'); assert.equal(code, 200);
     const j = JSON.parse(body);
-    assert.deepEqual(j, { app: 'e2ebot-runs', version: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version, runs: 2, viewers: 2 });
+    assert.deepEqual(j, { app: 'e2ebot-runs', version: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version, runs: 2, viewers: 2, stateHash: stateHash(), origins: [ORIGIN, OTHER] });
     a.remove(); c.remove(); w.close(); v.terminate();
     await until(() => idled, 8000, 'idle exit');
   } finally { await idx.close(); }
@@ -1606,4 +1606,94 @@ test('CLI runs: starts the index detached, a second call reuses it, a foreign se
     try { execFileSync('pkill', ['-f', `__runs-serve ${free}`]); } catch {}
     await until(async () => !(await status(free)), 5000, 'index stopped');
   }
+});
+
+test('registry: an unsafe run id is not registered (no file outside the runs dir, no file at all)', () => withState(async dir => {
+  const out = path.join(dir, 'x.json'); fs.writeFileSync(out, 'keep');
+  for (const id of ['../x', '..', '.', 'a/b', 'a'.repeat(65), '']) {
+    const errs = await quiet(() => { registerRun(rec({ runId: id })).remove(); });
+    assert.ok(errs.length <= 1, id);
+  }
+  assert.equal(fs.readFileSync(out, 'utf8'), 'keep'); assert.deepEqual(fs.readdirSync(dir), ['x.json'], 'nothing registered');
+}));
+
+test('registry: a duplicate run id does not overwrite, and the first record survives the second run ending', () => withState(async dir => {
+  const f = path.join(dir, 'runs', 'run-dup-1.json');
+  const a = registerRun(rec({ runId: 'run-dup-1', port: 9001 }));
+  const before = fs.readFileSync(f, 'utf8');
+  const errs = await quiet(() => { registerRun(rec({ runId: 'run-dup-1', port: 9002 })).remove(); });
+  assert.ok(errs.length <= 1); if (errs.length) assert.match(errs[0], /already registered|disabled/);
+  assert.equal(fs.readFileSync(f, 'utf8'), before); assert.deepEqual(fs.readdirSync(path.join(dir, 'runs')), ['run-dup-1.json'], 'no temp left');
+  a.remove(); assert.ok(!fs.existsSync(f));
+}));
+
+test('registry: remove leaves a file that holds another pid', () => withState(dir => {
+  const f = path.join(dir, 'runs', 'run-own-1.json');
+  const a = registerRun(rec({ runId: 'run-own-1' }));
+  const j = JSON.parse(fs.readFileSync(f, 'utf8')); fs.writeFileSync(f, JSON.stringify({ ...j, pid: process.pid + 1 }));
+  a.remove(); assert.ok(fs.existsSync(f), 'foreign record kept');
+}));
+
+test('registry: reader ignores a symlink record and an oversized record', () => withState(dir => {
+  registerRun(rec()); const d = path.join(dir, 'runs');
+  const good = { v: 1, runId: 'run-sym', pid: process.pid, port: 1, label: '', origins: [], startedAt: 1 };
+  const target = path.join(dir, 'target.json'); fs.writeFileSync(target, JSON.stringify(good));
+  fs.symlinkSync(target, path.join(d, 'run-sym.json'));
+  fs.writeFileSync(path.join(d, 'run-big2.json'), JSON.stringify({ ...good, runId: 'run-big2', pad: 'y'.repeat(5000) }));
+  assert.deepEqual(readRuns().map(r => r.runId), ['run-abc-123456']);
+  assert.ok(fs.existsSync(target));
+}));
+
+test('registry: old temp files are reaped, fresh ones kept', () => withState(dir => {
+  registerRun(rec()); const d = path.join(dir, 'runs');
+  const oldF = path.join(d, '.tmp-1-aaaa'), newF = path.join(d, '.tmp-1-bbbb');
+  fs.writeFileSync(oldF, '{}'); fs.writeFileSync(newF, '{}');
+  const t = new Date(Date.now() - 120000); fs.utimesSync(oldF, t, t);
+  readRuns();
+  assert.ok(!fs.existsSync(oldF), 'old temp removed'); assert.ok(fs.existsSync(newF), 'fresh temp kept');
+}));
+
+test('runs index: a viewer that misses a pong is terminated; /status has stateHash and origins and resets the idle timer', () => withState(async () => {
+  let idled = false;
+  const idx = createRunsIndex({ port: 0, origins: [ORIGIN], idleMs: 1200, pollMs: 100, pingMs: 200, onIdle: () => { idled = true; } });
+  const port = await idx.listen();
+  try {
+    const ws = await connect(port); let closed = false; ws.on('close', () => { closed = true; });
+    ws._receiver.removeAllListeners('ping'); // never answers pings: half-open
+    await until(() => closed, 4000, 'viewer terminated');
+    const get = () => new Promise(r => http.get({ host: '127.0.0.1', port, path: '/status' }, x => { let b = ''; x.on('data', d => { b += d; }).on('end', () => r(JSON.parse(b))); }));
+    const j = await get();
+    assert.equal(j.stateHash, stateHash()); assert.match(j.stateHash, /^[0-9a-f]{12}$/); assert.deepEqual(j.origins, [ORIGIN]);
+    for (let i = 0; i < 6; i++) { await sleep(300); await get(); } // 1.8 s of polling: longer than idleMs
+    assert.ok(!idled, 'status requests reset the idle timer');
+    await until(() => idled, 5000, 'idle exit');
+  } finally { await idx.close(); }
+}));
+
+test('CLI runs: --port 0 is refused; an index with another state dir or origin is refused', async () => {
+  const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
+  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', ...args], { env: e }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => res({ code, out })); });
+  let r = await run(['--port', '0']); assert.equal(r.code, 2); assert.match(r.out, /runs needs a fixed port \(1-65535\)/);
+  const free = await new Promise(res => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sa-')), dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sb-'));
+  try {
+    r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirA }); assert.equal(r.code, 0, r.out);
+    r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirB }); assert.equal(r.code, 1); assert.match(r.out, /another state dir/);
+    r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirA, E2EBOT_ORIGINS: 'https://other.test' }); assert.equal(r.code, 1); assert.match(r.out, /does not allow https:\/\/other\.test/);
+  } finally {
+    try { execFileSync('pkill', ['-f', `__runs-serve ${free}`]); } catch {}
+    fs.rmSync(dirA, { recursive: true, force: true }); fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('fixture: register:false streams but writes no record', async () => {
+  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-')), st = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-fx-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { port: 0, open: false, register: false } } };`);
+    fs.writeFileSync(path.join(dir, 't.spec.mjs'), `import fs from 'node:fs'; import { test, expect } from 'e2ebot/test';
+test('t', async ({ e2ebotLive }) => { const d = process.env.E2EBOT_STATE_DIR + '/runs'; console.log('LIVE=' + !!e2ebotLive + ' RECORDS=' + (fs.existsSync(d) ? fs.readdirSync(d).length : 0)); expect(1).toBe(1); });`);
+    const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
+    const r = await exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '', E2EBOT_STATE_DIR: st } });
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /LIVE=true RECORDS=0/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(st, { recursive: true, force: true }); }
 });

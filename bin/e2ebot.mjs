@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { liveView, launchChromium, launchPersistentChromium, mergeOptions, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
 import { focusChromeTab } from '../src/dashboard.mjs';
-import { createRunsIndex, RUNS_PORT } from '../src/runs.mjs';
+import { createRunsIndex, RUNS_PORT, stateHash } from '../src/runs.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -108,6 +108,7 @@ if (cmd === '__runs-serve') {
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
 } else if (cmd === 'runs') {
   const port = o.port ?? RUNS_PORT;
+  if (port === 0) fail('runs needs a fixed port (1-65535)');
   let st = await statusOf(port);
   if (st.kind === 'other') { console.error(`e2ebot: port ${port} is in use by another program`); process.exit(1); }
   if (st.kind === 'none') {
@@ -115,6 +116,8 @@ if (cmd === '__runs-serve') {
     for (let t = Date.now(); Date.now() - t < 5000 && st.kind !== 'index'; ) { await wait(100); st = await statusOf(port); }
     if (st.kind !== 'index') { console.error(`e2ebot: the runs index did not start on port ${port}`); process.exit(1); }
   }
+  if (st.stateHash !== stateHash()) { console.error(`e2ebot: the runs index on port ${port} uses another state dir (E2EBOT_STATE_DIR); stop it or pick another --port`); process.exit(1); }
+  if (!Array.isArray(st.origins) || !st.origins.includes(originsOf()[0])) { console.error(`e2ebot: the runs index on port ${port} does not allow ${originsOf()[0]} (E2EBOT_ORIGINS); stop it or pick another --port`); process.exit(1); }
   const url = originsOf()[0] + '/runs' + (port === RUNS_PORT ? '' : '?port=' + port);
   console.log(`[e2ebot] runs index on ws://127.0.0.1:${port}/runs`);
   console.log(`[e2ebot] watch: ${url}`);

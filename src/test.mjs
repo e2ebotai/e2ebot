@@ -28,7 +28,7 @@ export const fixtures = {
       o = mergeOptions(opt);
       const n = workerInfo.parallelIndex;
       const label = (o.label ?? defaultLabel()) + ' · w' + n;
-      live = createLive({ port: n === 0 ? o.port : 0, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: workerLog(o.logFile, n), interactive: !!o.interactive, label });
+      live = createLive({ port: n === 0 ? o.port : 0, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: workerLog(o.logFile, n), interactive: !!o.interactive, label, register: o.register });
       await live.listen();
     } catch (e) { log(e.message + ': live view disabled for this worker'); await live?.close(); return use(null); }
     try {
