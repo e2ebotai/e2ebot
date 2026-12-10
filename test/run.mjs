@@ -207,11 +207,21 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const off = await run({ E2E_BOT: '0' }, 'console.log(JSON.stringify(withLegacyEnv()))');
   assert.equal(off.o.E2EBOT, '0', 'legacy bare E2E_BOT=0 is read (as test.mjs does)');
   const port = await run({}, `console.log(JSON.stringify(m.mergeOptions({ port: 0 }, { E2E_BOT_PORT: 'bad' })))`);
-  assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');  const blank = await run({ E2EBOT_BLOCK: ' , ', E2E_BOT_BLOCK: '/login' }, eo);
+  assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');
+  const blank = await run({ E2EBOT_BLOCK: ' , ', E2E_BOT_BLOCK: '/login' }, eo);
   assert.deepEqual(blank.o.block, ['/login'], 'a blank or comma-only E2EBOT_BLOCK must not hide the legacy rule');
+  // Blank values outside _BLOCK still reach the parsers (fail closed).
+  const origins = await run({ E2E_BOT_ORIGINS: ',' }, 'try { m.createLive({ port: 0 }); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
+  assert.match(origins.o, /no allowed origin/, 'blank legacy E2E_BOT_ORIGINS still throws');
+  const lport = await run({ E2E_BOT_PORT: ' ' }, 'try { m.envOptions(); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
+  assert.match(lport.o, /invalid port/i, 'blank legacy E2E_BOT_PORT still throws');
+  const nport = await run({ E2EBOT_PORT: ' ', E2E_BOT_PORT: '9000' }, 'try { console.log(JSON.stringify(m.envOptions())); } catch (e) { console.log(JSON.stringify(e.message)); }');
+  assert.match(nport.o, /invalid port/i, 'blank new E2EBOT_PORT is not masked by a legacy value');
   // Windows: process.env lookups ignore case. mergeOptions with an explicit port must keep them (no spread copy).
   const winEnv = new Proxy({ e2ebot_block: '/login', ci: '1', e2e_bot_port: 'bad' }, { get: (t, k) => typeof k === 'string' ? t[k.toLowerCase()] : undefined });
-  const w = mergeOptions({ port: 0 }, winEnv);
+  const errs = []; const origErr = console.error; console.error = (...a) => errs.push(a.join(' '));
+  let w; try { w = mergeOptions({ port: 0 }, winEnv); } finally { console.error = origErr; }
+  assert.deepEqual(errs, [], 'an explicit port neither reads nor warns about E2E_BOT_PORT');
   assert.deepEqual(w.block, ['/login'], 'case-insensitive env keeps its block rule with an explicit port');
   assert.equal(w.open, false, 'and its CI');
 });
@@ -1230,8 +1240,11 @@ test('fixture: legacy e2eBot option still honored (block rules kept, warning onc
   try {
     const spec = `import { test, expect } from 'e2ebot/test';
 test('t', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')});
-  console.log('BLOCK=' + JSON.stringify(e2ebotLive ? e2ebotLive.options.block : null)); expect(1).toBe(1); });
-test('t2', async ({ e2eBotLive }) => { console.log('ALIAS=' + (e2eBotLive ? 'live' : 'off')); });`;
+  console.log('BLOCK=' + JSON.stringify(e2ebotLive ? e2ebotLive.options.block : null) + ' VALUES=' + JSON.stringify(e2ebotLive ? e2ebotLive.options.values : null)); expect(1).toBe(1); });
+test('t2', async ({ e2eBotLive }) => { console.log('ALIAS=' + (e2eBotLive ? 'live' : 'off')); });
+let seen = 'unset';
+test.beforeAll(async ({ e2eBotLive }) => { seen = e2eBotLive ? 'live' : 'off'; });
+test('t3', async () => { console.log('BEFOREALL=' + seen); });`;
     fs.writeFileSync(path.join(dir, 't.spec.mjs'), spec);
     const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
     const run = use => { fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: ${use} };`);
@@ -1240,13 +1253,33 @@ test('t2', async ({ e2eBotLive }) => { console.log('ALIAS=' + (e2eBotLive ? 'liv
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/legacy"\]/);
     assert.equal((r.stderr.match(/e2eBot option is deprecated; use e2ebot/g) || []).length, 1, r.stderr);
     assert.match(r.stdout, /ALIAS=live/);
+    assert.match(r.stdout, /BEFOREALL=live/, 'the deprecated e2eBotLive alias is worker-scoped');
     r = await run(`{ e2eBot: { port: 0, open: false, block: ['/legacy'] }, e2ebot: { block: ['/new'], open: false } }`);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /BLOCK=\["\/legacy","\/new"\]/, r.stdout + r.stderr);
     r = await run(`{ e2eBot: { enabled: false }, e2ebot: { port: 0, open: false } }`);
-    assert.match(r.stdout, /BLOCK=null/, r.stdout);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=null/, r.stdout);
+    r = await run(`{ e2eBot: { port: 0, open: false }, e2ebot: { enabled: false } }`);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=null/, r.stdout);
     r = await run(`{ e2ebot: { port: 0, open: false, block: ['/new'] } }`);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/new"\]/, r.stdout);
     assert.doesNotMatch(r.stderr, /deprecated/);
+    r = await run(`{ e2eBot: { port: 0, open: false, values: false }, e2ebot: { values: true } }`);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /VALUES=true/, 'e2ebot overrides a scalar of e2eBot');
+    r = await run(`{ e2eBot: { port: 0, open: false, values: true }, e2ebot: { values: undefined } }`);
+    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /VALUES=true/, 'an undefined e2ebot value does not clobber e2eBot');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('mergeFixtureOptions: undefined entries do not clobber; e2ebot wins; enabled:false sticks', async () => {
+  const { mergeFixtureOptions } = await import(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href);
+  const origErr = console.error; console.error = () => {};
+  try {
+    assert.equal(mergeFixtureOptions({ values: undefined }, { values: false }).values, false);
+    assert.equal(mergeFixtureOptions({ values: true }, { values: false }).values, true);
+    assert.equal(mergeFixtureOptions({}, { enabled: false }).enabled, false);
+    assert.equal(mergeFixtureOptions({ enabled: false }, {}).enabled, false);
+  } finally { console.error = origErr; }
 });
 
 // ---- dashboard ---------------------------------------------------------------------------------------------------

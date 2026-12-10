@@ -15,7 +15,7 @@ const flag = v => v === '1' || v === 'true';
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
 export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
-  const env = withLegacyEnv(rawEnv);
+  const env = withLegacyEnv(rawEnv, { skip: skipPort ? ['_PORT'] : [] });
   const o = {};
   if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = parsePort(env.E2EBOT_PORT);
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
