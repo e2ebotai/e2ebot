@@ -104,8 +104,8 @@ async function stop(h, sig = 'SIGINT') {
 }
 
 // ---- dashboard ----
-let dashBrowser; const stopped = new Set();
-async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor } = {}) {
+let dashBrowser; const stopped = new Set(); const indexPorts = new Set(); // ports of runs index servers the harness started (detached: not children of the CLI)
+async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor, pathname = '/' } = {}) {
   const ctx = await dashBrowser.newContext({ ...(viewport && { viewport }), ...(deviceScaleFactor && { deviceScaleFactor }) }); const issues = [];
   const cur = { step }, sent = []; // cur.step: the step tag of the warnings (change it with d.step); sent: what the dashboard sent
   // Count the frames each card draws (data-n on its canvas).
@@ -118,7 +118,7 @@ async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFac
   page.on('requestfailed', r => note(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
   page.on('response', r => { if (r.status() >= 400) note(`http ${r.status()}: ${r.url()}`); });
   page.on('websocket', ws => ws.on('framesent', e => { try { sent.push(JSON.parse(e.payload)); } catch {} }));
-  await page.goto(`${SITE_ORIGIN}/?port=${livePort}${hash}`);
+  await page.goto(`${SITE_ORIGIN}${pathname}?port=${livePort}${hash}`);
   const ok = await waitFor(() => page.evaluate(() => document.body.dataset.state === 'live'), 15000);
   return { ctx, page, issues, connected: ok, sent, step: s => { cur.step = s; } };
 }
@@ -517,16 +517,88 @@ async function scenarioOptOut() {
   return issues;
 }
 
+// The runs index: `runs` starts a detached index server (not a child of the CLI), two runs show on /runs, one stops, the page follows.
+const listenerPid = port => { try { return execFileSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN']).toString().trim().split('\n').filter(Boolean).map(Number); } catch { return []; } };
+const killIndexes = () => { for (const p of indexPorts) for (const pid of listenerPid(p)) { try { process.kill(pid, 'SIGKILL'); } catch {} } };
+const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, res => { let b = ''; res.on('data', d => b += d); res.on('end', () => { try { r(JSON.parse(b)); } catch { r(null); } }); }); q.on('error', () => r(null)); q.on('timeout', () => { q.destroy(); r(null); }); });
+async function scenarioRuns() {
+  console.log('\n== i. runs index: two runs on /runs, one stops, the index exits by itself');
+  if (!fs.existsSync(path.join(SITE, 'runs.html'))) { console.log('n/a   i runs: this checkout has no runs page'); return []; }
+  const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  indexPorts.add(free);
+  const env = { E2EBOT_RUNS_IDLE_MS: '10000' };
+  const r1 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.exited, sleep(15000).then(() => null)]);
+  check('i runs: first `runs` exits 0 and prints the index line and the watch URL', x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`${SITE_ORIGIN}/runs?port=${free}`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
+  const st = await getStatus(free);
+  check('i runs: /status answers app e2ebot-runs', st?.app === 'e2ebot-runs', JSON.stringify(st));
+  const pids = listenerPid(free);
+  const r2 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.exited, sleep(15000).then(() => null)]);
+  const pids2 = listenerPid(free);
+  check('i runs: second `runs` finds the index, exits 0, spawns no other index', x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
+  let a, b, d;
+  try {
+    a = cli(['open', '--port', '0', '--no-open', P('/home?auto')], { env: { ...env, E2EBOT_LABEL: 'alpha' } });
+    b = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { ...env, E2EBOT_LABEL: 'beta' } });
+    const [pa, pb] = [await a.port, await b.port];
+    if (!check('i runs: both runs print their live port', !!pa && !!pb, `${pa} ${pb}`)) return [];
+    const ids = () => fs.readdirSync(path.join(STATE_DIR, 'runs')).filter(f => /^run-.*\.json$/.test(f)).map(f => JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'runs', f), 'utf8')));
+    const idOf = p => ids().find(r => r.port === p)?.runId;
+    const [ida, idb] = [idOf(pa), idOf(pb)];
+    check('i runs: both runs are in the registry', !!ida && !!idb && ida !== idb, `${ida} ${idb}`);
+    d = await openDash(free, 'runs', { exit: null }, { pathname: '/runs' }); const page = d.page;
+    check('i runs: /runs connected to the index', d.connected);
+    const secs = () => page.evaluate(() => [...document.querySelectorAll('.run')].map(s => ({ head: s.querySelector('.rh')?.textContent || '', tiles: [...s.querySelectorAll('.tile canvas')].map(c => [c.width, +c.dataset.n || 0]) })));
+    const ready = await waitFor(async () => { const s = await secs(); return s.length === 2 && s.every(x => x.tiles.some(t => t[0] > 0 && t[1] > 0)) && s; }, 30000);
+    const s = ready || await secs();
+    const sa = s.find(x => x.head.includes('alpha')), sb = s.find(x => x.head.includes('beta'));
+    check('i runs: two .run sections, headers with label and runId', s.length === 2 && !!sa && !!sb && sa.head.includes(ida) && sb.head.includes(idb), JSON.stringify(s.map(x => x.head)));
+    check('i runs: each section has a tile with a drawn frame', !!ready, JSON.stringify(s.map(x => x.tiles)));
+    check('i runs: #run shows 2 runs', (await page.textContent('#run')).trim().startsWith('2 '), await page.textContent('#run'));
+    // Stopping a run closes its live socket while the page may still retry it: those WebSocket failures (this step, that port) are expected.
+    d.step('runs after stop');
+    const exb = await stop(b);
+    check('i runs: beta SIGINT exits 130, no leftover process', exb?.code === 130 && !b.leftover.length, JSON.stringify(exb) + ' leftover=' + b.leftover);
+    const gone = await waitFor(async () => { const x = await secs(); return x.length === 1 && x; }, 8000);
+    check('i runs: the beta section disappears, alpha stays', !!gone && gone[0].head.includes('alpha') && !gone[0].head.includes('beta'), JSON.stringify(gone));
+    const n0 = (await secs())[0]?.tiles[0]?.[1] || 0;
+    check('i runs: alpha keeps getting frames', !!await waitFor(async () => ((await secs())[0]?.tiles[0]?.[1] || 0) > n0, 8000), `n0=${n0}`);
+    // The single-run page still works for alpha.
+    const d1 = await openDash(pa, 'single run', a);
+    check('i runs: single-run page `/` connected to alpha', d1.connected);
+    check('i runs: single-run page draws a frame', !!await waitFor(async () => (await snap(d1.page)).some(painted), 15000));
+    check('i runs: single-run page shows the run id', !!await waitFor(async () => (await d1.page.textContent('#run')).includes(ida), 5000), await d1.page.textContent('#run'));
+    stopped.add(d1.ctx); report('runs single', d1.issues); await d1.ctx.close(); d.issues.push(...d1.issues);
+    d.step('runs after alpha stop');
+    const exa = await stop(a);
+    check('i runs: alpha SIGINT exits 130, no leftover process', exa?.code === 130 && !a.leftover.length, JSON.stringify(exa) + ' leftover=' + a.leftover);
+    check('i runs: no run left -> state none', !!await waitFor(() => page.evaluate(() => document.body.dataset.state === 'none' && !document.querySelector('.run')), 8000), await page.evaluate(() => document.body.dataset.state));
+    stopped.add(d.ctx); await d.ctx.close(); // a viewer keeps the index alive: close the page, then the index must go idle and exit
+    const exited = await waitFor(() => listenerPid(free).length === 0, 40000, 500);
+    check('i runs: the index exits by itself when idle', !!exited, 'pids ' + listenerPid(free));
+    const left = execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => l.includes('__runs-serve') && l.includes(` ${free}`));
+    check('i runs: no e2ebot index process left', left.length === 0, left.join('|'));
+  } finally {
+    for (const h of [a, b]) if (h) await stop(h).catch(() => {});
+    killIndexes();
+  }
+  // Failed WebSocket connects to a run port after that run stopped (page retries before the index drops the run): expected, narrow.
+  const gonePorts = [a, b].map(h => h && h.out.match(/ws:\/\/127\.0\.0\.1:(\d+)\/live/)?.[1]).filter(Boolean);
+  const okIssue = i => i.startsWith('[runs after') && gonePorts.some(p => i.includes(`ws://127.0.0.1:${p}/live`));
+  const issues = d.issues.filter(i => !okIssue(i));
+  report('runs', issues); await d.ctx.close().catch(() => {}); return issues;
+}
+
 // ---- main ----
 console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut]) {
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioRuns]) {
     try { all.push(...((await sc()) || [])); } catch (e) { check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
   }
 } finally {
   for (const p of started) if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
+  killIndexes();
   await dashBrowser?.close().catch(() => {}); for (const s of servers) { s.closeAllConnections?.(); s.close(); }
 }
 // Any dashboard console error/warning, pageerror, failed request or HTTP >= 400 fails the run, except these (expected noise):
