@@ -3,13 +3,17 @@
 // Options: `use: { e2ebot: { block, port, open, values, fullUrls, origins, logFile, interactive } }` in playwright.config, plus the
 // E2EBOT_* environment variables (config options win; block rules from both are combined).
 // Off when CI is set, unless E2EBOT=1; E2EBOT=0 turns it off everywhere.
-// One dashboard watches one worker: only the first parallel worker streams (use --workers=1 to see every test).
+// Every parallel worker streams: worker 0 on the configured port, the others on free ports, all listed at `npx e2ebot runs`.
+// Extra options: `label` (default: folder + git branch, then ' · w<N>'); E2EBOT_LABEL.
+import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { withLegacyEnv, mergeFixtureOptions } from './legacy-env.mjs';
 import { createLive, attachLive, showDashboard, mergeOptions } from './index.mjs';
+import { defaultLabel } from './runs.mjs';
 
 const log = m => console.log('[e2ebot] ' + m);
-let warned = false;
+// Worker N > 0 writes <base>.w<N><ext> (run.jsonl -> run.w2.jsonl).
+const workerLog = (file, n) => { if (!file || !n) return file; const x = path.extname(file); return file.slice(0, file.length - x.length) + '.w' + n + x; };
 
 export const fixtures = {
   e2ebot: [{}, { option: true, scope: 'worker' }],
@@ -19,20 +23,18 @@ export const fixtures = {
     const env = withLegacyEnv();
     const on = env.E2EBOT === '1' || (env.E2EBOT !== '0' && !env.CI && opt?.enabled !== false);
     if (!on) return use(null);
-    if (workerInfo.parallelIndex !== 0) {
-      if (!warned) { warned = true; log(`worker ${workerInfo.parallelIndex} is not streamed: only the first worker is (use --workers=1 to watch every test)`); }
-      return use(null);
-    }
     let o, live;
     try {
       o = mergeOptions(opt);
-      live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, interactive: !!o.interactive });
+      const n = workerInfo.parallelIndex;
+      const label = (o.label ?? defaultLabel()) + ' · w' + n;
+      live = createLive({ port: n === 0 ? o.port : 0, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: workerLog(o.logFile, n), interactive: !!o.interactive, label });
       await live.listen();
     } catch (e) { log(e.message + ': live view disabled for this worker'); await live?.close(); return use(null); }
     try {
       log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
       if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
-      if (o.open !== false) await showDashboard(live, { log, waitMs: o.waitMs });
+      if (o.open !== false && workerInfo.parallelIndex === 0) await showDashboard(live, { log, waitMs: o.waitMs });
       await use({ live, options: o });
     } finally { await live.close(); }
   }, { scope: 'worker' }],

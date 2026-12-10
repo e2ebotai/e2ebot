@@ -2,8 +2,12 @@
 // e2ebot CLI: watch headless Chromium tabs live at https://e2e.bot.
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { liveView, launchChromium, launchPersistentChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { liveView, launchChromium, launchPersistentChromium, mergeOptions, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
+import { focusChromeTab } from '../src/dashboard.mjs';
+import { createRunsIndex, RUNS_PORT } from '../src/runs.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -14,13 +18,16 @@ Usage:
   npx e2ebot run [options] <script.mjs> [script args...]
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
+  npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page (https://e2e.bot/runs).
+        Starts a small index server (default port 8786) when none is running; it stops by itself when idle.
 
 Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
                      streamed, e.g. login pages; the card header only names the origin and the rule.
                      Added to E2EBOT_BLOCK.
   --no-open          Do not open the dashboard.                          Env: E2EBOT_OPEN=0 (or CI set)
-  --port <n>         Live server port (default 8787; 0 = any free port). Env: E2EBOT_PORT
+  --port <n>         Live server port (default: 8787, or any free port when it is taken; 0 = any free port).
+                     Env: E2EBOT_PORT. For "runs": the index port (default 8786).
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2EBOT_VALUES=1
   --full-urls        Show query strings and URL fragments.               Env: E2EBOT_FULL_URLS=1
@@ -34,6 +41,8 @@ Options:
   -h, --help
 
 Other env: E2EBOT_ORIGINS (dashboard origins, default https://e2e.bot), E2EBOT_LOG (JSONL log file),
+E2EBOT_LABEL (name of this run on the runs page, default: folder and git branch),
+E2EBOT_STATE_DIR (run registry folder, default ~/.e2ebot),
 E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
 
 Dashboard: https://e2e.bot (Chrome asks to let it reach apps on this device: allow it).`;
@@ -74,10 +83,50 @@ if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
 if (!cmd) { console.log(HELP); process.exit(2); }
-if (!['demo', 'open', 'run'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (!['demo', 'open', 'run', 'runs', '__runs-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
+if (cmd === 'runs' && pos.length) fail('runs takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
+// ---- runs: one page for every run --------------------------------------------------------------------------------
+const statusOf = port => new Promise(res => {
+  const req = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, r => {
+    let b = ''; r.setEncoding('utf8'); r.on('data', d => { if (b.length < 4096) b += d; });
+    r.on('end', () => { try { const j = JSON.parse(b); res(r.statusCode === 200 && j?.app === 'e2ebot-runs' ? { kind: 'index', ...j } : { kind: 'other' }); } catch { res({ kind: 'other' }); } });
+  });
+  req.on('timeout', () => { req.destroy(); res({ kind: 'other' }); });
+  req.on('error', e => res({ kind: e.code === 'ECONNREFUSED' ? 'none' : 'other' }));
+});
+const originsOf = () => { try { return parseOrigins(envOptions(process.env, { skipPort: true }).origins ?? DEFAULT_ORIGIN); } catch (e) { return fail(e.message.replace('e2ebot: ', '')); } };
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+if (cmd === '__runs-serve') {
+  const idle = Number(process.env.E2EBOT_RUNS_IDLE_MS);
+  const index = createRunsIndex({ port: Number(pos[0]) || RUNS_PORT, origins: originsOf(), ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
+  const stop = () => index.close().finally(() => process.exit(0));
+  process.on('SIGINT', stop); process.on('SIGTERM', stop);
+  try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
+} else if (cmd === 'runs') {
+  const port = o.port ?? RUNS_PORT;
+  let st = await statusOf(port);
+  if (st.kind === 'other') { console.error(`e2ebot: port ${port} is in use by another program`); process.exit(1); }
+  if (st.kind === 'none') {
+    spawn(process.execPath, [fileURLToPath(import.meta.url), '__runs-serve', String(port)], { detached: true, stdio: 'ignore' }).unref();
+    for (let t = Date.now(); Date.now() - t < 5000 && st.kind !== 'index'; ) { await wait(100); st = await statusOf(port); }
+    if (st.kind !== 'index') { console.error(`e2ebot: the runs index did not start on port ${port}`); process.exit(1); }
+  }
+  const url = originsOf()[0] + '/runs' + (port === RUNS_PORT ? '' : '?port=' + port);
+  console.log(`[e2ebot] runs index on ws://127.0.0.1:${port}/runs`);
+  console.log(`[e2ebot] watch: ${url}`);
+  if (o.open ?? envOptions(process.env, { skipPort: true }).open ?? true) {
+    let seen = false;
+    for (let t = Date.now(); Date.now() - t < 3000 && !seen; ) { seen = (await statusOf(port)).viewers > 0; if (!seen) await wait(200); }
+    if (seen && process.platform === 'darwin') await focusChromeTab(url, { port8787: false });
+    else if (!seen) openUrl(url);
+  }
+  process.exit(0);
+}
+if (cmd === '__runs-serve') await new Promise(() => {}); // the server keeps the process alive
 // Options here plus E2EBOT_* (validated now, so a bad env value fails before anything starts).
 let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
 const interactive = cmd === 'demo' ? opts.interactive ?? true : opts.interactive; // demo: on unless turned off explicitly

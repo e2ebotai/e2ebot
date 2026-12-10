@@ -16,7 +16,7 @@ export type PageLike = object;
 export type BlockRule = string | RegExp | ((url: string) => boolean);
 
 export interface LiveServerOptions {
-  /** Port on 127.0.0.1 (default 8787, 0 = any free port). */
+  /** Port on 127.0.0.1. Not given: 8787, or any free port when that is taken. An explicit port (0 = any free port) never falls back. */
   port?: number;
   /** Origins allowed to connect (default https://e2e.bot). Comma-separated string or array. */
   origins?: string | string[];
@@ -28,6 +28,10 @@ export interface LiveServerOptions {
    */
   logFile?: string;
   runId?: string;
+  /** Name of this run on the runs page (`npx e2ebot runs`). Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
+  label?: string;
+  /** Write this run to the registry (`<E2EBOT_STATE_DIR or ~/.e2ebot>/runs/`) so the runs page lists it. Default true. */
+  register?: boolean;
   /**
    * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,
    * scroll and type into the tabs. Blocked tabs never receive input. Env: E2EBOT_INTERACTIVE=1. Default false.
@@ -37,6 +41,7 @@ export interface LiveServerOptions {
 
 export interface LiveServer {
   readonly runId: string;
+  readonly label: string;
   readonly port: number;
   readonly origins: string[];
   /** Dashboard URL for this server (adds ?port= for a non-default port). */

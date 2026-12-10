@@ -22,6 +22,7 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
   if (env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
+  if (rawEnv.E2EBOT_LABEL) o.label = rawEnv.E2EBOT_LABEL;
   if (env.E2EBOT_OPEN === '0' || env.CI) o.open = false;
   if (env.E2EBOT_OPEN === '1') o.open = true;
   if (flag(env.E2EBOT_VALUES)) o.values = true;
@@ -54,7 +55,7 @@ export async function liveView(context, opts = {}) {
   const o = mergeOptions(opts);
   if (opts.signal?.aborted) throw new Error('e2ebot: live view start aborted');
   const log = o.log || defaultLog;
-  const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId, interactive: !!o.interactive });
+  const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, register: o.register });
   await live.listen();
   const attached = []; const inflight = new Set();
   let closing = null;

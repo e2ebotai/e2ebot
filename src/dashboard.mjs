@@ -35,10 +35,10 @@ const FOCUS_SCRIPT = `on run argv
   end tell
   return "none"
 end run`;
-function focusChromeTab(url) {
+export function focusChromeTab(url, { port8787 = true } = {}) {
   return new Promise(res => {
     // The default port also matches a dashboard opened with an explicit ?port=8787.
-    let alt = url; try { const u = new URL(url); if (!u.searchParams.has('port')) { u.searchParams.set('port', '8787'); alt = u.href; } } catch {}
+    let alt = url; try { const u = new URL(url); if (port8787 && !u.searchParams.has('port')) { u.searchParams.set('port', '8787'); alt = u.href; } } catch {}
     let p; try { p = spawn('osascript', ['-e', FOCUS_SCRIPT, url, alt], { stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return res(false); }
     let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', () => {});
     const t = setTimeout(() => { p.kill(); res(false); }, 3000); t.unref();
