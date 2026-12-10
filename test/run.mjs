@@ -1065,6 +1065,26 @@ test('bounded setup: newCDPSession stalls for a new tab: detach within the bound
   } finally { process.off('unhandledRejection', h); await att.detach(); await ctx.close(); await live.close(); }
 });
 
+test('bounded setup: a focus command stalls for a new tab: detach within the bound, setup session detached, nothing sent after', async () => {
+  const live = createLive({ port: 0 }); await live.listen(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  const orig = ctx.newCDPSession.bind(ctx); const g = { stall: false, release: null, detaches: 0, sent: [], after: [] };
+  ctx.newCDPSession = async pg => { const c = await orig(pg); if (!g.stall) return c; const d = c.detach.bind(c); c.detach = (...a) => { g.detaches++; return d(...a); };
+    const send = c.send.bind(c); c.send = async (m, ...a) => { g.sent.push(m); if (g.after.length || g.released) g.after.push(m);
+      if (m === 'Emulation.setFocusEmulationEnabled') { await new Promise(r => { g.release = r; }); g.released = true; } return send(m, ...a); }; return c; };
+  const att = await attachLive(ctx, { live, fallbackShots: false });
+  try {
+    g.stall = true; const p = await ctx.newPage(); await until(() => g.release, 8000, 'setup stalled in the focus command');
+    const v = viewer(live.port); await v.open();
+    const t0 = Date.now(); await att.detach(); assert.ok(Date.now() - t0 < 5000, 'detach did not wait on the stalled setup');
+    assert.ok(g.detaches > 0, 'dispose detached the setup session');
+    g.release(); await sleep(1000);
+    await p.goto(BASE + '/ok').catch(() => {}); await sleep(1000); const n = live.stats.framesSent; await sleep(1500);
+    assert.equal(live.stats.framesSent, n, 'no frames after detach');
+    assert.ok(!g.sent.includes('Page.setWebLifecycleState'), 'no lifecycle command after detach'); assert.ok(!g.sent.includes('Page.startScreencast'), 'no screencast started');
+    assert.deepEqual(bad, []);
+  } finally { process.off('unhandledRejection', h); await att.detach(); await ctx.close(); await live.close(); }
+});
+
 test('blocked: page already on a blocked URL before attach', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');

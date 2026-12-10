@@ -473,6 +473,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       let cdp = null;
       try { // 'Not attached to an active page' is a startup race: retry
         cdp = await ctx.newCDPSession(page);
+        rec.setupCdp = cdp; // visible to dispose() while the setup commands run (cast() and the fallback use only rec.cdp)
         if (detached || rec.closed) { await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]); return; } // disposed while the session was opening: nothing was registered yet
         let last = 0;
         cdp.on('Page.screencastFrame', fm => {
@@ -488,6 +489,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         });
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+          if (detached || rec.closed) { cdp.removeAllListeners?.(); return; } // dispose() detaches rec.setupCdp: no further command
           await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
         }
         if (detached || rec.closed) { cdp.removeAllListeners?.(); await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]); return; } // disposed meanwhile: no screencast was started
@@ -595,6 +597,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     for (const t of rec.timers) clearTimeout(t); rec.timers.clear();
     clearInterval(rec.iv);
     const cdp = rec.cdp; rec.cdp = null;
+    const setup = rec.setupCdp; rec.setupCdp = null; // a session still in setup (its commands may never settle)
+    if (setup && setup !== cdp) { setup.removeAllListeners?.(); Promise.race([setup.detach().catch(() => {}), sleep(2000)]).catch(() => {}); }
     // Not through the chain (a command that never settles would hold it): stop and detach are best effort, each bounded.
     rec.gone = cdp ? (async () => {
       await Promise.race([cdp.send('Page.stopScreencast').catch(() => {}), sleep(2000)]);
