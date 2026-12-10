@@ -78,7 +78,7 @@ server on `ws://127.0.0.1:8786/runs` (if none runs yet; `--port <n>` picks anoth
 lists the runs and connects to each one directly: frames never pass through the index. Run it again to focus the open
 tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints the link. The index stops by itself
 after 10 minutes with no runs and no viewers. It applies the same `Origin` and `Host` checks as a live server, and a
-viewer only sees runs that list its origin.
+viewer only sees runs that list its origin. The port must be fixed (1-65535). `runs` exits 1 when the index on that port uses another state dir or does not allow the first origin. A viewer that stops answering pings, or falls far behind, is dropped.
 
 A run captures frames only while a dashboard watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.
@@ -171,7 +171,7 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
   (`data:`, `javascript:`, `mailto:`, `tel:`…) keep only their scheme. URLs inside page titles get the same treatment,
   and blocked ones become `[blocked]`.
 - **Run registry**: each run writes `<runId>.json` (pid, port, label, allowed origins, start time) to `~/.e2ebot/runs/`
-  (mode 0600, folder 0700; refused when the folder is a symlink or owned by another user). The label defaults to the
+  (mode 0600, folder 0700; refused when the folder is a symlink or owned by another user; a record is skipped, with one warning, when the run id has characters outside `A-Za-z0-9._-`, is over 64 characters, or is already registered; the reader ignores symlinks, foreign-owned and oversized files). The label defaults to the
   working folder's name and git branch. Both are sent to any viewer on an allowed origin and are readable by your
   user. Set `E2EBOT_LABEL` for a name that reveals neither.
 - **Remote input is off** unless `--interactive`: the server then ignores every message from viewers. With it, only
