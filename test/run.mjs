@@ -1518,6 +1518,18 @@ const rec = (over = {}) => ({ runId: 'run-abc-123456', port: 9001, label: 'l', o
 const mode = f => fs.statSync(f).mode & 0o777;
 const quiet = async fn => { const errs = []; const orig = console.error; console.error = m => errs.push(String(m)); try { await fn(); } finally { console.error = orig; } return errs; };
 
+// Stops the detached index the test started on `port`: finds its pid from the listening socket (a port this test
+// chose), and kills it only when that process is a `__runs-serve <port>`. Never kills by command-line match alone.
+const killIndex = port => {
+  try {
+    const pids = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' }).split(/\s+/).filter(Boolean).map(Number);
+    for (const pid of pids) {
+      const cmd = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+      if (cmd.includes(`__runs-serve ${port}`)) process.kill(pid);
+    }
+  } catch {}
+};
+
 test('registry: write, read, remove; modes 0600 and 0700; remove is idempotent', () => withState(dir => {
   assert.equal(stateDir(), dir);
   const reg = registerRun(rec());
@@ -1664,14 +1676,14 @@ test('CLI runs: starts the index detached, a second call reuses it, a foreign se
     r = await run(free); assert.equal(r.code, 0, r.out);
   } finally {
     await new Promise(r => hold.close(r));
-    try { execFileSync('pkill', ['-f', `__runs-serve ${free}`]); } catch {}
+    killIndex(free);
     await until(async () => !(await status(free)), 5000, 'index stopped');
   }
 });
 
 test('registry: an unsafe run id is not registered (no file outside the runs dir, no file at all)', () => withState(async dir => {
   const out = path.join(dir, 'x.json'); fs.writeFileSync(out, 'keep');
-  for (const id of ['../x', '..', '.', 'a/b', 'a'.repeat(65), '']) {
+  for (const id of ['../x', '..', '.', '.hidden', '.tmp-1-aaaaaaaaaaaaaaaa', 'a/b', 'a'.repeat(65), '']) {
     const errs = await quiet(() => { registerRun(rec({ runId: id })).remove(); });
     assert.ok(errs.length <= 1, id);
   }
@@ -1705,9 +1717,44 @@ test('registry: reader ignores a symlink record and an oversized record', () => 
   assert.ok(fs.existsSync(target));
 }));
 
+test('registry: ids with dots are listed; temp names never match a valid id; a leading dot is refused', () => withState(async dir => {
+  const reg = registerRun(rec({ runId: 'build.42' }));
+  assert.deepEqual(readRuns().map(r => r.runId), ['build.42']);
+  const d = path.join(dir, 'runs'); const old = path.join(d, '.tmp-1-0123456789abcdef'); fs.writeFileSync(old, '{}');
+  const t = new Date(Date.now() - 120000); fs.utimesSync(old, t, t);
+  const other = path.join(d, '.tmp-notours'); fs.writeFileSync(other, '{}'); fs.utimesSync(other, t, t);
+  readRuns();
+  assert.ok(!fs.existsSync(old), 'exact temp format reaped'); assert.ok(fs.existsSync(other), 'other dot files untouched');
+  const errs = await quiet(() => { registerRun(rec({ runId: '.tmp-1-0123456789abcdef' })).remove(); });
+  assert.ok(errs.length <= 1); assert.ok(!fs.existsSync(path.join(d, '.tmp-1-0123456789abcdef.json')));
+  reg.remove(); assert.deepEqual(readRuns(), []);
+}));
+
+test('registry: a FIFO record is ignored without blocking', { skip: process.platform === 'win32' }, () => withState(dir => {
+  registerRun(rec()); const d = path.join(dir, 'runs');
+  execFileSync('mkfifo', [path.join(d, 'run-fifo.json')]);
+  assert.deepEqual(readRuns().map(r => r.runId), ['run-abc-123456']);
+}));
+
+test('runs index: the list is capped at 200 runs, most recent kept', () => withState(async dir => {
+  registerRun(rec({ runId: 'run-first' })); const d = path.join(dir, 'runs');
+  for (let i = 0; i < 205; i++) {
+    const id = 'run-n' + i;
+    fs.writeFileSync(path.join(d, id + '.json'), JSON.stringify({ v: 1, runId: id, pid: process.pid, port: 9000, label: '', origins: [ORIGIN], startedAt: Date.now() + 1000 + i }), { mode: 0o600 });
+  }
+  const idx = createRunsIndex({ port: 0, origins: [ORIGIN], pollMs: 100 });
+  const port = await idx.listen();
+  try {
+    const v = await connect(port); await until(() => v.msgs.length);
+    const ids = v.msgs[0].runs.map(r => r.runId);
+    assert.equal(ids.length, 200); assert.ok(!ids.includes('run-first') && ids.includes('run-n204'));
+    v.terminate();
+  } finally { await idx.close(); }
+}));
+
 test('registry: old temp files are reaped, fresh ones kept', () => withState(dir => {
   registerRun(rec()); const d = path.join(dir, 'runs');
-  const oldF = path.join(d, '.tmp-1-aaaa'), newF = path.join(d, '.tmp-1-bbbb');
+  const oldF = path.join(d, '.tmp-1-aaaaaaaaaaaaaaaa'), newF = path.join(d, '.tmp-1-bbbbbbbbbbbbbbbb');
   fs.writeFileSync(oldF, '{}'); fs.writeFileSync(newF, '{}');
   const t = new Date(Date.now() - 120000); fs.utimesSync(oldF, t, t);
   readRuns();
@@ -1742,7 +1789,7 @@ test('CLI runs: --port 0 is refused; an index with another state dir or origin i
     r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirB }); assert.equal(r.code, 1); assert.match(r.out, /another state dir/);
     r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirA, E2EBOT_ORIGINS: 'https://other.test' }); assert.equal(r.code, 1); assert.match(r.out, /does not allow https:\/\/other\.test/);
   } finally {
-    try { execFileSync('pkill', ['-f', `__runs-serve ${free}`]); } catch {}
+    killIndex(free);
     fs.rmSync(dirA, { recursive: true, force: true }); fs.rmSync(dirB, { recursive: true, force: true });
   }
 });

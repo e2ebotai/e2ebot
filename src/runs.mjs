@@ -13,6 +13,7 @@ export const RUNS_PORT = 8786;
 const MAX_FILE = 4096;
 const MAX_LABEL = 120;
 const MAX_BACKLOG = 1024 * 1024;
+const MAX_LIST = 200;
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 export const stateDir = () => process.env.E2EBOT_STATE_DIR || path.join(os.homedir(), '.e2ebot');
@@ -45,41 +46,56 @@ function ensureDir() {
 export const stateHash = () => crypto.createHash('sha256').update(path.resolve(stateDir())).digest('hex').slice(0, 12);
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const warnOnce = msg => { if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + msg); } };
-const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+// One id rule for writer, reader and unregister: a plain file-name stem that never starts with a dot.
+const ID_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
+const validId = id => typeof id === 'string' && ID_RE.test(id);
+// Temp names start with a dot, so no valid id can match them.
+const TMP_RE = /^\.tmp-\d+-[0-9a-f]{16}$/;
 const TMP_MAX_AGE = 60000;
 const ours = st => typeof process.getuid !== 'function' || st.uid === process.getuid();
 
 // Reads one record file: a regular file of ours, not a symlink, within the size cap. Null otherwise.
+// Opens without blocking (a FIFO swapped in after lstat cannot hang us) and reads at most MAX_FILE + 1 bytes.
 function readRecord(f) {
   let fd;
   try {
     const l = fs.lstatSync(f);
     if (!l.isFile() || l.size > MAX_FILE || !ours(l)) return null;
-    fd = fs.openSync(f, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const c = fs.constants;
+    fd = fs.openSync(f, c.O_RDONLY | (c.O_NOFOLLOW ?? 0) | (c.O_NONBLOCK ?? 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > MAX_FILE || !ours(st) || st.ino !== l.ino || st.dev !== l.dev) return null;
-    return JSON.parse(fs.readFileSync(fd, 'utf8'));
+    const buf = Buffer.alloc(MAX_FILE + 1); let n = 0;
+    for (;;) {
+      const k = fs.readSync(fd, buf, n, buf.length - n, null);
+      if (k === 0) break;
+      n += k;
+      if (n > MAX_FILE) return null;
+    }
+    return JSON.parse(buf.toString('utf8', 0, n));
   } catch { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
 }
 
 /** Writes this run's record; returns { remove() }. Never throws: without a trusted directory or a safe, free id nothing is registered. */
 export function registerRun({ runId, port, label, origins }) {
   const none = { remove() {} };
-  if (typeof runId !== 'string' || !SAFE_ID.test(runId) || runId === '.' || runId === '..') { warnOnce(`run id "${String(runId).slice(0, 40)}" is not usable as a file name; this run is not listed`); return none; }
+  if (typeof runId !== 'string' || !validId(runId)) { warnOnce(`run id "${String(runId).slice(0, 40)}" is not usable as a file name; this run is not listed`); return none; }
   const dir = ensureDir();
   if (!dir) return none;
   const file = path.join(dir, runId + '.json');
-  const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
+  let published = false;
   try {
     const rec = { v: 1, runId, pid: process.pid, port, label: cleanLabel(label), origins, startedAt: Date.now() };
     fs.writeFileSync(tmp, JSON.stringify(rec), { flag: 'wx', mode: 0o600 });
     fs.linkSync(tmp, file); // exclusive: never replaces another run's record
-    fs.unlinkSync(tmp);
+    published = true;
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch {}
     warnOnce(e.code === 'EEXIST' ? `run id ${runId} is already registered; this run is not listed` : e.message);
-    return none;
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {} // the record stays published even if this fails
   }
+  if (!published) return none;
   let removed = false;
   // Only removes the file while it still holds this run's pid and id.
   const unlink = () => { try { const r = readRecord(file); if (r && r.pid === process.pid && r.runId === runId) fs.unlinkSync(file); } catch {} };
@@ -88,7 +104,7 @@ export function registerRun({ runId, port, label, origins }) {
   return { remove() { if (removed) return; removed = true; process.off('exit', onExit); unlink(); } };
 }
 
-const valid = r => r && typeof r === 'object' && typeof r.runId === 'string' && /^run-[a-z0-9-]{1,40}$/.test(r.runId)
+const valid = r => r && typeof r === 'object' && validId(r.runId)
   && Number.isInteger(r.port) && r.port >= 1 && r.port <= 65535 && Number.isInteger(r.pid) && r.pid > 0
   && typeof r.label === 'string' && r.label.length <= MAX_LABEL && Array.isArray(r.origins) && r.origins.every(o => typeof o === 'string')
   && typeof r.startedAt === 'number' && Number.isFinite(r.startedAt);
@@ -101,7 +117,8 @@ export function readRuns() {
   const out = [];
   for (const n of names) {
     const f = path.join(dir, n);
-    if (n.startsWith('.tmp-')) { // leftover of an interrupted atomic write
+    if (n.startsWith('.')) { // leftover of an interrupted atomic write
+      if (!TMP_RE.test(n)) continue;
       try { const st = fs.lstatSync(f); if (st.isFile() && ours(st) && Date.now() - st.mtimeMs > TMP_MAX_AGE) fs.unlinkSync(f); } catch {}
       continue;
     }
@@ -166,11 +183,11 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
     verifyClient: ({ req, origin }, cb) => (!closed && origin && allowedSet.has(origin) && hostOk(req)) ? cb(true) : cb(false, 403, 'Forbidden'),
   });
   wss.on('error', () => {});
-  const visible = ws => runs.filter(r => r.origins.includes(ws.origin)).map(({ runId, port: p, label, startedAt }) => ({ runId, port: p, label, startedAt }));
+  const visible = ws => runs.filter(r => r.origins.includes(ws.origin)).slice(-MAX_LIST).map(({ runId, port: p, label, startedAt }) => ({ runId, port: p, label, startedAt }));
   const push = ws => {
     if (ws.readyState !== 1) return;
     const msg = JSON.stringify({ type: 'runs', runs: visible(ws) });
-    if (ws.bufferedAmount > MAX_BACKLOG) { ws.terminate(); return; } // a stalled viewer is dropped
+    if (ws.bufferedAmount + Buffer.byteLength(msg) > MAX_BACKLOG) { ws.terminate(); return; } // a stalled viewer is dropped
     if (msg !== ws.last) { ws.last = msg; ws.send(msg); }
   };
   wss.on('connection', (ws, req) => {
