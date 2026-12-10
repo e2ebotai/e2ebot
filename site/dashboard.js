@@ -205,7 +205,7 @@ function addEvent(conn, tabId, ev) {
   // Safe coercion: only a string or number is shown (never a value whose toString or valueOf could run), else the field is dropped.
   const { type, docId, seq, ts, url, ...rest } = ev;
   const line = document.createElement('div');
-  try { line.textContent = clock(typeof ts === 'number' || typeof ts === 'string' ? ts : null) + ' ' + (typeof type === 'string' || typeof type === 'number' ? type : '?') + ' ' + JSON.stringify(rest); } catch { return; }
+  try { line.textContent = clock(typeof ts === 'number' || typeof ts === 'string' ? ts : undefined) + ' ' + (typeof type === 'string' || typeof type === 'number' ? type : '?') + ' ' + JSON.stringify(rest); } catch { return; }
   const atBottom = c.log.scrollHeight - c.log.scrollTop - c.log.clientHeight < 20;
   c.log.append(line); while (c.log.childElementCount > 50) c.log.firstChild.remove(); if (atBottom) c.log.scrollTop = c.log.scrollHeight;
 }
