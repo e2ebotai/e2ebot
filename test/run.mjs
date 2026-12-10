@@ -939,6 +939,67 @@ test('no viewer: events and metadata keep flowing; a viewer joining a blocked ta
   await s.done();
 });
 
+// Start/stop ordering: Page.startScreencast replies are held back (the command itself runs at once) to force the races.
+async function delayed(block) {
+  const live = createLive({ port: 0 }); await live.listen();
+  const ctx = await browser.newContext(); const g = { hold: true, inflight: 0, waits: [], seq: [] };
+  const orig = ctx.newCDPSession.bind(ctx);
+  ctx.newCDPSession = async pg => { const c = await orig(pg); const send = c.send.bind(c);
+    c.send = async (m, ...a) => {
+      if (m === 'Page.startScreencast' || m === 'Page.stopScreencast') g.seq.push(m);
+      const r = await send(m, ...a);
+      if (m === 'Page.startScreencast' && g.hold) { g.inflight++; await new Promise(res => g.waits.push(res)); g.inflight--; }
+      return r; };
+    return c; };
+  g.release = () => { g.hold = false; for (const r of g.waits.splice(0)) r(); };
+  const att = await attachLive(ctx, { live, block, fallbackShots: false });
+  const s = { live, ctx, att, g, done() { unclosed.delete(s); return (s.closing ||= (async () => { g.release(); await att.detach(); await ctx.close(); await live.close(); })()); } };
+  unclosed.add(s); return s;
+}
+test('screencast race: last viewer leaves during a start and one rejoins before its reply: frames resume', async () => {
+  const s = await delayed([]); const { live, g } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
+  const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+  v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left');
+  const v2 = viewer(live.port); await v2.open(); await until(() => live.viewers() === 1, 3000, 'viewer back');
+  g.release();
+  await until(() => v2.frames.get(id) > 0, 8000, 'frames after the rejoin');
+  assert.equal(g.seq.at(-1), 'Page.startScreencast', 'the last command is a start');
+  await s.done();
+});
+test('screencast race: last viewer leaves during a start and nobody returns: stopped, no frames', async () => {
+  const s = await delayed([]); const { live, g } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); await s.att.ready(p);
+  const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+  v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left');
+  g.release(); await sleep(1500);
+  const n = live.stats.framesSent; await sleep(1500);
+  assert.equal(live.stats.framesSent, n, 'no frames'); assert.equal(g.seq.at(-1), 'Page.stopScreencast', 'the last command is a stop');
+  await s.done();
+});
+test('screencast race: block and unblock while a start is pending: no frame of the blocked page, frames after unblock', async () => {
+  const s = await delayed(['/login']); const { live, g } = s;
+  const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
+  const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+  await p.goto(BASE + '/login'); await until(() => v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
+  g.release(); await sleep(300);
+  const n = v.frames.get(id) || 0; await sleep(1800);
+  assert.equal(v.frames.get(id) || 0, n, 'no frame while blocked'); assert.ok(!v.text().includes('SECRET-LOGIN-LOG'));
+  await p.goto(BASE + '/ok'); await until(() => (v.frames.get(id) || 0) > n, 8000, 'frames after unblock and paint');
+  await s.done();
+});
+test('screencast race: detach while a start is pending: no unhandled rejection, no frames afterwards', async () => {
+  const s = await delayed([]); const { live, g } = s; const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  try {
+    const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); await s.att.ready(p);
+    const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+    const d = s.att.detach(); await sleep(100); g.release(); await d; await sleep(1500);
+    const n = live.stats.framesSent; await sleep(1500);
+    assert.equal(live.stats.framesSent, n, 'no frames after detach'); assert.equal(g.seq.at(-1), 'Page.stopScreencast');
+    assert.deepEqual(bad, []);
+  } finally { process.off('unhandledRejection', h); await s.done(); }
+});
+
 test('blocked: page already on a blocked URL before attach', async () => {
   const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
