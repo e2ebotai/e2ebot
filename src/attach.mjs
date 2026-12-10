@@ -180,7 +180,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false };
+      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, chain: Promise.resolve() };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
@@ -227,7 +227,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!b) rec.blockedSinceAttach = false;
     let url; if (!b) try { url = clean(rec.page.url()); } catch {} // unblock: the header leaves the blocked URL at once
     rec.blocked = b; rec.epoch++; live.block(rec.tabId, b, b ? blockedAt(rec) : url);
-    if (b) { rec.hadBlock = true; rec.cdp?.send('Page.stopScreencast').catch(() => {}); }
+    if (b) { rec.hadBlock = true; if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {}); }
     else { pubMeta(rec); cast(rec); }
   };
   // Unblock only once nothing blocked is committed or pending: a navigation away from a login page lifts the block
@@ -271,6 +271,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!p) { p = start().finally(() => { if (rec.probes.get(key) === p) rec.probes.delete(key); }); p.catch(() => {}); rec.probes.set(key, p); }
     return p;
   };
+  // Start and stop of a tab's screencast go through one promise chain: a stop never overtakes a start (or the reverse),
+  // so the order they run in is the order they were asked in.
+  const cdpSend = (rec, cdp, method, params) => {
+    const p = rec.chain.then(() => cdp.send(method, params));
+    rec.chain = p.catch(() => {}); return p;
+  };
   const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return true; } }; // unknown: assume shown, it must paint
   async function cast(rec) {
     const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
@@ -301,12 +307,15 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (!watching()) return;
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
-        try { await cdp.send('Page.startScreencast', rec.castOpts || SCREENCAST); } catch (e) {
+        const vg = rec.vgen;
+        try { await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST); } catch (e) {
           if (dead(e), rec.castDead) return;
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
           await sleep(200); continue;
         }
-        if (!watching()) { cdp.send('Page.stopScreencast').catch(() => {}); return; } // the last viewer left meanwhile
+        if (!watching()) { cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {}); return; } // the last viewer left meanwhile
+        // A pause or resume came while the start was in flight: its stop ran after this start. Start again (behind it in the chain).
+        if (rec.vgen !== vg) { if (rec.cdp === cdp) continue; return; }
         if (g !== rec.epoch) continue;
         rec.since = since; rec.liveGen = g; rec.dirty.clear(); return;
       }
@@ -317,10 +326,10 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     }
   }
   // First viewer: every open tab starts through cast() (its block, epoch and paint rules). Last viewer gone: stop all.
-  const resume = rec => { if (rec.closed || !rec.cdp) return; if (rec.casting) rec.resumeAgain = true; else { rec.lastAny = Date.now(); cast(rec).catch(() => {}); } };
+  const resume = rec => { if (rec.closed || !rec.cdp) return; rec.vgen++; if (rec.casting) rec.resumeAgain = true; else { rec.lastAny = Date.now(); cast(rec).catch(() => {}); } };
   const pause = rec => {
-    rec.resumeAgain = false; rec.liveGen = -1; // frames still in flight are dropped
-    rec.cdp?.send('Page.stopScreencast').catch(() => {});
+    rec.resumeAgain = false; rec.liveGen = -1; rec.vgen++; // frames still in flight are dropped
+    if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {});
   };
   const offViewers = live.onViewers?.(on => { for (const rec of pages.values()) (on ? resume : pause)(rec); });
 
@@ -338,7 +347,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         // A fallback pass whose session changed gives up, unless a newer size request is pending: that one runs as a plain recast.
         let cdp = rec.cdp; if (!cdp || !visible(rec) || !watching()) return; // a later unblock starts it with the options then current
         if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
-        await cdp.send('Page.stopScreencast').catch(() => {});
+        await cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {});
         if (!visible(rec) || rec.cdp !== cdp || !watching()) return;
         if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
         await cast(rec);
@@ -569,7 +578,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     for (const t of rec.timers) clearTimeout(t); rec.timers.clear();
     clearInterval(rec.iv);
     const cdp = rec.cdp; rec.cdp = null;
-    rec.gone = cdp ? cdp.send('Page.stopScreencast').catch(() => {}).then(() => cdp.detach().catch(() => {})) : Promise.resolve();
+    rec.gone = cdp ? cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {}).then(() => cdp.detach().catch(() => {})) : Promise.resolve();
     pages.delete(rec.page);
     live.closeTab(rec.tabId);
     return rec.gone;
