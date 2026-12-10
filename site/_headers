@@ -6,3 +6,7 @@
   Cache-Control: no-cache
 /index.html
   Cache-Control: no-cache
+/runs
+  Cache-Control: no-cache
+/runs.html
+  Cache-Control: no-cache

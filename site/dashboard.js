@@ -1,10 +1,13 @@
 // e2ebot dashboard: connects to the local live server and shows one row per browser window, one live tile per tab.
+const RUNS = /^\/runs(\.html)?\/?$/.test(location.pathname); // /runs: every run of this machine, via the runs index (view only)
+const DEF_PORT = RUNS ? 8786 : 8787; // runs index / live server
 const qp = new URLSearchParams(location.search).get('port');
 const BAD_PORT = qp !== null && !(/^\d{1,5}$/.test(qp) && +qp >= 1 && +qp <= 65535); // shown as an error, never guessed
-const PORT = qp !== null && !BAD_PORT ? +qp : 8787;
-const URL_WS = `ws://127.0.0.1:${PORT}/live`;
+const PORT = qp !== null && !BAD_PORT ? +qp : DEF_PORT;
+const URL_WS = `ws://127.0.0.1:${PORT}/${RUNS ? 'runs' : 'live'}`;
 // Command shown in the "no bot running" state.
-const RUN_CMD = 'npx e2ebot demo' + (PORT === 8787 ? '' : ' --port ' + PORT);
+const RUN_CMD = (RUNS ? 'npx e2ebot runs' : 'npx e2ebot demo') + (PORT === DEF_PORT ? '' : ' --port ' + PORT);
+const MAX_RUNS = 64;
 const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, then goes away
 
 // Remote input (runner started with --interactive). The runner's control link carries a single-use claim in the
@@ -13,11 +16,10 @@ const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, th
 const KEY_CLAIM = 'e2ebot.claim.' + PORT, KEY_SESSION = 'e2ebot.session.' + PORT;
 const store = { get: k => { try { return sessionStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} }, del: k => { try { sessionStorage.removeItem(k); } catch {} } };
 {
-  const m = /^#control=([^&]+)$/.exec(location.hash);
+  const m = RUNS ? null : /^#control=([^&]+)$/.exec(location.hash);
   if (m) { try { store.set(KEY_CLAIM, decodeURIComponent(m[1])); } catch {} history.replaceState(null, '', location.pathname + location.search); }
 }
 const TOP = window.top === window; // framed by another page: never take control (clickjacking)
-let control = false, refused = false, helloKey = null;
 
 const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
 const T = PT ? {
@@ -25,7 +27,7 @@ const T = PT ? {
   connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
-  take: 'Assumir controle', reload: 'Recarregar', tabsLabel: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada', noControl: 'Inicie a execução com --interactive para assumir o controle',
+  take: 'Assumir controle', reload: 'Recarregar', tabsLabel: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada', noControl: 'Inicie a execução com --interactive para assumir o controle', viewOnly: 'Abra o dashboard próprio desta execução para assumir o controle', none: 'Nenhum teste rodando', run: 'execução', runs: 'execuções',
   html: {
     promptTitle: 'Autorize o acesso ao bot',
     promptText: 'O Chrome está perguntando se <b>e2e.bot</b> pode falar com apps deste computador. É assim que a página recebe as telas do bot de testes, que roda só na sua máquina.',
@@ -41,6 +43,11 @@ const T = PT ? {
     idleWait: '<span class="dot"></span>Esperando o bot em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
     unknownTitle: 'Sem conexão com o bot',
     unknownText: 'Este navegador não informa a permissão de rede local. Use o Chrome, ou confira se o bot está rodando:',
+    rIdleTitle: 'Índice de execuções ausente',
+    rIdleText: 'A permissão está OK, mas o índice de execuções não está rodando neste computador. Inicie-o no terminal:',
+    rIdleWait: '<span class="dot"></span>Esperando o índice de execuções em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
+    noneTitle: 'Nenhum teste rodando',
+    noneText: 'Nenhum teste rodando agora. Esta página mostra os testes quando eles começarem.',
     badPortTitle: 'Porta inválida',
     badPortText: 'A <b>porta</b> no endereço desta página deve ser um número de 1 a 65535. Use o link do dashboard que o bot mostra.',
   },
@@ -49,7 +56,7 @@ const T = PT ? {
   connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
-  take: 'Take control', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control',
+  take: 'Take control', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control', viewOnly: "Open this run's own dashboard to take control", none: 'No test runs', run: 'run', runs: 'runs',
   html: null, // index.html is in English
 };
 
@@ -68,48 +75,66 @@ function translate() {
 
 // A window (one BrowserContext) is one row: a bar, a tile per tab side by side (title line and live canvas), the active
 // tab's event log. Every tab keeps its own canvas, frame state and log. Input always targets the active tab's tile.
-const wins = new Map(), cards = new Map(), early = new Map(); // winKey -> window, tabId -> tab, tabId -> what arrived before its tab
-let runId = null, delay = 250, fails = 0, everOpen = false, timer = null, ws = null, booting = false;
+// Everything per connection lives in a conn: { kind, port, url, runId, label, ws, wins, cards, early, section, ... }.
+// wins: winKey -> window, cards: tabId -> tab, early: tabId -> what arrived before its tab. Single mode: one conn whose
+// section is #grid. Runs mode: one conn per listed run (own section with a header) plus the index conn (no rows).
+const conns = new Map(); let hub = null; // hub: the conn the page state depends on (single: the run; runs: the index)
+function mkConn(kind, port, runId, label, section) {
+  const c = { kind, port, url: kind === 'index' ? URL_WS : `ws://127.0.0.1:${port}/live`, runId, label, ws: null, wins: new Map(), cards: new Map(), early: new Map(), section,
+    delay: 250, fails: 0, everOpen: false, timer: null, booting: false, control: false, refused: false, helloKey: null, live: false, closed: false, bad: false };
+  if (kind === 'run') {
+    const hdr = el('div', 'rh', section); c.lab = el('b', 'rl', hdr); c.rid = el('span', 'rid', hdr); c.cnt = el('span', 'rn', hdr);
+    c.lab.textContent = label; c.rid.textContent = runId; section.hidden = true;
+  }
+  return c;
+}
 
 function setState(s) {
   document.body.dataset.state = s; $('status').textContent = T[s];
   $('connecting-text').textContent = s === 'live' ? T.liveText : T.connectingText;
 }
 function layout() {
-  document.body.classList.toggle('has-cards', wins.size > 0);
-  $('count').textContent = cards.size ? cards.size + ' ' + (cards.size === 1 ? T.tab : T.tabs) : '';
+  let n = 0, any = false;
+  for (const c of conns.values()) {
+    n += c.cards.size; any ||= RUNS ? c.live : c.wins.size > 0;
+    if (c.cnt) c.cnt.textContent = c.cards.size + ' ' + (c.cards.size === 1 ? T.tab : T.tabs);
+  }
+  document.body.classList.toggle('has-cards', any);
+  $('count').textContent = n ? n + ' ' + (n === 1 ? T.tab : T.tabs) : '';
+  if (RUNS) { const r = conns.size; $('run').textContent = r ? r + ' ' + (r === 1 ? T.run : T.runs) : ''; }
 }
+const allWins = () => [...conns.values()].flatMap(c => [...c.wins.values()]);
 const el = (tag, cls, p) => { const e = document.createElement(tag); if (cls) e.className = cls; if (p) p.append(e); return e; };
 const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } };
 
-function winOf(key) {
-  let w = wins.get(key); if (w) return w;
+function winOf(conn, key) {
+  let w = conn.wins.get(key); if (w) return w;
   const row = el('div', 'row'), bar = el('div', 'bar', row), wl = el('span', 'wl', bar);
   const rb = el('button', 'reload', bar), h = el('h2', '', bar), btn = el('button', 'take', bar);
   wl.textContent = key.startsWith('tab:') ? '' : key;
   rb.type = btn.type = 'button'; rb.textContent = '↻'; rb.title = T.reload; rb.setAttribute('aria-label', T.reload); rb.hidden = true;
   const tiles = el('div', 'tiles', row), kb = el('textarea', 'kb', row), logs = el('div', 'logs', row);
   tiles.setAttribute('role', 'tablist'); tiles.setAttribute('aria-label', T.tabsLabel);
-  $('grid').append(row);
-  w = { key, el: row, tiles, h, rb, btn, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, rel: new Map(), down: new Set(), keys: new Map(), vt: 0, vs: '' };
+  conn.section.append(row);
+  w = { conn, key, el: row, tiles, h, rb, btn, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, rel: new Map(), down: new Set(), keys: new Map(), vt: 0, vs: '' };
   // Observes the picture area of every tile (the one that changes size on take, give back and resize is the active one).
   w.ro = new ResizeObserver(() => { clearTimeout(w.vt); w.vt = setTimeout(() => sendView(w), 300); });
-  wins.set(key, w); wireInput(w); layout(); return w;
+  conn.wins.set(key, w); wireInput(w); layout(); return w;
 }
 // info: the tab or blocked message (win, opener). A tab without a window (older runner) is a window of its own.
-function card(tabId, info) {
-  let c = cards.get(tabId); if (c) return c;
-  const w = winOf(typeof info.win === 'string' && info.win ? info.win : 'tab:' + tabId);
+function card(conn, tabId, info) {
+  let c = conn.cards.get(tabId); if (c) return c;
+  const w = winOf(conn, typeof info.win === 'string' && info.win ? info.win : 'tab:' + tabId);
   const tile = el('div', 'tile', w.tiles), th = el('div', 'thead', tile), fav = el('span', 'fav', th), ttl = el('span', 'ttl', th);
   tile.setAttribute('role', 'tab'); tile.tabIndex = 0;
   const view = el('div', 'view', tile), cv = el('canvas', 'noframe', view), ph = el('div', 'ph', view), log = el('div', 'log hidden', w.logs);
   c = { w, tabId, tile, fav, ttl, view, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
-  cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
+  conn.cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
   tile.addEventListener('click', () => { if (c.status !== 'closed') activate(w, c); });
   tile.addEventListener('keydown', e => { if (e.target === tile && (e.key === 'Enter' || e.key === ' ') && c.status !== 'closed') { e.preventDefault(); activate(w, c); } });
-  head(c); if (!w.active || !booting) activate(w, c); // a new tab takes focus, as in Chrome (a snapshot focuses the first)
-  const e = early.get(tabId); early.delete(tabId);
-  if (e) { e.evs.forEach(ev => addEvent(tabId, ev)); if (e.frame) onFrame(e.frame); }
+  head(c); if (!w.active || !conn.booting) activate(w, c); // a new tab takes focus, as in Chrome (a snapshot focuses the first)
+  const e = conn.early.get(tabId); conn.early.delete(tabId);
+  if (e) { e.evs.forEach(ev => addEvent(conn, tabId, ev)); if (e.frame) onFrame(conn, e.frame); }
   layout(); return c;
 }
 function headWin(w) {
@@ -146,9 +171,9 @@ function activate(w, c) {
   showTile(w, c); // a new active tab must be visible in its row
   headWin(w); if (w.ctl) retake(w); ctlUi(w);
 }
-function tabUpdate(t) {
+function tabUpdate(conn, t) {
   if (!t || typeof t.tabId !== 'string') return;
-  const c = card(t.tabId, t); if (c.status === 'closed') return;
+  const c = card(conn, t.tabId, t); if (c.status === 'closed') return;
   const was = c.status; c.url = t.url || ''; c.title = typeof t.title === 'string' ? t.title : ''; c.status = t.status; head(c);
   if (was === 'blocked' && c.status === 'open' && c.w.ctl && c.w.active === c && !c.w.owned) retake(c.w); // unblocked: control resumes
 }
@@ -157,43 +182,46 @@ function successor(w, c) {
   const live = t => t !== c && t.status !== 'closed', i = w.tabs.indexOf(c);
   return w.tabs.find(t => live(t) && t.tabId === c.opener) || w.tabs.slice(i + 1).find(live) || w.tabs.slice(0, i).reverse().find(live);
 }
-function closeCard(tabId) {
-  const c = cards.get(tabId); if (!c || c.status === 'closed') return;
+function closeCard(conn, tabId) {
+  const c = conn.cards.get(tabId); if (!c || c.status === 'closed') return;
   const w = c.w; c.status = 'closed'; c.next = null; c.gen++; head(c);
   if (w.active === c) { const n = successor(w, c); if (n) activate(w, n); }
   setTimeout(() => {
-    if (cards.get(tabId) !== c) return;
+    if (conn.cards.get(tabId) !== c) return;
     const n = w.active === c ? successor(w, c) : null;
-    cards.delete(tabId); w.tabs.splice(w.tabs.indexOf(c), 1); w.ro.unobserve(c.view); c.tile.remove(); c.log.remove();
+    conn.cards.delete(tabId); w.tabs.splice(w.tabs.indexOf(c), 1); w.ro.unobserve(c.view); c.tile.remove(); c.log.remove();
     if (w.active === c) { w.active = null; if (n) activate(w, n); else headWin(w); }
-    if (!w.tabs.length) { clearTimeout(w.vt); w.ro.disconnect(); w.el.remove(); wins.delete(w.key); ctlLayout(); }
+    if (!w.tabs.length) { clearTimeout(w.vt); w.ro.disconnect(); w.el.remove(); conn.wins.delete(w.key); ctlLayout(); }
     layout();
   }, CLOSED_CARD_MS);
 }
 const clock = ts => { const d = new Date(ts); return Number.isFinite(d.getTime()) ? d.toISOString().slice(11, 23) : '--:--:--.---'; };
 // Something for a tab whose tab message has not arrived yet waits for it (bounded).
-function earlyOf(tabId) { let e = early.get(tabId); if (!e && early.size < 64) early.set(tabId, e = { evs: [], frame: null }); return e; }
-function addEvent(tabId, ev) {
+function earlyOf(conn, tabId) { let e = conn.early.get(tabId); if (!e && conn.early.size < 64) conn.early.set(tabId, e = { evs: [], frame: null }); return e; }
+function addEvent(conn, tabId, ev) {
   if (!ev || typeof ev !== 'object') return;
-  const c = cards.get(tabId); if (!c) { const e = earlyOf(tabId); if (e && e.evs.length < 50) e.evs.push(ev); return; }
+  const c = conn.cards.get(tabId); if (!c) { const e = earlyOf(conn, tabId); if (e && e.evs.length < 50) e.evs.push(ev); return; }
   if (c.status === 'closed') return;
   const { type, docId, seq, ts, url, ...rest } = ev;
   const line = document.createElement('div'); line.textContent = clock(ts) + ' ' + type + ' ' + JSON.stringify(rest);
   const atBottom = c.log.scrollHeight - c.log.scrollTop - c.log.clientHeight < 20;
   c.log.append(line); while (c.log.childElementCount > 50) c.log.firstChild.remove(); if (atBottom) c.log.scrollTop = c.log.scrollHeight;
 }
-function reset() {
-  for (const w of wins.values()) { clearTimeout(w.vt); w.ro.disconnect(); w.el.remove(); }
-  wins.clear(); cards.clear(); early.clear(); layout(); ctlLayout();
+function reset(conn) {
+  for (const w of conn.wins.values()) { clearTimeout(w.vt); w.ro.disconnect(); w.el.remove(); }
+  conn.wins.clear(); conn.cards.clear(); conn.early.clear(); layout(); ctlLayout();
 }
 // Runner gone (Ctrl-C, crash, permission revoked): drop its tabs so the empty state shows, as after a reload.
-function endRun() { reset(); runId = null; control = false; refused = false; $('run').textContent = ''; }
-function onFrame(buf) {
+function endRun(conn) {
+  reset(conn); conn.control = false; conn.refused = false; conn.live = false;
+  if (RUNS) { conn.section.hidden = true; layout(); } else { conn.runId = null; $('run').textContent = ''; }
+}
+function onFrame(conn, buf) {
   if (buf.byteLength < 3) return;
   const dv = new DataView(buf); const kind = dv.getUint8(0), n = dv.getUint16(1);
   const extra = kind === 2 ? 4 : kind === 1 ? 0 : -1; if (extra < 0 || 3 + n + extra > buf.byteLength) return;
   const tabId = new TextDecoder().decode(new Uint8Array(buf, 3, n));
-  const c = cards.get(tabId); if (!c) { const e = earlyOf(tabId); if (e) e.frame = buf; return; }
+  const c = conn.cards.get(tabId); if (!c) { const e = earlyOf(conn, tabId); if (e) e.frame = buf; return; }
   if (c.status === 'blocked' || c.status === 'closed') return;
   // One decode at a time per tab; frames that arrive meanwhile replace each other (only the newest is drawn).
   c.next = new Uint8Array(buf, 3 + n + extra); c.nextSeq = extra ? dv.getUint32(3 + n) : null;
@@ -204,7 +232,7 @@ async function drain(c) {
   while (c.next) {
     const jpeg = c.next, seq = c.nextSeq, gen = c.gen; c.next = null;
     let bmp; try { bmp = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' })); } catch { continue; }
-    if (gen !== c.gen || c.status !== 'open' || cards.get(c.tabId) !== c) { bmp.close(); continue; }
+    if (gen !== c.gen || c.status !== 'open' || c.w.conn.cards.get(c.tabId) !== c) { bmp.close(); continue; }
     c.cv.width = bmp.width; c.cv.height = bmp.height; c.cv.getContext('2d').drawImage(bmp, 0, 0); bmp.close(); c.n++; c.seq = seq; c.cv.classList.remove('noframe');
   }
   c.decoding = false;
@@ -212,35 +240,36 @@ async function drain(c) {
 
 // ---- remote input -------------------------------------------------------------------------------------------------
 // Control is per window (w.ctl, what the person asked for); w.owned is the tab the runner confirmed, always the active one.
-const send = o => { if (ws && ws.readyState === WebSocket.OPEN && control) { ws.send(JSON.stringify(o)); return true; } return false; }; // true when sent
+const send = (w, o) => { const c = w.conn; if (c.ws && c.ws.readyState === WebSocket.OPEN && c.control) { c.ws.send(JSON.stringify(o)); return true; } return false; }; // true when sent
 // Sends the stored session token, or else the claim, but only for the run this page is looking at.
-function hello(sock) {
-  if (!TOP || typeof runId !== 'string') return;
+function hello(conn, sock) {
+  const runId = conn.runId; if (RUNS || !TOP || typeof runId !== 'string') return; // runs mode is view only
   const pick = k => { const v = store.get(k); if (!v) return null; const i = v.lastIndexOf('.'); if (v.slice(0, i) === runId) return v.slice(i + 1); store.del(k); return null; };
   const s = pick(KEY_SESSION), cl = s ? null : pick(KEY_CLAIM); const tok = s || cl; if (!tok) return;
-  helloKey = s ? KEY_SESSION : KEY_CLAIM; sock.send(JSON.stringify({ type: 'hello', control: tok }));
+  conn.helloKey = s ? KEY_SESSION : KEY_CLAIM; sock.send(JSON.stringify({ type: 'hello', control: tok }));
 }
-function onControl(m) {
+function onControl(conn, m) {
+  if (RUNS) return;
   if (m.on === true) {
-    control = true; refused = false;
-    if (typeof m.session === 'string') { store.set(KEY_SESSION, runId + '.' + m.session); store.del(KEY_CLAIM); }
-  } else { control = false; refused = true; if (helloKey) store.del(helloKey); $('run').textContent = (runId || '') + ' · ' + T.refused; }
-  for (const w of wins.values()) ctlUi(w);
+    conn.control = true; conn.refused = false;
+    if (typeof m.session === 'string') { store.set(KEY_SESSION, conn.runId + '.' + m.session); store.del(KEY_CLAIM); }
+  } else { conn.control = false; conn.refused = true; if (conn.helloKey) store.del(conn.helloKey); $('run').textContent = (conn.runId || '') + ' · ' + T.refused; }
+  for (const w of conn.wins.values()) ctlUi(w);
 }
 // The tab input may go to: owned, still the active one and open.
 const tgt = w => { const c = w.owned; return c && c === w.active && c.status === 'open' ? c : null; };
 function ctlUi(w) {
-  const c = w.active, b = w.btn;
+  const c = w.active, b = w.btn, cn = w.conn;
   b.textContent = w.ctl ? T.release : T.take; b.classList.toggle('on', w.ctl);
-  if (control) { b.disabled = false; b.title = ''; b.removeAttribute('aria-description'); b.hidden = !w.ctl && c?.status !== 'open'; }
+  if (cn.control) { b.disabled = false; b.title = ''; b.removeAttribute('aria-description'); b.hidden = !w.ctl && c?.status !== 'open'; }
   else { // no control: say why (the run was not started with --interactive, or its link was already used)
-    const why = refused ? T.refused : T.noControl; b.hidden = false; b.disabled = true; b.title = why; b.setAttribute('aria-description', why);
+    const why = RUNS ? T.viewOnly : cn.refused ? T.refused : T.noControl; b.hidden = false; b.disabled = true; b.title = why; b.setAttribute('aria-description', why);
   }
   w.rb.hidden = !w.ctl; w.rb.disabled = !tgt(w);
 }
 // The controlled window's active tile fills the area under the header; everything else is hidden (CSS, by these classes).
 function ctlLayout() {
-  const ws = [...wins.values()], any = ws.some(w => w.ctl), tiles = [];
+  const ws = allWins(), any = ws.some(w => w.ctl), tiles = [];
   for (const w of ws) if (w.ctl && !w.el.classList.contains('ctl')) w.sl = w.tiles.scrollLeft; // the hidden tiles shrink the row: keep its scroll for give back
   for (const w of ws) { if (!w.ctl && w.el.classList.contains('ctl') && w.sl !== undefined) tiles.push(w); w.el.classList.toggle('ctl', !!w.ctl); }
   document.body.classList.toggle('has-ctl', any);
@@ -253,17 +282,17 @@ function size(w) {
 }
 function retake(w) {
   const c = w.active; if (!c || c.status !== 'open') return;
-  const v = size(w); w.vs = v.w + 'x' + v.h; send({ type: 'take', tabId: c.tabId, ...v }); w.kb.focus({ preventScroll: true });
+  const v = size(w); w.vs = v.w + 'x' + v.h; send(w, { type: 'take', tabId: c.tabId, ...v }); w.kb.focus({ preventScroll: true });
 }
 function sendView(w) {
   const c = tgt(w); if (!c) return;
-  const v = size(w), s = v.w + 'x' + v.h; if (s === w.vs) return; w.vs = s; send({ type: 'view', tabId: c.tabId, ...v });
+  const v = size(w), s = v.w + 'x' + v.h; if (s === w.vs) return; w.vs = s; send(w, { type: 'view', tabId: c.tabId, ...v });
 }
 // The runner answers every release with exactly one mine:false: count it only when it was really sent.
-function relTab(w, c) { if (send({ type: 'release', tabId: c.tabId })) w.rel.set(c.tabId, (w.rel.get(c.tabId) || 0) + 1); }
+function relTab(w, c) { if (send(w, { type: 'release', tabId: c.tabId })) w.rel.set(c.tabId, (w.rel.get(c.tabId) || 0) + 1); }
 // Control moves away from the owned tab (or ends): held keys go up, then the runner lets go of held buttons.
 function letGo(w) {
-  const c = w.owned; if (c) { for (const k of w.keys.values()) send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); relTab(w, c); }
+  const c = w.owned; if (c) { for (const k of w.keys.values()) send(w, { type: 'key', tabId: c.tabId, action: 'up', key: k }); relTab(w, c); }
   lose(w);
 }
 // Ownership ended (released, taken elsewhere, blocked, closed, run over): the runner lets go of held keys and buttons.
@@ -278,11 +307,11 @@ function resetKb(w) {
 function lose(w) { resetKb(w); w.owned = null; w.down.clear(); w.keys.clear(); w.vs = ''; ctlUi(w); ctlLayout(); }
 function giveBack(w) { letGo(w); w.ctl = false; ctlUi(w); ctlLayout(); }
 function takeWin(w) {
-  for (const o of wins.values()) if (o !== w && o.ctl) giveBack(o); // one controlled window at a time
+  for (const o of w.conn.wins.values()) if (o !== w && o.ctl) giveBack(o); // one controlled window at a time
   w.ctl = true; ctlUi(w); ctlLayout(); retake(w); // the big layout first: the size sent is the expanded tile's
 }
-function onOwner(m) {
-  const c = cards.get(m.tabId); if (!c) return; const w = c.w;
+function onOwner(conn, m) {
+  const c = conn.cards.get(m.tabId); if (!c) return; const w = c.w;
   if (m.mine === true) {
     if (w.ctl && w.active === c && c.status === 'open') { w.owned = c; ctlUi(w); w.kb.focus({ preventScroll: true }); }
     else relTab(w, c); // control moved on while the take was in flight
@@ -292,7 +321,7 @@ function onOwner(m) {
   if (w.owned === c) lose(w); // taken elsewhere, blocked or closed
   ctlUi(w); ctlLayout();
   // Refused or taken elsewhere: back to view only. Later, so that a close or block (its message follows) keeps control.
-  setTimeout(() => { if (w.ctl && !w.owned && w.active === c && c.status === 'open' && cards.get(c.tabId) === c) { w.ctl = false; ctlUi(w); ctlLayout(); } }, 250);
+  setTimeout(() => { if (w.ctl && !w.owned && w.active === c && c.status === 'open' && conn.cards.get(c.tabId) === c) { w.ctl = false; ctlUi(w); ctlLayout(); } }, 250);
 }
 // Position in the frame as fractions; the canvas draws it with object-fit: contain, object-position: top center.
 function at(c, e, clamp) {
@@ -312,27 +341,27 @@ function wireCanvas(w, c) {
   cv.addEventListener('mousedown', e => {
     if (!on()) return; e.preventDefault(); w.kb.focus({ preventScroll: true }); // keep keyboard focus in the card
     const p = at(c, e, false), b = BTN[e.button]; if (!p || !b) return;
-    w.down.add(b); send({ type: 'mouse', tabId: c.tabId, action: 'down', button: b, clicks: Math.min(3, Math.max(1, e.detail || 1)), ...p });
+    w.down.add(b); send(w, { type: 'mouse', tabId: c.tabId, action: 'down', button: b, clicks: Math.min(3, Math.max(1, e.detail || 1)), ...p });
   });
   cv.addEventListener('mousemove', e => {
     if (!on()) return; const p = at(c, e, w.down.size > 0); if (!p) return;
-    move = p; if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (move && on()) send({ type: 'mouse', tabId: c.tabId, action: 'move', button: 'none', ...move }); move = null; });
+    move = p; if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (move && on()) send(w, { type: 'mouse', tabId: c.tabId, action: 'move', button: 'none', ...move }); move = null; });
   });
   cv.addEventListener('mouseup', e => {
     const b = BTN[e.button]; if (!on() || !w.down.delete(b)) return;
-    const p = at(c, e, true); if (p) send({ type: 'mouse', tabId: c.tabId, action: 'up', button: b, clicks: Math.min(3, Math.max(1, e.detail || 1)), ...p });
+    const p = at(c, e, true); if (p) send(w, { type: 'mouse', tabId: c.tabId, action: 'up', button: b, clicks: Math.min(3, Math.max(1, e.detail || 1)), ...p });
   });
   cv.addEventListener('contextmenu', e => { if (on()) e.preventDefault(); });
   cv.addEventListener('wheel', e => {
     if (!on()) return; e.preventDefault(); const p = at(c, e, false); if (!p) return;
     const u = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? cv.getBoundingClientRect().height : 1;
-    send({ type: 'wheel', tabId: c.tabId, dx: e.deltaX * u, dy: e.deltaY * u, ...p });
+    send(w, { type: 'wheel', tabId: c.tabId, dx: e.deltaX * u, dy: e.deltaY * u, ...p });
   }, { passive: false });
 }
 function wireInput(w) {
   const { btn, rb } = w;
   btn.addEventListener('click', () => { if (w.ctl) giveBack(w); else takeWin(w); });
-  rb.addEventListener('click', () => { const c = tgt(w); if (c) send({ type: 'reload', tabId: c.tabId }); });
+  rb.addEventListener('click', () => { const c = tgt(w); if (c) send(w, { type: 'reload', tabId: c.tabId }); });
   wireKb(w, w.kb);
 }
 function wireKb(w, kb) {
@@ -343,57 +372,94 @@ function wireKb(w, kb) {
   kb.addEventListener('keydown', e => {
     const c = cur() && tgt(w); if (!c || e.isComposing || e.keyCode === 229 || SKIP_KEYS.has(e.key)) return;
     if ((e.ctrlKey || e.metaKey) && !e.getModifierState('AltGraph') && /^v$/i.test(e.key)) return; // the paste event sends the text
-    if (e.key.length === 1 && e.getModifierState('AltGraph')) { e.preventDefault(); send({ type: 'text', tabId: c.tabId, text: e.key }); return; }
+    if (e.key.length === 1 && e.getModifierState('AltGraph')) { e.preventDefault(); send(w, { type: 'text', tabId: c.tabId, text: e.key }); return; }
     e.preventDefault();
     // Held by physical key: Shift+1 goes down as "!" but may come up as "1" once Shift is released first.
-    const code = e.code || e.key; if (w.keys.has(code) && w.keys.get(code) !== e.key) send({ type: 'key', tabId: c.tabId, action: 'up', key: w.keys.get(code) });
-    w.keys.set(code, e.key); send({ type: 'key', tabId: c.tabId, action: 'down', key: e.key });
+    const code = e.code || e.key; if (w.keys.has(code) && w.keys.get(code) !== e.key) send(w, { type: 'key', tabId: c.tabId, action: 'up', key: w.keys.get(code) });
+    w.keys.set(code, e.key); send(w, { type: 'key', tabId: c.tabId, action: 'down', key: e.key });
   });
   kb.addEventListener('keyup', e => {
     const c = cur() && tgt(w); if (!c) return;
     // macOS fires no keyup for keys pressed while Meta is down: release them with Meta.
-    if (e.key === 'Meta') for (const [code, k] of w.keys) if (k !== 'Meta') { w.keys.delete(code); send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); }
+    if (e.key === 'Meta') for (const [code, k] of w.keys) if (k !== 'Meta') { w.keys.delete(code); send(w, { type: 'key', tabId: c.tabId, action: 'up', key: k }); }
     // Released by physical key, with the value it went down with (Shift+a down as "A", up as "a").
     const code = e.code || e.key, k = w.keys.get(code);
-    if (k !== undefined) { w.keys.delete(code); send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); }
+    if (k !== undefined) { w.keys.delete(code); send(w, { type: 'key', tabId: c.tabId, action: 'up', key: k }); }
   });
   kb.addEventListener('compositionstart', () => { if (cur()) w.comp = tgt(w); });
   kb.addEventListener('compositionend', e => {
     if (!cur()) { kb.value = ''; return; }
     const c = tgt(w), mine = c && w.comp === c; w.comp = null;
-    if (mine && e.data) send({ type: 'text', tabId: c.tabId, text: e.data.slice(0, 4096) }); kb.value = '';
+    if (mine && e.data) send(w, { type: 'text', tabId: c.tabId, text: e.data.slice(0, 4096) }); kb.value = '';
   });
-  kb.addEventListener('input', e => { if (e.isComposing) return; if (!cur()) { kb.value = ''; return; } const c = tgt(w); if (c && kb.value) send({ type: 'text', tabId: c.tabId, text: kb.value.slice(0, 4096) }); kb.value = ''; });
-  kb.addEventListener('paste', e => { e.preventDefault(); const t = e.clipboardData?.getData('text/plain') || '', c = cur() && tgt(w); if (c && t) send({ type: 'text', tabId: c.tabId, text: t.slice(0, 4096) }); });
-  kb.addEventListener('blur', () => { if (!cur()) return; const c = tgt(w); if (c) for (const k of w.keys.values()) send({ type: 'key', tabId: c.tabId, action: 'up', key: k }); w.keys.clear(); });
+  kb.addEventListener('input', e => { if (e.isComposing) return; if (!cur()) { kb.value = ''; return; } const c = tgt(w); if (c && kb.value) send(w, { type: 'text', tabId: c.tabId, text: kb.value.slice(0, 4096) }); kb.value = ''; });
+  kb.addEventListener('paste', e => { e.preventDefault(); const t = e.clipboardData?.getData('text/plain') || '', c = cur() && tgt(w); if (c && t) send(w, { type: 'text', tabId: c.tabId, text: t.slice(0, 4096) }); });
+  kb.addEventListener('blur', () => { if (!cur()) return; const c = tgt(w); if (c) for (const k of w.keys.values()) send(w, { type: 'key', tabId: c.tabId, action: 'up', key: k }); w.keys.clear(); });
 }
 
-function connect() {
-  clearTimeout(timer); timer = null;
-  if (ws && ws.readyState <= WebSocket.OPEN) return; // one socket at a time
-  let opened = false; const sock = ws = new WebSocket(URL_WS); sock.binaryType = 'arraybuffer';
-  sock.onopen = () => { opened = true; everOpen = true; fails = 0; delay = 250; setState('live'); };
+function connect(c) {
+  clearTimeout(c.timer); c.timer = null;
+  if (c.closed || (c.ws && c.ws.readyState <= WebSocket.OPEN)) return; // one socket at a time
+  let opened = false; const sock = c.ws = new WebSocket(c.url); sock.binaryType = 'arraybuffer';
+  sock.onopen = () => { opened = true; c.everOpen = true; c.fails = 0; c.delay = 250; if (c.kind === 'main') setState('live'); }; // a run is live at its snapshot, the index at its first list
   sock.onmessage = e => {
-    if (typeof e.data !== 'string') return void onFrame(e.data);
+    if (c.ws !== sock) return;
+    if (typeof e.data !== 'string') return void onFrame(c, e.data);
     let m; try { m = JSON.parse(e.data); } catch { return; }
-    if (m.type === 'snapshot') { reset(); control = false; refused = false; runId = m.runId; $('run').textContent = runId || ''; booting = true; (m.tabs || []).forEach(tabUpdate); booting = false; (m.events || []).forEach(x => addEvent(x.tabId, x.ev)); hello(sock); }
-    else if (m.type === 'control') onControl(m);
-    else if (m.type === 'owner') onOwner(m);
-    else if (m.type === 'tab') tabUpdate(m.tab);
-    else if (m.type === 'event') addEvent(m.tabId, m.ev);
-    else if (m.type === 'blocked') { const c = card(m.tabId, m); if (c.status !== 'closed') { if (typeof m.url === 'string') c.url = m.url; c.status = 'blocked'; head(c); } }
-    else if (m.type === 'closed') closeCard(m.tabId);
+    if (!m || typeof m !== 'object') return;
+    if (c.kind === 'index') return void onRuns(m);
+    if (m.type === 'snapshot') onSnapshot(c, sock, m);
+    else if (m.type === 'control') onControl(c, m);
+    else if (m.type === 'owner') onOwner(c, m);
+    else if (m.type === 'tab') tabUpdate(c, m.tab);
+    else if (m.type === 'event') addEvent(c, m.tabId, m.ev);
+    else if (m.type === 'blocked') { const k = card(c, m.tabId, m); if (k.status !== 'closed') { if (typeof m.url === 'string') k.url = m.url; k.status = 'blocked'; head(k); } }
+    else if (m.type === 'closed') closeCard(c, m.tabId);
   };
   sock.onclose = async () => {
-    if (ws !== sock) return; // replaced by a newer socket: it owns state and retries
-    ws = null; if (!opened) fails++; else endRun();
+    if (c.ws !== sock) return; // replaced by a newer socket: it owns state and retries
+    c.ws = null; if (!opened) c.fails++; else if (c.kind === 'index') dropRuns(); else endRun(c);
+    if (c.kind === 'run') { // the index still lists it: try again
+      if (!c.closed && !c.bad && !c.timer) { c.timer = setTimeout(() => connect(c), c.delay); c.delay = Math.min(c.delay * 2, 2000); }
+      return;
+    }
     const st = await lnaState();
-    if (ws) return; // a new socket started while the permission was read
+    if (c.ws) return; // a new socket started while the permission was read
     showDown(st);
-    if (!timer) { timer = setTimeout(connect, delay); delay = Math.min(delay * 2, 2000); }
+    if (!c.timer) { c.timer = setTimeout(() => connect(c), c.delay); c.delay = Math.min(c.delay * 2, 2000); }
   };
   sock.onerror = () => {};
 }
+function onSnapshot(c, sock, m) {
+  if (RUNS && (typeof m.runId !== 'string' || m.runId !== c.runId)) { // not the run the index listed: show nothing, never retry
+    c.bad = true; c.ws = null; sock.close(); endRun(c); return;
+  }
+  reset(c); c.control = false; c.refused = false;
+  if (RUNS) { c.live = true; c.section.hidden = false; } else { c.runId = m.runId; $('run').textContent = c.runId || ''; }
+  c.booting = true; (m.tabs || []).forEach(t => tabUpdate(c, t)); c.booting = false; (m.events || []).forEach(x => addEvent(c, x && x.tabId, x && x.ev)); hello(c, sock); layout();
+}
+// The runs index sent its full list: connect to the new runs, drop the ones that are gone.
+function onRuns(m) {
+  if (m.type !== 'runs' || !Array.isArray(m.runs)) return;
+  const list = new Map();
+  for (const r of m.runs) {
+    if (list.size >= MAX_RUNS) break;
+    if (!r || typeof r !== 'object' || typeof r.runId !== 'string' || !r.runId || r.runId.length > 64 || !Number.isInteger(r.port) || r.port < 1 || r.port > 65535 || typeof r.label !== 'string') continue;
+    list.set(r.runId + ':' + r.port, r);
+  }
+  for (const [k, c] of [...conns]) if (!list.has(k)) removeConn(k, c);
+  for (const [k, r] of list) {
+    const label = r.label.slice(0, 200); let c = conns.get(k);
+    if (!c) { c = mkConn('run', r.port, r.runId, label, el('section', 'run', $('grid'))); conns.set(k, c); connect(c); }
+    else if (c.label !== label) { c.label = label; c.lab.textContent = label; }
+  }
+  setState(list.size ? 'live' : 'none'); layout();
+}
+function removeConn(k, c) {
+  c.closed = true; clearTimeout(c.timer); const s = c.ws; c.ws = null; if (s) s.close();
+  reset(c); c.section.remove(); conns.delete(k); layout();
+}
+const dropRuns = () => { for (const [k, c] of [...conns]) removeConn(k, c); };
 
 // Chrome Local Network Access permission. Name differs across versions; first one the browser knows wins.
 // A dashboard served from loopback itself (self-hosted on localhost) needs no permission, whatever Chrome reports.
@@ -414,17 +480,17 @@ async function queryLna() {
 }
 // Grant: drop a socket that may still hang on the old decision and connect now. Revoke/reset: drop the live socket.
 function onPermChange(state) {
-  const old = ws; ws = null; clearTimeout(timer); timer = null;
-  if (old) { old.onclose = null; old.close(); endRun(); }
-  if (state === 'granted') { delay = 250; setState('connecting'); connect(); }
-  else { showDown(state); timer = setTimeout(connect, 2000); }
+  const old = hub.ws; hub.ws = null; clearTimeout(hub.timer); hub.timer = null;
+  if (old) { old.onclose = null; old.close(); if (RUNS) dropRuns(); else endRun(hub); }
+  if (state === 'granted') { hub.delay = 250; setState('connecting'); connect(hub); }
+  else { showDown(state); hub.timer = setTimeout(() => connect(hub), 2000); }
 }
 function showDown(state) {
-  if (ws && ws.readyState === WebSocket.OPEN) return; // still live
+  if (hub.ws && hub.ws.readyState === WebSocket.OPEN) return; // still live
   if (state === 'denied') setState('denied');
   else if (state === 'prompt') setState('prompt');
   else if (state === 'granted') setState('idle');
-  else setState(!everOpen && fails >= 3 ? 'unknown' : everOpen ? 'idle' : 'connecting');
+  else setState(!hub.everOpen && hub.fails >= 3 ? 'unknown' : hub.everOpen ? 'idle' : 'connecting');
 }
 
 translate();
@@ -439,7 +505,9 @@ $('reload').addEventListener('click', () => location.reload());
 if (BAD_PORT) setState('badport');
 else {
   setState('connecting');
+  if (RUNS) hub = mkConn('index', PORT, null, '', $('grid'));
+  else { hub = mkConn('main', PORT, null, '', $('grid')); conns.set('main', hub); }
   // Show the permission state right away (the first socket may hang while Chrome's prompt is open).
   lnaState().then(s => { if (s === 'prompt' || s === 'denied') showDown(s); });
-  connect();
+  connect(hub);
 }
