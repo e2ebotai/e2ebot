@@ -172,7 +172,7 @@ function activate(w, c) {
   headWin(w); if (w.ctl) retake(w); ctlUi(w);
 }
 function tabUpdate(conn, t) {
-  if (!t || typeof t.tabId !== 'string') return;
+  if (!t || typeof t.tabId !== 'string' || !TAB_STATUS.has(t.status)) return;
   const c = card(conn, t.tabId, t); if (c.status === 'closed') return;
   const was = c.status; c.url = t.url || ''; c.title = typeof t.title === 'string' ? t.title : ''; c.status = t.status; head(c);
   if (was === 'blocked' && c.status === 'open' && c.w.ctl && c.w.active === c && !c.w.owned) retake(c.w); // unblocked: control resumes
@@ -202,8 +202,10 @@ function addEvent(conn, tabId, ev) {
   if (!ev || typeof ev !== 'object') return;
   const c = conn.cards.get(tabId); if (!c) { const e = earlyOf(conn, tabId); if (e && e.evs.length < 50) e.evs.push(ev); return; }
   if (c.status === 'closed') return;
+  // Safe coercion: only a string or number is shown (never a value whose toString or valueOf could run), else the field is dropped.
   const { type, docId, seq, ts, url, ...rest } = ev;
-  const line = document.createElement('div'); line.textContent = clock(ts) + ' ' + type + ' ' + JSON.stringify(rest);
+  const line = document.createElement('div');
+  try { line.textContent = clock(typeof ts === 'number' || typeof ts === 'string' ? ts : null) + ' ' + (typeof type === 'string' || typeof type === 'number' ? type : '?') + ' ' + JSON.stringify(rest); } catch { return; }
   const atBottom = c.log.scrollHeight - c.log.scrollTop - c.log.clientHeight < 20;
   c.log.append(line); while (c.log.childElementCount > 50) c.log.firstChild.remove(); if (atBottom) c.log.scrollTop = c.log.scrollHeight;
 }
@@ -443,22 +445,21 @@ function failHandshake(c, sock) {
   clearTimeout(c.hs); c.ready = false; c.ws = null; try { sock.close(); } catch {} endRun(c); retryRun(c);
 }
 const optStr = v => v === undefined || typeof v === 'string';
-const validTab = t => t && typeof t === 'object' && typeof t.tabId === 'string' && typeof t.status === 'string' && optStr(t.url) && optStr(t.title);
-const validEvent = x => x && typeof x === 'object' && typeof x.tabId === 'string' && x.ev && typeof x.ev === 'object'
-  && optStr(x.ev.type) && (x.ev.ts === undefined || typeof x.ev.ts === 'number' || typeof x.ev.ts === 'string');
+const TAB_STATUS = new Set(['open', 'blocked']); // what the live server puts in a tab (a closed tab has its own message)
+const validTab = t => t && typeof t === 'object' && typeof t.tabId === 'string' && TAB_STATUS.has(t.status) && optStr(t.url) && optStr(t.title);
+// The envelope and the tabs are strict (unique ids, known status). An event row that cannot render is skipped, not fatal.
 const validSnapshot = m => (m.runId === undefined || typeof m.runId === 'string') && Array.isArray(m.tabs) && m.tabs.every(validTab)
-  && (m.events === undefined || (Array.isArray(m.events) && m.events.every(validEvent)));
+  && new Set(m.tabs.map(t => t.tabId)).size === m.tabs.length && (m.events === undefined || Array.isArray(m.events));
 function onSnapshot(c, sock, m) {
-  if (RUNS && typeof m.runId !== 'string') { failHandshake(c, sock); return; } // no run id: try again later
+  if (!validSnapshot(m) || (RUNS && typeof m.runId !== 'string')) { failHandshake(c, sock); return; } // invalid or no run id: try again later; checked before anything else
   if (RUNS && m.runId !== c.runId) { // a valid snapshot of another run than the index listed: show nothing, never retry
     c.bad = true; c.ws = null; clearTimeout(c.hs); sock.close(); endRun(c); return;
   }
-  if (!validSnapshot(m)) { failHandshake(c, sock); return; } // checked before anything is rendered
   try {
     reset(c); c.control = false; c.refused = false;
     if (RUNS) { c.live = true; c.section.hidden = false; } else { c.runId = m.runId; $('run').textContent = c.runId || ''; }
     c.booting = true; try { m.tabs.forEach(t => tabUpdate(c, t)); } finally { c.booting = false; }
-    (m.events || []).forEach(x => addEvent(c, x.tabId, x.ev)); hello(c, sock); layout();
+    (m.events || []).forEach(x => { if (x && typeof x === 'object' && typeof x.tabId === 'string') addEvent(c, x.tabId, x.ev); }); hello(c, sock); layout();
   } catch { failHandshake(c, sock); return; } // rendering threw: close and retry, never stay half-ready
   clearTimeout(c.hs); c.ready = true; c.hsFails = 0; c.delay = 250; // only a snapshot that rendered resets the backoff
 }
