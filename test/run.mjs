@@ -1608,13 +1608,19 @@ test('dashboard: a snapshot with a duplicate tabId is rejected, the retry with a
   });
   await new Promise(r => dash.listen(0, '127.0.0.1', r)); const DASH = `http://127.0.0.1:${dash.address().port}`;
   const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' }); await new Promise(r => wss.on('listening', r)); let n = 0;
+  let release; const held = new Promise(r => { release = r; }); // the valid retry waits until the test saw the empty DOM
   const tab = (tabId, status) => ({ tabId, url: 'http://x.test/', title: 't', status });
-  wss.on('connection', ws => { n++; ws.send(JSON.stringify({ type: 'snapshot', runId: 'r1', tabs: n === 1 ? [tab('t1', 'blocked'), tab('t1', 'open')] : [tab('t1', 'open')], events: [] })); });
+  let firstClosed; const closedP = new Promise(r => { firstClosed = r; });
+  wss.on('connection', ws => {
+    n++;
+    if (n === 1) { ws.on('close', firstClosed); ws.send(JSON.stringify({ type: 'snapshot', runId: 'r1', tabs: [tab('t1', 'blocked'), tab('t1', 'open')], events: [] })); }
+    else held.then(() => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'snapshot', runId: 'r1', tabs: [tab('t1', 'open')], events: [] })); });
+  });
   const ctx = await browser.newContext(); const pg = await ctx.newPage();
   try {
     await pg.goto(`${DASH}/?port=${wss.address().port}`);
     await pg.waitForFunction(() => document.body.dataset.state === 'live');
-    await sleep(800); assert.equal(await pg.evaluate(() => document.querySelectorAll('.row').length), 0, 'duplicate tabId: nothing painted');
+    await closedP; assert.equal(await pg.evaluate(() => document.querySelectorAll('.row').length), 0, 'duplicate tabId: nothing painted'); release();
     await pg.waitForFunction(() => document.querySelectorAll('.row .tile').length === 1, null, { timeout: 8000 }); assert.ok(n >= 2);
   } finally { await ctx.close(); for (const c of wss.clients) c.terminate(); await new Promise(r => wss.close(r)); dash.close(); }
 });

@@ -90,7 +90,8 @@ function cli(args, { env = {}, label } = {}) {
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
-  const got = d => { h.out += d; addSecrets(h.out); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
+  h.closed = new Promise(r => proc.on('close', (code, sig) => r(h.exit || { code, sig }))); // 'close': stdout and stderr are fully drained
+  const got = d => { h.out += d; addSecrets(h.out); for (const m of h.out.matchAll(/runs index started \(pid (\d+)\)/g)) indexPids.add(+m[1]); }; proc.stdout.on('data', got); proc.stderr.on('data', got); // got also records the detached index pid as it prints (only pids our own CLI printed)
   h.port = waitFor(() => { const m = h.out.match(/live view on ws:\/\/127\.0\.0.1:(\d+)\/live/); return m && +m[1]; }, 60000, 100);
   return h;
 }
@@ -541,18 +542,15 @@ async function scenarioRuns() {
   if (!fs.existsSync(path.join(SITE, 'runs.html'))) { console.log('n/a   i runs: this checkout has no runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const env = { E2EBOT_RUNS_IDLE_MS: '10000' };
-  const r1 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.exited, sleep(15000).then(() => null)]);
+  const r1 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.closed, sleep(15000).then(() => null)]);
   check('i runs: first `runs` exits 0 and prints the index line and the watch URL', x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`${SITE_ORIGIN}/runs?port=${free}`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
   const st = await getStatus(free);
   check('i runs: /status answers app e2ebot-runs', st?.app === 'e2ebot-runs', JSON.stringify(st));
-  const recordPids = out => { for (const m of out.matchAll(/runs index started \(pid (\d+)\)/g)) indexPids.add(+m[1]); }; // only pids our own `runs` printed
-  recordPids(r1.out);
   const pids = listenerPid(free);
-  const r2 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.exited, sleep(15000).then(() => null)]);
-  recordPids(r2.out);
+  const r2 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.closed, sleep(15000).then(() => null)]);
   const pids2 = listenerPid(free);
   check('i runs: second `runs` finds the index, exits 0, spawns no other index', x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
-  let a, b, d;
+  let a, b, d; const allow = new Map(); // run port -> steps where its exact refusal is expected; set right before that run is stopped
   try {
     a = cli(['open', '--port', '0', '--no-open', P('/home?auto')], { env: { ...env, E2EBOT_LABEL: 'alpha' } });
     b = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { ...env, E2EBOT_LABEL: 'beta' } });
@@ -573,7 +571,7 @@ async function scenarioRuns() {
     check('i runs: #run shows 2 runs', (await page.textContent('#run')).trim().startsWith('2 '), await page.textContent('#run'));
     // Stopping a run closes its live socket while the page may still retry it: those WebSocket failures (this step, that port) are expected.
     d.step('runs after stop');
-    const exb = await stop(b);
+    allow.set(pb, new Set(['runs after stop', 'runs after alpha stop'])); const exb = await stop(b);
     check('i runs: beta SIGINT exits 130, no leftover process', exb?.code === 130 && !b.leftover.length, JSON.stringify(exb) + ' leftover=' + b.leftover);
     const gone = await waitFor(async () => { const x = await secs(); return x.length === 1 && x; }, 8000);
     check('i runs: the beta section disappears, alpha stays', !!gone && gone[0].head.includes('alpha') && !gone[0].head.includes('beta'), JSON.stringify(gone));
@@ -586,7 +584,7 @@ async function scenarioRuns() {
     check('i runs: single-run page shows the run id', !!await waitFor(async () => (await d1.page.textContent('#run')).includes(ida), 5000), await d1.page.textContent('#run'));
     stopped.add(d1.ctx); report('runs single', d1.issues); await d1.ctx.close(); d.issues.push(...d1.issues);
     d.step('runs after alpha stop');
-    const exa = await stop(a);
+    allow.set(pa, new Set(['runs after alpha stop'])); const exa = await stop(a);
     check('i runs: alpha SIGINT exits 130, no leftover process', exa?.code === 130 && !a.leftover.length, JSON.stringify(exa) + ' leftover=' + a.leftover);
     check('i runs: no run left -> state none', !!await waitFor(() => page.evaluate(() => document.body.dataset.state === 'none' && !document.querySelector('.run')), 8000), await page.evaluate(() => document.body.dataset.state));
     stopped.add(d.ctx); await d.ctx.close(); // a viewer keeps the index alive: close the page, then the index must go idle and exit
@@ -599,8 +597,7 @@ async function scenarioRuns() {
     killIndexes();
   }
   // Failed WebSocket connects to a run port after that run stopped (page retries before the index drops the run): expected, narrow.
-  const gonePorts = [a, b].map(h => h && h.out.match(/ws:\/\/127\.0\.0\.1:(\d+)\/live/)?.[1]).filter(Boolean);
-  const okIssue = i => i.startsWith('[runs after') && gonePorts.some(p => isRefusal(i.replace(/^\[[^\]]*\] console\.(error|warning): /, ''), `ws://127.0.0.1:${p}/live`));
+  const okIssue = i => { const step = i.match(/^\[([^\]]*)\]/)?.[1]; return [...allow].some(([p, steps]) => steps.has(step) && isRefusal(i.replace(/^\[[^\]]*\] console\.(error|warning): /, ''), `ws://127.0.0.1:${p}/live`)); };
   const issues = d.issues.filter(i => !okIssue(i));
   report('runs', issues); await d.ctx.close().catch(() => {}); return issues;
 }
