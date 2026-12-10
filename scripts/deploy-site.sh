@@ -27,14 +27,16 @@ fi
 }
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-cp site/index.html site/dashboard.js site/dashboard.css site/_headers "$out/"
-for f in dashboard.js dashboard.css; do
-  v=$(shasum "site/$f" | cut -c1-8)
-  sed -i.bak "s#\"$f\"#\"$f?v=$v\"#" "$out/index.html"
+cp site/index.html site/runs.html site/dashboard.js site/dashboard.css site/_headers "$out/"
+for page in index.html runs.html; do
+  for f in dashboard.js dashboard.css; do
+    v=$(shasum "site/$f" | cut -c1-8)
+    sed -i.bak "s#\"$f\"#\"$f?v=$v\"#" "$out/$page"
+  done
+  rm -f "$out/$page.bak"
+  if ! { grep -q 'dashboard.js?v=' "$out/$page" && grep -q 'dashboard.css?v=' "$out/$page"; }; then
+    echo "cache-bust failed: $page" >&2
+    exit 1
+  fi
 done
-rm -f "$out/index.html.bak"
-if ! { grep -q 'dashboard.js?v=' "$out/index.html" && grep -q 'dashboard.css?v=' "$out/index.html"; }; then
-  echo "cache-bust failed" >&2
-  exit 1
-fi
 npx --yes "$WRANGLER" pages deploy "$out" --project-name "${CF_PAGES_PROJECT:-e2e-bot}" --branch "${CF_PAGES_BRANCH:-main}" --commit-dirty=true
