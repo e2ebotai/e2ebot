@@ -473,6 +473,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       let cdp = null;
       try { // 'Not attached to an active page' is a startup race: retry
         cdp = await ctx.newCDPSession(page);
+        if (detached || rec.closed) { await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]); return; } // disposed while the session was opening: nothing was registered yet
         let last = 0;
         cdp.on('Page.screencastFrame', fm => {
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
@@ -489,7 +490,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
           await cdp.send('Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
         }
-        if (detached || rec.closed) { await cdp.detach().catch(() => {}); return; } // disposed meanwhile
+        if (detached || rec.closed) { cdp.removeAllListeners?.(); await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]); return; } // disposed meanwhile: no screencast was started
         rec.cdp = cdp; // published only now: cast() and the fallback use it
         // Returns at once if blocked (the unblock starts it); a slow paint confirmation goes on in the background.
         await Promise.race([cast(rec), sleep(5000)]);
@@ -619,7 +620,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         detached = true; offViewers?.(); ctx.off('page', onPage); if (st.handler === handler) st.handler = null;
         const recs = [...pages.values()];
         await Promise.all(recs.map(dispose));
-        await Promise.all(recs.map(r => r.ready?.catch(() => {})));
+        // A tab whose setup stalls (newCDPSession, a focus command) must not hold detach: bounded wait. A setup that ends
+        // later sees `detached`/`rec.closed` after each await and cleans up on its own.
+        await Promise.all(recs.map(r => Promise.race([r.ready?.catch(() => {}), sleep(2000)])));
       })();
     },
   };
