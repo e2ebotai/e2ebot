@@ -168,8 +168,15 @@ function report(step, issues) { console.log(issues.length ? issues.map(i => '  I
 
 
 // One row per window, one canvas/log per tab, exactly one active tile and shown log per window, h2 follows the active tab.
+// nTabs/nRows may be a function (re-read each try): a run that is still opening tabs (the demo) changes the count
+// between two reads, so the structure is re-read until it matches counts taken right after it (bounded).
 async function checkStructure(step, page, nTabs, nRows) {
-  const st = await structure(page);
+  let st = await structure(page);
+  if (typeof nTabs === 'function') {
+    let want = await nTabs();
+    await waitFor(async () => { st = await structure(page); want = await nTabs(); return st.reduce((a, c) => a + c.tabs, 0) === want[0] && st.length === want[1]; }, 5000, 100);
+    [nTabs, nRows] = want;
+  }
   check(`${step}: ${nRows} window row(s), one h2 each`, st.length === nRows && st.every(c => c.h2s === 1), JSON.stringify(st.map(c => c.h2s)));
   check(`${step}: ${nTabs} tabs, one canvas and one log per tab`, st.reduce((a, c) => a + c.tabs, 0) === nTabs && st.every(c => c.canvases === c.tabs && c.logs === c.tabs), JSON.stringify(st));
   check(`${step}: exactly one active tile, canvas and shown log per window, h2 of the active tab`, st.every(c => c.activeTabs === 1 && c.activeCanvases === 1 && c.shownLogs === 1 && c.sameIndex && c.head.length > 0), JSON.stringify(st));
@@ -186,7 +193,7 @@ async function scenarioDemo() {
   const got = await waitFor(async () => { const s = await snap(d.page); return s.length >= 3 && s.some(painted) && s.some(c => c.log.length > 3) && s; }, 25000);
   const s = got || await snap(d.page);
   check('a demo: tabs shown (>=3)', s.length >= 3, `${s.length} tabs`);
-  await checkStructure('a demo', d.page, s.length, new Set(s.map(c => c.win)).size);
+  await checkStructure('a demo', d.page, async () => { const c = await snap(d.page); return [c.length, new Set(c.map(x => x.win)).size]; });
   check('a demo: frames painted (non-zero canvas)', s.some(painted), s.map(c => `${c.w}x${c.h}`).join(' '));
   check('a demo: events shown', s.some(c => c.log.length > 3), s.map(c => c.log.length).join(','));
   await sleep(12000);
