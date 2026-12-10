@@ -149,7 +149,10 @@ function shutdown(code) {
     const force = setTimeout(() => { console.error('[e2ebot] cleanup timed out'); process.exit(code); }, 8000); force.unref();
     startup.abort();
     await (view ?? await viewStart?.catch(() => null))?.close().catch(() => {});
-    await (browser ?? await browserStart?.catch(() => null))?.close().catch(() => {});
+    // On a loaded machine Chromium can take 10 s or more to exit after a graceful close. Wait 2 s (a persistent profile
+    // 6 s, so it can flush to disk), then go on: Playwright's own exit handler kills the browser and removes its temp dir.
+    const b = browser ?? await browserStart?.catch(() => null);
+    if (b) await Promise.race([b.close().catch(() => {}), new Promise(r => setTimeout(r, opts.profile ? 6000 : 2000).unref())]);
     await demo?.stop().catch(() => {});
     process.exit(code);
   })();
