@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
@@ -1555,10 +1555,16 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
     const bctx = await browser.newContext(); const att = await attachLive(bctx, { live, block: ['/login'] });
     const a = await bctx.newPage(); await a.goto(BASE + '/ok'); const b = await bctx.newPage(); await b.goto(BASE + '/login');
     live.event(att.tabIdOf(a), { type: 'weird', ts: 'not-a-date' });
+    live.event(att.tabIdOf(a), { type: 'progress', ts: null }); live.event(att.tabIdOf(a), { type: { toString: 1 }, ts: { valueOf: 1 } }); // odd rows render, never fail the snapshot
     await pg.waitForFunction(() => document.querySelectorAll('.row').length === 1 && document.querySelectorAll('.row .tile').length === 2 && document.querySelector('.row .tile.blocked'), null, { timeout: 10000 });
     await pg.click('.tile:not(.blocked)'); // a new tab takes focus: the blocked one is active until then
     await pg.waitForFunction(() => document.querySelector('canvas.active:not(.noframe)'), null, { timeout: 10000 });
     assert.ok((await pg.evaluate(() => document.body.innerText)).includes('--:--:--.--- weird'), 'bad ts guarded');
+    assert.ok((await pg.evaluate(() => document.body.innerText)).includes(' progress'), 'ts:null row rendered');
+    { // a new viewer still gets the run, odd events included
+      const p2 = await ctx.newPage(); await p2.goto(`${DASH}/?port=${live.port}`);
+      await p2.waitForFunction(() => document.querySelectorAll('.row .tile').length === 2, null, { timeout: 10000 }); await p2.close();
+    }
     assert.equal(await pg.evaluate(() => document.querySelectorAll('.tile.blocked').length), 1);
     await pg.click('.tile.blocked'); // the blocked tab is the active one: the card header shows it
     await pg.waitForFunction(() => document.querySelector('.row.blocked h2'), null, { timeout: 5000 });
@@ -1571,6 +1577,26 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
     assert.deepEqual(errs.filter(e => !/ERR_CONNECTION_REFUSED|WebSocket connection/.test(e)), []);
     await ctx.close();
   } finally { dash.close(); }
+});
+
+test('dashboard: a snapshot with a duplicate tabId is rejected, the retry with a valid one renders', async () => {
+  const dash = http.createServer((q, r) => {
+    const p = q.url.split('?')[0]; const f = path.join(ROOT, 'site', p === '/' ? 'index.html' : path.basename(p));
+    if (!fs.existsSync(f)) return r.writeHead(404).end();
+    const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+    r.writeHead(200, { 'content-type': types[path.extname(f)], 'content-security-policy': fs.readFileSync(path.join(ROOT, 'site/_headers'), 'utf8').match(/Content-Security-Policy: (.*)/)[1] }).end(fs.readFileSync(f));
+  });
+  await new Promise(r => dash.listen(0, '127.0.0.1', r)); const DASH = `http://127.0.0.1:${dash.address().port}`;
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' }); await new Promise(r => wss.on('listening', r)); let n = 0;
+  const tab = (tabId, status) => ({ tabId, url: 'http://x.test/', title: 't', status });
+  wss.on('connection', ws => { n++; ws.send(JSON.stringify({ type: 'snapshot', runId: 'r1', tabs: n === 1 ? [tab('t1', 'blocked'), tab('t1', 'open')] : [tab('t1', 'open')], events: [] })); });
+  const ctx = await browser.newContext(); const pg = await ctx.newPage();
+  try {
+    await pg.goto(`${DASH}/?port=${wss.address().port}`);
+    await pg.waitForFunction(() => document.body.dataset.state === 'live');
+    await sleep(800); assert.equal(await pg.evaluate(() => document.querySelectorAll('.row').length), 0, 'duplicate tabId: nothing painted');
+    await pg.waitForFunction(() => document.querySelectorAll('.row .tile').length === 1, null, { timeout: 8000 }); assert.ok(n >= 2);
+  } finally { await ctx.close(); for (const c of wss.clients) c.terminate(); await new Promise(r => wss.close(r)); dash.close(); }
 });
 
 // ---- run registry, index server, port fallback --------------------------------------------------------------------
@@ -1731,7 +1757,7 @@ test('CLI runs: starts the index detached, a second call reuses it, a foreign se
   const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
   const free = await new Promise(r => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = port => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', '--port', String(port)], { env }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => { noteIdx(out); res({ code, out }); }); });
+  const run = port => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', '--port', String(port)], { env }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
   const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
   try {
     let r = await run(hold.address().port); assert.equal(r.code, 1); assert.match(r.out, /port \d+ is in use by another program/);
@@ -1844,7 +1870,7 @@ test('runs index: a viewer that misses a pong is terminated; /status has stateHa
 
 test('CLI runs: --port 0 is refused; an index with another state dir or origin is refused', async () => {
   const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', ...args], { env: e }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => { noteIdx(out); res({ code, out }); }); });
+  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', ...args], { env: e }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
   let r = await run(['--port', '0']); assert.equal(r.code, 2); assert.match(r.out, /runs needs a fixed port \(1-65535\)/);
   const free = await new Promise(res => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
   const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sa-')), dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sb-'));

@@ -22,14 +22,14 @@ let failures = 0;
 // prefix or suffix of it (10+ chars) is redacted too. Out of scope: Playwright's DEBUG=pw:api logging prints page.goto URLs.
 // `claims`: the secret part only (after the last '.'); the runId before it is public (it is shown on /runs).
 const printed = [], secrets = new Set(), claims = new Set(); const rawLog = console.log.bind(console);
-const addSecrets = (out, partial = false) => { for (const m of out.matchAll(/#control=(\S+)/g)) { if (partial && !secrets.has(m[1])) rawLog(`LEAKDIAG learned token string from a CLI chunk (may be cut), length ${m[1].length}`); secrets.add(m[1]); const dot = m[1].lastIndexOf('.'); if (dot >= 0) claims.add(m[1].slice(dot + 1)); for (const p of m[1].split('.')) if (p.length >= 20) secrets.add(p); } };
+const addSecrets = out => { for (const m of out.matchAll(/#control=(\S+)/g)) { secrets.add(m[1]); const dot = m[1].lastIndexOf('.'); if (dot >= 0) claims.add(m[1].slice(dot + 1)); for (const p of m[1].split('.')) if (p.length >= 20) secrets.add(p); } };
 const redact = s => {
   s = s.replace(/#control=\S+/g, '#control=<redacted>');
   for (const t of secrets) for (let k = t.length; k >= 10; k--) for (const part of [t.slice(0, k), t.slice(-k)]) if (s.includes(part)) s = s.split(part).join('<redacted>');
   return s;
 };
 const leaks = line => [...claims].some(t => { for (let i = 0; i + 12 <= t.length; i++) if (line.includes(t.slice(i, i + 12))) return true; return false; }); // any 12-char window
-const leakDiag = () => { const ss = [...claims]; printed.forEach((l, pi) => ss.forEach((t, si) => { for (let i = 0; i + 12 <= t.length; i++) if (l.includes(t.slice(i, i + 12))) { const w = t.slice(i, i + 12); rawLog(`LEAKDIAG line ${pi} secret #${si} (len ${t.length}) window offset ${i}: ${l.split(w).join('*'.repeat(12))}`); break; } })); };
+const leakDiag = () => { const ss = [...claims]; printed.forEach((l, pi) => ss.forEach((t, si) => { const offs = []; for (let i = 0; i + 12 <= t.length; i++) if (l.includes(t.slice(i, i + 12))) offs.push(i); if (offs.length) rawLog(`LEAKDIAG line ${pi} secret #${si} (len ${t.length}) window offsets ${offs.join(',')}`); })); }; // indexes only, never text
 console.log = (...a) => { const t = redact(a.map(x => typeof x === 'string' ? x : String(x)).join(' ')); printed.push(t); rawLog(t); };
 const check = (name, ok, detail = '') => { if (!ok) failures++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); return ok; };
 
@@ -90,7 +90,7 @@ function cli(args, { env = {}, label } = {}) {
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
-  const got = d => { h.out += d; addSecrets(h.out, true); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
+  const got = d => { h.out += d; addSecrets(h.out); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
   h.port = waitFor(() => { const m = h.out.match(/live view on ws:\/\/127\.0\.0.1:(\d+)\/live/); return m && +m[1]; }, 60000, 100);
   return h;
 }
@@ -107,6 +107,8 @@ async function stop(h, sig = 'SIGINT') {
 
 // ---- dashboard ----
 let dashBrowser; const stopped = new Set(), marked = new Set(); const indexPids = new Set(); // pids of runs index servers the harness started (detached: not children of the CLI)
+// Chrome's refusal line for exactly this URL (checked on the raw console text, never the prefixed note).
+const isRefusal = (text, url) => text.startsWith(`WebSocket connection to '${url}' failed`) && text.includes('ERR_CONNECTION_REFUSED');
 async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor, pathname = '/' } = {}) {
   const ctx = await dashBrowser.newContext({ ...(viewport && { viewport }), ...(deviceScaleFactor && { deviceScaleFactor }) }); const issues = [];
   const cur = { step }, sent = []; // cur.step: the step tag of the warnings (change it with d.step); sent: what the dashboard sent
@@ -115,13 +117,12 @@ async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFac
     CanvasRenderingContext2D.prototype.drawImage = function (...a) { this.canvas.dataset.n = (+this.canvas.dataset.n || 0) + 1; return d.apply(this, a); }; });
   const page = await ctx.newPage();
   const wsUrl = `ws://127.0.0.1:${livePort}/live`; // after the script-done marker only a refused connect to exactly this URL is expected
-  const refusal = `WebSocket connection to '${wsUrl}' failed`; // the only console message muted after the marker: Chrome's refusal line for exactly this URL
   const note = (s, mutable = false) => {
     if (stopped.has(ctx) || h.exit) return; // after the CLI stops, errors are expected
-    if (mutable && marked.has(ctx) && s.startsWith(refusal) && s.includes('ERR_CONNECTION_REFUSED')) return;
+    if (mutable && marked.has(ctx)) return;
     issues.push(`[${cur.step}] ${s}`);
   };
-  page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`, true); });
+  page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`, isRefusal(m.text(), wsUrl)); });
   page.on('pageerror', e => note('pageerror: ' + e.message));
   page.on('requestfailed', r => note(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
   page.on('response', r => { if (r.status() >= 400) note(`http ${r.status()}: ${r.url()}`); });
@@ -599,7 +600,7 @@ async function scenarioRuns() {
   }
   // Failed WebSocket connects to a run port after that run stopped (page retries before the index drops the run): expected, narrow.
   const gonePorts = [a, b].map(h => h && h.out.match(/ws:\/\/127\.0\.0\.1:(\d+)\/live/)?.[1]).filter(Boolean);
-  const okIssue = i => i.startsWith('[runs after') && gonePorts.some(p => i.includes(`ws://127.0.0.1:${p}/live`));
+  const okIssue = i => i.startsWith('[runs after') && gonePorts.some(p => isRefusal(i.replace(/^\[[^\]]*\] console\.(error|warning): /, ''), `ws://127.0.0.1:${p}/live`));
   const issues = d.issues.filter(i => !okIssue(i));
   report('runs', issues); await d.ctx.close().catch(() => {}); return issues;
 }
