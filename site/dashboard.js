@@ -397,13 +397,13 @@ function wireKb(w, kb) {
   kb.addEventListener('blur', () => { if (!cur()) return; const c = tgt(w); if (c) for (const k of w.keys.values()) send(w, { type: 'key', tabId: c.tabId, action: 'up', key: k }); w.keys.clear(); });
 }
 
-const HANDSHAKE_MS = 5000; // a run socket must send its snapshot within this time
+const HANDSHAKE_MS = [5000, 10000, 20000, 30000]; // a run socket must send its snapshot within this time; longer after each failed try
 function connect(c) {
   clearTimeout(c.timer); c.timer = null;
   if (c.closed || (c.ws && c.ws.readyState <= WebSocket.OPEN)) return; // one socket at a time
   c.ready = false; let opened = false; const sock = c.ws = new WebSocket(c.url); sock.binaryType = 'arraybuffer';
-  sock.onopen = () => { opened = true; c.everOpen = true; c.fails = 0; c.delay = 250; if (c.kind === 'main') setState('live');
-    if (c.kind === 'run') c.hs = setTimeout(() => { if (c.ws === sock && !c.ready) failHandshake(c, sock); }, HANDSHAKE_MS); }; // a run is live at its snapshot, the index at its first list; no valid snapshot in time: close and retry later
+  sock.onopen = () => { opened = true; c.everOpen = true; c.fails = 0; if (c.kind !== 'run') c.delay = 250; if (c.kind === 'main') setState('live');
+    if (c.kind === 'run') c.hs = setTimeout(() => { if (c.ws === sock && !c.ready) failHandshake(c, sock); }, HANDSHAKE_MS[Math.min(c.hsFails, HANDSHAKE_MS.length - 1)]); }; // a run is live at its snapshot, the index at its first list; no valid snapshot in time: close and retry later
   sock.onmessage = e => {
     if (c.ws !== sock) return;
     if (typeof e.data !== 'string') { if (c.kind !== 'index' && c.ready) onFrame(c, e.data); return; } // nothing binary before the snapshot
@@ -421,9 +421,11 @@ function connect(c) {
   };
   sock.onclose = async () => {
     if (c.ws !== sock) return; // replaced by a newer socket: it owns state and retries
-    clearTimeout(c.hs); c.ready = false; c.ws = null; if (!opened) c.fails++; else if (c.kind === 'index') dropRuns(); else endRun(c);
+    const was = c.ready; clearTimeout(c.hs); c.ready = false; c.ws = null; if (!opened) c.fails++; else if (c.kind === 'index') dropRuns(); else endRun(c);
     if (c.kind === 'run') { // the index still lists it: try again
-      if (!c.closed && !c.bad && !c.timer) { c.timer = setTimeout(() => connect(c), c.delay); c.delay = Math.min(c.delay * 2, 2000); }
+      if (c.closed || c.bad || c.timer) return;
+      if (was) { c.timer = setTimeout(() => connect(c), c.delay); c.delay = Math.min(c.delay * 2, 2000); } // it had sent a valid snapshot
+      else retryRun(c); // closed or refused before any valid snapshot: same backoff as a timeout
       return;
     }
     const st = await lnaState();
@@ -434,31 +436,41 @@ function connect(c) {
   sock.onerror = () => {};
 }
 const RETRY_MS = [2000, 5000, 10000, 30000]; // a listed run that sent no valid snapshot is tried again, slower each time
-function failHandshake(c, sock) {
-  clearTimeout(c.hs); c.ready = false; c.ws = null; sock.close(); endRun(c);
+function retryRun(c) { // one backoff for every failure before a valid snapshot; only a valid snapshot resets it
   if (!c.closed && !c.bad) { clearTimeout(c.timer); c.timer = setTimeout(() => connect(c), RETRY_MS[Math.min(c.hsFails++, RETRY_MS.length - 1)]); }
 }
-const validSnapshot = m => (m.runId === undefined || typeof m.runId === 'string') && Array.isArray(m.tabs) && (m.events === undefined || Array.isArray(m.events))
-  && m.tabs.every(t => t && typeof t === 'object' && typeof t.tabId === 'string');
+function failHandshake(c, sock) {
+  clearTimeout(c.hs); c.ready = false; c.ws = null; try { sock.close(); } catch {} endRun(c); retryRun(c);
+}
+const optStr = v => v === undefined || typeof v === 'string';
+const validTab = t => t && typeof t === 'object' && typeof t.tabId === 'string' && typeof t.status === 'string' && optStr(t.url) && optStr(t.title);
+const validEvent = x => x && typeof x === 'object' && typeof x.tabId === 'string' && x.ev && typeof x.ev === 'object'
+  && optStr(x.ev.type) && (x.ev.ts === undefined || typeof x.ev.ts === 'number' || typeof x.ev.ts === 'string');
+const validSnapshot = m => (m.runId === undefined || typeof m.runId === 'string') && Array.isArray(m.tabs) && m.tabs.every(validTab)
+  && (m.events === undefined || (Array.isArray(m.events) && m.events.every(validEvent)));
 function onSnapshot(c, sock, m) {
-  if (RUNS && (typeof m.runId !== 'string' || m.runId !== c.runId)) { // not the run the index listed: show nothing, never retry
+  if (RUNS && typeof m.runId !== 'string') { failHandshake(c, sock); return; } // no run id: try again later
+  if (RUNS && m.runId !== c.runId) { // a valid snapshot of another run than the index listed: show nothing, never retry
     c.bad = true; c.ws = null; clearTimeout(c.hs); sock.close(); endRun(c); return;
   }
-  if (!validSnapshot(m)) { failHandshake(c, sock); return; } // checked before ready is set and the timer cleared
-  clearTimeout(c.hs); c.ready = true; c.hsFails = 0;
-  reset(c); c.control = false; c.refused = false;
-  if (RUNS) { c.live = true; c.section.hidden = false; } else { c.runId = m.runId; $('run').textContent = c.runId || ''; }
-  c.booting = true; m.tabs.forEach(t => tabUpdate(c, t)); c.booting = false; (m.events || []).forEach(x => addEvent(c, x && x.tabId, x && x.ev)); hello(c, sock); layout();
+  if (!validSnapshot(m)) { failHandshake(c, sock); return; } // checked before anything is rendered
+  try {
+    reset(c); c.control = false; c.refused = false;
+    if (RUNS) { c.live = true; c.section.hidden = false; } else { c.runId = m.runId; $('run').textContent = c.runId || ''; }
+    c.booting = true; try { m.tabs.forEach(t => tabUpdate(c, t)); } finally { c.booting = false; }
+    (m.events || []).forEach(x => addEvent(c, x.tabId, x.ev)); hello(c, sock); layout();
+  } catch { failHandshake(c, sock); return; } // rendering threw: close and retry, never stay half-ready
+  clearTimeout(c.hs); c.ready = true; c.hsFails = 0; c.delay = 250; // only a snapshot that rendered resets the backoff
 }
 // The runs index sent its full list: connect to the new runs, drop the ones that are gone.
 function onRuns(m) {
   if (m.type !== 'runs' || !Array.isArray(m.runs)) return;
-  const list = new Map();
+  const all = new Map();
   for (const r of m.runs) {
-    if (list.size >= MAX_RUNS) break;
     if (!r || typeof r !== 'object' || typeof r.runId !== 'string' || !r.runId || r.runId.length > 64 || !Number.isInteger(r.port) || r.port < 1 || r.port > 65535 || typeof r.label !== 'string') continue;
-    list.set(r.runId + ':' + r.port, r);
+    all.set(r.runId + ':' + r.port, r);
   }
+  const list = new Map([...all].slice(-MAX_RUNS)); // the index sends oldest first: keep the newest
   for (const [k, c] of [...conns]) if (!list.has(k)) removeConn(k, c);
   for (const [k, r] of list) {
     const label = r.label.slice(0, 200); let c = conns.get(k);

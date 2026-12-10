@@ -1566,16 +1566,15 @@ const rec = (over = {}) => ({ runId: 'run-abc-123456', port: 9001, label: 'l', o
 const mode = f => fs.statSync(f).mode & 0o777;
 const quiet = async fn => { const errs = []; const orig = console.error; console.error = m => errs.push(String(m)); try { await fn(); } finally { console.error = orig; } return errs; };
 
-// Stops the detached index the test started on `port`: finds its pid from the listening socket (a port this test
-// chose), and kills it only when that process is a `__runs-serve <port>`. Never kills by command-line match alone.
-const killIndex = port => {
-  try {
-    const pids = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' }).split(/\s+/).filter(Boolean).map(Number);
-    for (const pid of pids) {
-      const cmd = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
-      if (cmd.includes(`__runs-serve ${port}`)) process.kill(pid);
-    }
-  } catch {}
+// Stops the detached indexes this test started. The pids come only from `[e2ebot] runs index started (pid N)` lines
+// that our own `runs` runs printed; a pid is signaled only when it is alive and its command is a `__runs-serve`.
+const startedIdx = new Set();
+const noteIdx = out => { for (const m of out.matchAll(/runs index started \(pid (\d+)\)/g)) startedIdx.add(+m[1]); };
+const killIndex = () => {
+  for (const pid of startedIdx) {
+    try { process.kill(pid, 0); if (execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).includes('__runs-serve')) process.kill(pid); } catch {}
+  }
+  startedIdx.clear();
 };
 
 test('registry: write, read, remove; modes 0600 and 0700; remove is idempotent', () => withState(dir => {
@@ -1715,7 +1714,7 @@ test('CLI runs: starts the index detached, a second call reuses it, a foreign se
   const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
   const free = await new Promise(r => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = port => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', '--port', String(port)], { env }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => res({ code, out })); });
+  const run = port => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', '--port', String(port)], { env }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => { noteIdx(out); res({ code, out }); }); });
   const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
   try {
     let r = await run(hold.address().port); assert.equal(r.code, 1); assert.match(r.out, /port \d+ is in use by another program/);
@@ -1724,7 +1723,7 @@ test('CLI runs: starts the index detached, a second call reuses it, a foreign se
     r = await run(free); assert.equal(r.code, 0, r.out);
   } finally {
     await new Promise(r => hold.close(r));
-    killIndex(free);
+    killIndex();
     await until(async () => !(await status(free)), 5000, 'index stopped');
   }
 });
@@ -1828,7 +1827,7 @@ test('runs index: a viewer that misses a pong is terminated; /status has stateHa
 
 test('CLI runs: --port 0 is refused; an index with another state dir or origin is refused', async () => {
   const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', ...args], { env: e }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => res({ code, out })); });
+  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', ...args], { env: e }); p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { out += d; }); p.on('exit', code => { noteIdx(out); res({ code, out }); }); });
   let r = await run(['--port', '0']); assert.equal(r.code, 2); assert.match(r.out, /runs needs a fixed port \(1-65535\)/);
   const free = await new Promise(res => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
   const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sa-')), dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sb-'));
@@ -1837,7 +1836,7 @@ test('CLI runs: --port 0 is refused; an index with another state dir or origin i
     r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirB }); assert.equal(r.code, 1); assert.match(r.out, /another state dir/);
     r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirA, E2EBOT_ORIGINS: 'https://other.test' }); assert.equal(r.code, 1); assert.match(r.out, /does not allow https:\/\/other\.test/);
   } finally {
-    killIndex(free);
+    killIndex();
     fs.rmSync(dirA, { recursive: true, force: true }); fs.rmSync(dirB, { recursive: true, force: true });
   }
 });

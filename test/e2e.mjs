@@ -113,12 +113,13 @@ async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFac
     CanvasRenderingContext2D.prototype.drawImage = function (...a) { this.canvas.dataset.n = (+this.canvas.dataset.n || 0) + 1; return d.apply(this, a); }; });
   const page = await ctx.newPage();
   const wsUrl = `ws://127.0.0.1:${livePort}/live`; // after the script-done marker only a refused connect to exactly this URL is expected
-  const note = s => {
+  const refusal = `WebSocket connection to '${wsUrl}' failed`; // the only console message muted after the marker: Chrome's refusal line for exactly this URL
+  const note = (s, mutable = false) => {
     if (stopped.has(ctx) || h.exit) return; // after the CLI stops, errors are expected
-    if (marked.has(ctx) && s.includes('ERR_CONNECTION_REFUSED') && new RegExp(`${wsUrl.replace(/[.]/g, '\\.')}(?![\\w/])`).test(s)) return;
+    if (mutable && marked.has(ctx) && s.startsWith(refusal) && s.includes('ERR_CONNECTION_REFUSED')) return;
     issues.push(`[${cur.step}] ${s}`);
   };
-  page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`); });
+  page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`, true); });
   page.on('pageerror', e => note('pageerror: ' + e.message));
   page.on('requestfailed', r => note(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
   page.on('response', r => { if (r.status() >= 400) note(`http ${r.status()}: ${r.url()}`); });
