@@ -104,7 +104,7 @@ async function stop(h, sig = 'SIGINT') {
 }
 
 // ---- dashboard ----
-let dashBrowser; const stopped = new Set(); const indexPids = new Set(); // pids of runs index servers the harness started (detached: not children of the CLI)
+let dashBrowser; const stopped = new Set(), marked = new Set(); const indexPids = new Set(); // pids of runs index servers the harness started (detached: not children of the CLI)
 async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor, pathname = '/' } = {}) {
   const ctx = await dashBrowser.newContext({ ...(viewport && { viewport }), ...(deviceScaleFactor && { deviceScaleFactor }) }); const issues = [];
   const cur = { step }, sent = []; // cur.step: the step tag of the warnings (change it with d.step); sent: what the dashboard sent
@@ -112,7 +112,12 @@ async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFac
   await ctx.addInitScript(() => { const d = CanvasRenderingContext2D.prototype.drawImage;
     CanvasRenderingContext2D.prototype.drawImage = function (...a) { this.canvas.dataset.n = (+this.canvas.dataset.n || 0) + 1; return d.apply(this, a); }; });
   const page = await ctx.newPage();
-  const note = s => { if (!stopped.has(ctx) && !h.exit) issues.push(`[${cur.step}] ${s}`); }; // after the CLI stops, errors are expected
+  const wsUrl = `ws://127.0.0.1:${livePort}/live`; // after the script-done marker only a refused connect to exactly this URL is expected
+  const note = s => {
+    if (stopped.has(ctx) || h.exit) return; // after the CLI stops, errors are expected
+    if (marked.has(ctx) && s.includes('ERR_CONNECTION_REFUSED') && new RegExp(`${wsUrl.replace(/[.]/g, '\\.')}(?![\\w/])`).test(s)) return;
+    issues.push(`[${cur.step}] ${s}`);
+  };
   page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`); });
   page.on('pageerror', e => note('pageerror: ' + e.message));
   page.on('requestfailed', r => note(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
@@ -268,8 +273,8 @@ async function scenarioRun() {
   check('c run: frames painted', s.some(painted));
   await checkStructure('c run', d.page, 1, 1);
   // The live server closes as soon as the script returns, but the CLI exits up to 2 s later (it waits for Chromium). A dashboard
-  // reconnect refused in that window is expected (Chrome logs each one), so mute this step's dashboard from the marker on, not from the exit.
-  waitFor(() => h.out.includes('script-done-marker'), 30000, 100).then(m => { if (m) stopped.add(d.ctx); });
+  // reconnect refused in that window is expected (Chrome logs each one), so from the marker on only those refused connects to this run's socket are allowed, not from the exit.
+  waitFor(() => h.out.includes('script-done-marker'), 30000, 100).then(m => { if (m) marked.add(d.ctx); });
   const ex = await Promise.race([h.exited.then(x => (stopped.add(d.ctx), x)), sleep(30000).then(() => null)]);
   check('c run: exits by itself with 0', ex?.code === 0, JSON.stringify(ex) + (ex ? '' : ' (still running)') + ' ' + h.out.slice(-200));
   if (!ex) await stop(h);
@@ -536,8 +541,11 @@ async function scenarioRuns() {
   check('i runs: first `runs` exits 0 and prints the index line and the watch URL', x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`${SITE_ORIGIN}/runs?port=${free}`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
   const st = await getStatus(free);
   check('i runs: /status answers app e2ebot-runs', st?.app === 'e2ebot-runs', JSON.stringify(st));
-  const pids = listenerPid(free); for (const pid of pids) if (cmdOf(pid).includes('__runs-serve')) indexPids.add(pid);
+  const recordPids = out => { for (const m of out.matchAll(/runs index started \(pid (\d+)\)/g)) indexPids.add(+m[1]); }; // only pids our own `runs` printed
+  recordPids(r1.out);
+  const pids = listenerPid(free);
   const r2 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.exited, sleep(15000).then(() => null)]);
+  recordPids(r2.out);
   const pids2 = listenerPid(free);
   check('i runs: second `runs` finds the index, exits 0, spawns no other index', x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
   let a, b, d;

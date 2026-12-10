@@ -112,7 +112,8 @@ if (cmd === '__runs-serve') {
   let st = await statusOf(port);
   if (st.kind === 'other') { console.error(`e2ebot: port ${port} is in use by another program`); process.exit(1); }
   if (st.kind === 'none') {
-    spawn(process.execPath, [fileURLToPath(import.meta.url), '__runs-serve', String(port)], { detached: true, stdio: 'ignore' }).unref();
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '__runs-serve', String(port)], { detached: true, stdio: 'ignore' }); child.unref();
+    console.log(`[e2ebot] runs index started (pid ${child.pid})`);
     for (let t = Date.now(); Date.now() - t < 5000 && st.kind !== 'index'; ) { await wait(100); st = await statusOf(port); }
     if (st.kind !== 'index') { console.error(`e2ebot: the runs index did not start on port ${port}`); process.exit(1); }
   }

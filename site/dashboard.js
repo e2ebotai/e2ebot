@@ -81,7 +81,7 @@ function translate() {
 const conns = new Map(); let hub = null; // hub: the conn the page state depends on (single: the run; runs: the index)
 function mkConn(kind, port, runId, label, section) {
   const c = { kind, port, url: kind === 'index' ? URL_WS : `ws://127.0.0.1:${port}/live`, runId, label, ws: null, wins: new Map(), cards: new Map(), early: new Map(), section,
-    delay: 250, fails: 0, everOpen: false, timer: null, booting: false, control: false, refused: false, helloKey: null, ready: false, hs: null, live: false, closed: false, bad: false };
+    delay: 250, fails: 0, everOpen: false, timer: null, booting: false, control: false, refused: false, helloKey: null, ready: false, hs: null, hsFails: 0, live: false, closed: false, bad: false };
   if (kind === 'run') {
     const hdr = el('div', 'rh', section); c.lab = el('b', 'rl', hdr); c.rid = el('span', 'rid', hdr); c.cnt = el('span', 'rn', hdr);
     c.lab.textContent = label; c.rid.textContent = runId; section.hidden = true;
@@ -403,7 +403,7 @@ function connect(c) {
   if (c.closed || (c.ws && c.ws.readyState <= WebSocket.OPEN)) return; // one socket at a time
   c.ready = false; let opened = false; const sock = c.ws = new WebSocket(c.url); sock.binaryType = 'arraybuffer';
   sock.onopen = () => { opened = true; c.everOpen = true; c.fails = 0; c.delay = 250; if (c.kind === 'main') setState('live');
-    if (c.kind === 'run') c.hs = setTimeout(() => { if (c.ws === sock && !c.ready) { c.bad = true; c.ws = null; sock.close(); endRun(c); } }, HANDSHAKE_MS); }; // a run is live at its snapshot, the index at its first list; a run with no valid snapshot in time is bad
+    if (c.kind === 'run') c.hs = setTimeout(() => { if (c.ws === sock && !c.ready) failHandshake(c, sock); }, HANDSHAKE_MS); }; // a run is live at its snapshot, the index at its first list; no valid snapshot in time: close and retry later
   sock.onmessage = e => {
     if (c.ws !== sock) return;
     if (typeof e.data !== 'string') { if (c.kind !== 'index' && c.ready) onFrame(c, e.data); return; } // nothing binary before the snapshot
@@ -433,14 +433,22 @@ function connect(c) {
   };
   sock.onerror = () => {};
 }
+const RETRY_MS = [2000, 5000, 10000, 30000]; // a listed run that sent no valid snapshot is tried again, slower each time
+function failHandshake(c, sock) {
+  clearTimeout(c.hs); c.ready = false; c.ws = null; sock.close(); endRun(c);
+  if (!c.closed && !c.bad) { clearTimeout(c.timer); c.timer = setTimeout(() => connect(c), RETRY_MS[Math.min(c.hsFails++, RETRY_MS.length - 1)]); }
+}
+const validSnapshot = m => (m.runId === undefined || typeof m.runId === 'string') && Array.isArray(m.tabs) && (m.events === undefined || Array.isArray(m.events))
+  && m.tabs.every(t => t && typeof t === 'object' && typeof t.tabId === 'string');
 function onSnapshot(c, sock, m) {
   if (RUNS && (typeof m.runId !== 'string' || m.runId !== c.runId)) { // not the run the index listed: show nothing, never retry
     c.bad = true; c.ws = null; clearTimeout(c.hs); sock.close(); endRun(c); return;
   }
-  clearTimeout(c.hs); c.ready = true;
+  if (!validSnapshot(m)) { failHandshake(c, sock); return; } // checked before ready is set and the timer cleared
+  clearTimeout(c.hs); c.ready = true; c.hsFails = 0;
   reset(c); c.control = false; c.refused = false;
   if (RUNS) { c.live = true; c.section.hidden = false; } else { c.runId = m.runId; $('run').textContent = c.runId || ''; }
-  c.booting = true; (m.tabs || []).forEach(t => tabUpdate(c, t)); c.booting = false; (m.events || []).forEach(x => addEvent(c, x && x.tabId, x && x.ev)); hello(c, sock); layout();
+  c.booting = true; m.tabs.forEach(t => tabUpdate(c, t)); c.booting = false; (m.events || []).forEach(x => addEvent(c, x && x.tabId, x && x.ev)); hello(c, sock); layout();
 }
 // The runs index sent its full list: connect to the new runs, drop the ones that are gone.
 function onRuns(m) {
@@ -460,7 +468,7 @@ function onRuns(m) {
   setState(list.size ? 'live' : 'none'); layout();
 }
 function removeConn(k, c) {
-  c.closed = true; clearTimeout(c.timer); const s = c.ws; c.ws = null; if (s) s.close();
+  c.closed = true; clearTimeout(c.timer); clearTimeout(c.hs); const s = c.ws; c.ws = null; if (s) s.close();
   reset(c); c.section.remove(); conns.delete(k); layout();
 }
 const dropRuns = () => { for (const [k, c] of [...conns]) removeConn(k, c); };
