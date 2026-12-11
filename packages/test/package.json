@@ -1,0 +1,45 @@
+{
+  "name": "@e2ebot/test",
+  "version": "0.4.0",
+  "description": "Playwright Test fixtures that stream every test's browser live to https://e2e.bot",
+  "keywords": [
+    "playwright",
+    "playwright-test",
+    "e2e",
+    "live",
+    "screencast",
+    "testing"
+  ],
+  "homepage": "https://e2e.bot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/e2ebotai/e2ebot.git",
+    "directory": "packages/test"
+  },
+  "bugs": "https://github.com/e2ebotai/e2ebot/issues",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "e2ebot": "0.4.0"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.49.0 <2"
+  }
+}

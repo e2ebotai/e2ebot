@@ -114,6 +114,10 @@ test('home', async ({ page }) => {
 });
 ```
 
+The same fixtures also ship as [`@e2ebot/test`](https://www.npmjs.com/package/@e2ebot/test) (`npm i -D @e2ebot/test
+@playwright/test`, then `import { test, expect } from '@e2ebot/test'`), the way `@playwright/test` sits next to
+`playwright`.
+
 Or merge it into your own fixtures: `import { fixtures } from 'e2ebot/test'; const test = base.extend(fixtures);`
 (in TypeScript: `base.extend<{}, E2ebotWorkerFixtures>(fixtures)`).
 

@@ -18,7 +18,7 @@ export default [
   },
   // Node code: CLI, library, tests, demo, config files.
   {
-    files: ['bin/**/*.mjs', 'src/**/*.mjs', 'test/**/*.mjs', 'demo/**/*.mjs', 'scripts/**/*.mjs', '*.mjs'],
+    files: ['bin/**/*.mjs', 'src/**/*.mjs', 'test/**/*.mjs', 'demo/**/*.mjs', 'scripts/**/*.mjs', 'packages/**/*.mjs', '*.mjs'],
     languageOptions: { sourceType: 'module', globals: globals.nodeBuiltin },
   },
   // Tests also hold callbacks for page.evaluate(), which run in the browser: they use DOM globals.

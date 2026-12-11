@@ -90,6 +90,7 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 |---|---|
 | `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`/`runs`, shutdown) |
 | `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/runs`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
 | `site/` | static dashboard deployed to https://e2e.bot (English by default, Portuguese when the browser's first preferred language is `pt*`) |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
