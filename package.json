@@ -13,6 +13,11 @@
     "dashboard"
   ],
   "homepage": "https://e2e.bot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/e2ebotai/e2ebot.git"
+  },
+  "bugs": "https://github.com/e2ebotai/e2ebot/issues",
   "license": "MIT",
   "type": "module",
   "bin": {
