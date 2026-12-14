@@ -10,7 +10,7 @@ an agent needs: part 1 for any project that uses the CLI, part 2 for working on 
 npx e2ebot demo [options]                            # built-in demo, ~60 s, then exits
 npx e2ebot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
 npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
-npx e2ebot runs [--port <n>] [--no-open]             # one page (https://e2ebot.ai/runs) with every running run
+npx e2ebot watch [--port <n>] [--no-open]            # one page (https://e2ebot.ai/local) with every running run
 ```
 
 - **Options go before the script.** In `run`, everything after `<script.mjs>` is passed to the script as `args`
@@ -27,11 +27,12 @@ npx e2ebot runs [--port <n>] [--no-open]             # one page (https://e2ebot.
   The port is in the line `[e2ebot] live view on ws://127.0.0.1:<port>/live (run-…)`.
 - Set `E2EBOT_LABEL` (e.g. the task name) in each session so the person can tell the runs apart. The default label is
   the folder name plus the git branch. Every run registers in `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it).
-- The person watches all runs at `npx e2ebot runs` (opens `https://e2ebot.ai/runs`, or the first origin of
+- The person watches all runs at `npx e2ebot watch` (opens `https://e2ebot.ai/local`, or the first origin of
   `E2EBOT_ORIGINS`) in Chrome **on the same machine** (the page connects to its own `127.0.0.1`). They must allow its
   access to local apps the first time. One run alone: `https://e2ebot.ai/?port=<port>`. A short `run` may end before
-  anyone connects. `runs` leaves a small index server running (stops by itself when idle): pass `--no-open` unless
-  asked.
+  anyone connects. `watch` leaves a small index server running (stops by itself when idle): pass `--no-open` unless
+  asked. The single-run page shows a banner linking to `/local` when the index lists other runs. `runs` is the old
+  name of `watch` (still accepted).
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
   (`/login` also matches `/login-help`; use `/login/` for the subtree only). While a tab's request for a blocked URL is pending, or the tab is
@@ -89,9 +90,9 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 | Path | What |
 |---|---|
 | `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`/`runs`, shutdown) |
-| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/runs`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/local` and the banner of `/`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
-| `site/` | static dashboard deployed to https://e2ebot.ai (English by default, Portuguese when the browser's first preferred language is `pt*`) |
+| `site/` | static dashboard deployed to https://e2ebot.ai: `index.html` (`/`, one run), `local.html` (`/local`, every run of this computer) (English by default, Portuguese when the browser's first preferred language is `pt*`) |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
 
@@ -101,6 +102,7 @@ Commands:
 npm test                 # whole suite, headless; run it after every change
 npm run check            # eslint, tsc (.d.ts), jscpd, knip, shellcheck, shfmt; the pre-commit hook runs it
 npm run demo -- --no-open
+npm run site [-- <port>]  # serves site/ on http://127.0.0.1:8080 like Pages (/local, /runs redirect); runs need E2EBOT_ORIGINS=http://127.0.0.1:8080
 npm run e2e             # headless end-to-end run of the CLI and the dashboard (test/e2e.mjs)
 npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
 ```

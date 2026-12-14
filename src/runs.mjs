@@ -165,16 +165,19 @@ export function defaultLabel(cwd = process.cwd()) {
 /**
  * The index server: ws://127.0.0.1:<port>/runs sends { type: 'runs', runs } to each viewer (only the runs that list the
  * viewer's Origin), on connect and whenever that list changes. GET /status answers for health checks.
+ * A socket opened on /runs?peek=1 (the banner of a single-run page) gets the same list but is not a viewer: it is not
+ * counted in /status `viewers` and does not keep an idle index alive.
  */
 export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, pollMs = 1000, pingMs = 10000, onIdle } = {}) {
   const allowedSet = new Set((Array.isArray(origins) ? origins : String(origins || withLegacyEnv().E2EBOT_ORIGINS || 'https://e2ebot.ai').split(',')).map(s => s.trim()).filter(Boolean).map(s => new URL(s).origin));
   let boundPort = null, closed = false, runs = [], emptySince = Date.now(), timer = null;
   const clients = new Set();
+  const viewers = () => { let n = 0; for (const c of clients) if (!c.peek) n++; return n; };
   const hostOk = req => boundPort !== null && req.headers.host === `127.0.0.1:${boundPort}`;
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/status' && hostOk(req)) {
       emptySince = Date.now(); // a health check counts as activity: a just-confirmed index does not exit right away
-      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ app: 'e2ebot-runs', version: VERSION, runs: runs.length, viewers: clients.size, stateHash: stateHash(), origins: [...allowedSet] }));
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ app: 'e2ebot-runs', version: VERSION, runs: runs.length, viewers: viewers(), stateHash: stateHash(), origins: [...allowedSet] }));
     }
     res.writeHead(404).end();
   });
@@ -191,7 +194,7 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
     if (msg !== ws.last) { ws.last = msg; ws.send(msg); }
   };
   wss.on('connection', (ws, req) => {
-    ws.origin = req.headers.origin; ws.last = null; ws.alive = true; clients.add(ws);
+    ws.origin = req.headers.origin; ws.peek = req.url === '/runs?peek=1'; ws.last = null; ws.alive = true; clients.add(ws);
     ws.on('pong', () => { ws.alive = true; });
     ws.on('close', () => clients.delete(ws)); ws.on('error', () => {}); ws.on('message', () => {});
     runs = readRuns(); push(ws);
@@ -201,7 +204,7 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
   const tick = () => {
     runs = readRuns();
     for (const c of clients) push(c);
-    if (runs.length || clients.size) emptySince = Date.now();
+    if (runs.length || viewers()) emptySince = Date.now();
     else if (Date.now() - emptySince >= idleMs) { clearInterval(timer); clearInterval(hb); onIdle?.(); }
   };
   return {

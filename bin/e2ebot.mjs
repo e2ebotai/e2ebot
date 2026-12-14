@@ -18,7 +18,8 @@ Usage:
   npx e2ebot run [options] <script.mjs> [script args...]
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
-  npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page (https://e2ebot.ai/runs).
+  npx e2ebot watch [--port <n>] [--no-open] Watch every e2ebot run of this computer on one page
+        (https://e2ebot.ai/local).
         Starts a small index server (default port 3223) when none is running; it stops by itself when idle.
 
 Options:
@@ -27,7 +28,7 @@ Options:
                      Added to E2EBOT_BLOCK.
   --no-open          Do not open the dashboard.                          Env: E2EBOT_OPEN=0 (or CI set)
   --port <n>         Live server port (default: 8787, or any free port when it is taken; 0 = any free port).
-                     Env: E2EBOT_PORT. For "runs": the index port (default 3223).
+                     Env: E2EBOT_PORT. For "watch": the index port (default 3223).
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2EBOT_VALUES=1
   --full-urls        Show query strings and URL fragments.               Env: E2EBOT_FULL_URLS=1
@@ -41,7 +42,7 @@ Options:
   -h, --help
 
 Other env: E2EBOT_ORIGINS (dashboard origins, default https://e2ebot.ai), E2EBOT_LOG (JSONL log file),
-E2EBOT_LABEL (name of this run on the runs page, default: folder and git branch),
+E2EBOT_LABEL (name of this run on the local runs page, default: folder and git branch),
 E2EBOT_STATE_DIR (run registry folder, default ~/.e2ebot),
 E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
 
@@ -81,14 +82,16 @@ function parse(argv) {
 const o = parse(process.argv.slice(2));
 if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
-const [cmd, ...pos] = o.positionals;
-if (!cmd) { console.log(HELP); process.exit(2); }
-if (!['demo', 'open', 'run', 'runs', '__runs-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
+const [arg0, ...pos] = o.positionals;
+if (!arg0) { console.log(HELP); process.exit(2); }
+if (arg0 === 'runs') console.error('e2ebot: "runs" is now "watch"');
+const cmd = arg0 === 'runs' ? 'watch' : arg0; // the old name still works
+if (!['demo', 'open', 'run', 'watch', '__runs-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
-if (cmd === 'runs' && pos.length) fail('runs takes no arguments');
+if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
-// ---- runs: one page for every run --------------------------------------------------------------------------------
+// ---- watch: one page for every run --------------------------------------------------------------------------------
 const statusOf = port => new Promise(res => {
   const req = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, r => {
     let b = ''; r.setEncoding('utf8'); r.on('data', d => { if (b.length < 4096) b += d; });
@@ -106,9 +109,9 @@ if (cmd === '__runs-serve') {
   const stop = () => index.close().finally(() => process.exit(0));
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
-} else if (cmd === 'runs') {
+} else if (cmd === 'watch') {
   const port = o.port ?? RUNS_PORT;
-  if (port === 0) fail('runs needs a fixed port (1-65535)');
+  if (port === 0) fail('watch needs a fixed port (1-65535)');
   let st = await statusOf(port);
   if (st.kind === 'other') { console.error(`e2ebot: port ${port} is in use by another program`); process.exit(1); }
   if (st.kind === 'none') {
@@ -119,7 +122,7 @@ if (cmd === '__runs-serve') {
   }
   if (st.stateHash !== stateHash()) { console.error(`e2ebot: the runs index on port ${port} uses another state dir (E2EBOT_STATE_DIR); stop it or pick another --port`); process.exit(1); }
   if (!Array.isArray(st.origins) || !st.origins.includes(originsOf()[0])) { console.error(`e2ebot: the runs index on port ${port} does not allow ${originsOf()[0]} (E2EBOT_ORIGINS); stop it or pick another --port`); process.exit(1); }
-  const url = originsOf()[0] + '/runs' + (port === RUNS_PORT ? '' : '?port=' + port);
+  const url = originsOf()[0] + '/local' + (port === RUNS_PORT ? '' : '?port=' + port);
   console.log(`[e2ebot] runs index on ws://127.0.0.1:${port}/runs`);
   console.log(`[e2ebot] watch: ${url}`);
   if (o.open ?? envOptions(process.env, { skipPort: true }).open ?? true) {

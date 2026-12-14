@@ -3,7 +3,7 @@
 // Options: `use: { e2ebot: { block, port, open, values, fullUrls, origins, logFile, interactive } }` in playwright.config, plus the
 // E2EBOT_* environment variables (config options win; block rules from both are combined).
 // Off when CI is set, unless E2EBOT=1; E2EBOT=0 turns it off everywhere.
-// Every parallel worker streams: worker 0 on the configured port, the others on free ports, all listed at `npx e2ebot runs`.
+// Every parallel worker streams: worker 0 on the configured port, the others on free ports, all listed at `npx e2ebot watch`.
 // Extra options: `label` (default: folder + git branch, then ' · w<N>'); E2EBOT_LABEL.
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';

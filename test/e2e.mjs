@@ -20,7 +20,7 @@ let failures = 0;
 // The control link is single use but still a secret: every printed line has it redacted, and the run ends with a guard.
 // A slice of CLI output can start or end inside the token (no marker): every token the harness sees is remembered, and any
 // prefix or suffix of it (10+ chars) is redacted too. Out of scope: Playwright's DEBUG=pw:api logging prints page.goto URLs.
-// `claims`: the secret part only (after the last '.'); the runId before it is public (it is shown on /runs).
+// `claims`: the secret part only (after the last '.'); the runId before it is public (it is shown on the local runs page).
 const printed = [], secrets = new Set(), claims = new Set(); const rawLog = console.log.bind(console);
 const addSecrets = out => { for (const m of out.matchAll(/#control=(\S+)/g)) { secrets.add(m[1]); const dot = m[1].lastIndexOf('.'); if (dot >= 0) claims.add(m[1].slice(dot + 1)); for (const p of m[1].split('.')) if (p.length >= 20) secrets.add(p); } };
 const redact = s => {
@@ -46,10 +46,11 @@ const SITE = path.join(REPO, 'site');
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 const csp = fs.readFileSync(path.join(SITE, '_headers'), 'utf8').match(/Content-Security-Policy: (.*)/)[1];
 const sitePort = await listen(http.createServer((q, r) => {
-  const p = q.url.split('?')[0]; const f = path.join(SITE, p === '/' ? 'index.html' : p === '/runs' ? 'runs.html' : path.basename(p));
+  const p = q.url.split('?')[0]; const f = path.join(SITE, p === '/' ? 'index.html' : /^\/[a-z]+$/.test(p) ? p.slice(1) + '.html' : path.basename(p)); // /local -> local.html, as on Pages
   if (!fs.existsSync(f)) return r.writeHead(404).end();
   r.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream', 'content-security-policy': csp }).end(fs.readFileSync(f));
 }));
+const NO_INDEX = await listen(http.createServer((q, r) => r.writeHead(404).end()));
 const html = (title, body, script = '') => `<!doctype html><meta charset=utf-8><title>${title}</title><body>${body}${script}`;
 const PAGES = {
   '/home': html('Home', '<h1>Home</h1><div id=clock></div><button id=b>press</button>',
@@ -110,7 +111,9 @@ async function stop(h, sig = 'SIGINT') {
 let dashBrowser; const stopped = new Set(), marked = new Set(); const indexPids = new Set(); // pids of runs index servers the harness started (detached: not children of the CLI)
 // Chrome's refusal line for exactly this URL (checked on the raw console text, never the prefixed note).
 const isRefusal = (text, url) => text.startsWith(`WebSocket connection to '${url}' failed`) && text.includes('ERR_CONNECTION_REFUSED');
-async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor, pathname = '/' } = {}) {
+// Single-run pages peek at a runs index for their banner: ?index= points them at NO_INDEX (a port held by a 404 server)
+// unless a scenario gives its own, so they never reach a real index on 3223. Failed peeks at NO_INDEX are expected.
+async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFactor, pathname = '/', index = NO_INDEX } = {}) {
   const ctx = await dashBrowser.newContext({ ...(viewport && { viewport }), ...(deviceScaleFactor && { deviceScaleFactor }) }); const issues = [];
   const cur = { step }, sent = []; // cur.step: the step tag of the warnings (change it with d.step); sent: what the dashboard sent
   // Count the frames each card draws (data-n on its canvas).
@@ -123,12 +126,13 @@ async function openDash(livePort, step, h, { hash = '', viewport, deviceScaleFac
     if (mutable && marked.has(ctx)) return;
     issues.push(`[${cur.step}] ${s}`);
   };
-  page.on('console', m => { if (['error', 'warning'].includes(m.type())) note(`console.${m.type()}: ${m.text()}`, isRefusal(m.text(), wsUrl)); });
+  const noPeek = `WebSocket connection to 'ws://127.0.0.1:${NO_INDEX}/runs?peek=1' failed`;
+  page.on('console', m => { if (['error', 'warning'].includes(m.type()) && !m.text().startsWith(noPeek)) note(`console.${m.type()}: ${m.text()}`, isRefusal(m.text(), wsUrl)); });
   page.on('pageerror', e => note('pageerror: ' + e.message));
   page.on('requestfailed', r => note(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
   page.on('response', r => { if (r.status() >= 400) note(`http ${r.status()}: ${r.url()}`); });
   page.on('websocket', ws => ws.on('framesent', e => { try { sent.push(JSON.parse(e.payload)); } catch {} }));
-  await page.goto(`${SITE_ORIGIN}${pathname}?port=${livePort}${hash}`);
+  await page.goto(`${SITE_ORIGIN}${pathname}?port=${livePort}${pathname === '/' ? '&index=' + index : ''}${hash}`);
   const ok = await waitFor(() => page.evaluate(() => document.body.dataset.state === 'live'), 15000);
   return { ctx, page, issues, connected: ok, sent, step: s => { cur.step = s; } };
 }
@@ -538,25 +542,27 @@ async function scenarioOptOut() {
   return issues;
 }
 
-// The runs index: `runs` starts a detached index server (not a child of the CLI), two runs show on /runs, one stops, the page follows.
+// The runs index: `watch` starts a detached index server (not a child of the CLI), two runs show on /local, one stops, the page follows.
+// Older checkouts: the command was `runs` and the page /runs (no banner on /). Both layouts run, so master compares.
 const listenerPid = port => { try { return execFileSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN']).toString().trim().split('\n').filter(Boolean).map(Number); } catch { return []; } };
 const cmdOf = pid => { try { return execFileSync('ps', ['-o', 'command=', '-p', String(pid)]).toString(); } catch { return ''; } }; // '' when the pid is gone
 // Kill only the index pids the harness recorded, only while the pid still runs an index (a reused pid or port is left alone).
 const killIndexes = () => { for (const pid of [...indexPids]) { if (cmdOf(pid).includes('__runs-serve')) { try { process.kill(pid, 'SIGKILL'); } catch {} } else indexPids.delete(pid); } };
 const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, res => { let b = ''; res.on('data', d => b += d); res.on('end', () => { try { r(JSON.parse(b)); } catch { r(null); } }); }); q.on('error', () => r(null)); q.on('timeout', () => { q.destroy(); r(null); }); });
 async function scenarioRuns() {
-  console.log('\n== i. runs index: two runs on /runs, one stops, the index exits by itself');
-  if (!fs.existsSync(path.join(SITE, 'runs.html'))) { console.log('n/a   i runs: this checkout has no runs page'); return []; }
+  const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
+  console.log(`\n== i. runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
+  if (!L) { console.log('n/a   i runs: this checkout has no local runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const env = { E2EBOT_RUNS_IDLE_MS: '10000' };
-  const r1 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.closed, sleep(15000).then(() => null)]);
-  check('i runs: first `runs` exits 0 and prints the index line and the watch URL', x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`${SITE_ORIGIN}/runs?port=${free}`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
+  const r1 = cli([L.cmd, '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.closed, sleep(15000).then(() => null)]);
+  check(`i runs: first \`${L.cmd}\` exits 0 and prints the index line and the watch URL`, x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`watch: ${SITE_ORIGIN}${L.page}?port=${free}\n`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
   const st = await getStatus(free);
   check('i runs: /status answers app e2ebot-runs', st?.app === 'e2ebot-runs', JSON.stringify(st));
   const pids = listenerPid(free);
-  const r2 = cli(['runs', '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.closed, sleep(15000).then(() => null)]);
+  const r2 = cli([L.cmd, '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.closed, sleep(15000).then(() => null)]);
   const pids2 = listenerPid(free);
-  check('i runs: second `runs` finds the index, exits 0, spawns no other index', x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
+  check(`i runs: second \`${L.cmd}\` finds the index, exits 0, spawns no other index`, x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
   let a, b, d; const allow = new Map(); // run port -> steps where its exact refusal is expected; set right before that run is stopped
   try {
     a = cli(['open', '--port', '0', '--no-open', P('/home?auto')], { env: { ...env, E2EBOT_LABEL: 'alpha' } });
@@ -567,8 +573,8 @@ async function scenarioRuns() {
     const idOf = p => ids().find(r => r.port === p)?.runId;
     const [ida, idb] = [idOf(pa), idOf(pb)];
     check('i runs: both runs are in the registry', !!ida && !!idb && ida !== idb, `${ida} ${idb}`);
-    d = await openDash(free, 'runs', { exit: null }, { pathname: '/runs' }); const page = d.page;
-    check('i runs: /runs connected to the index', d.connected);
+    d = await openDash(free, 'runs', { exit: null }, { pathname: L.page }); const page = d.page;
+    check(`i runs: ${L.page} connected to the index`, d.connected);
     const secs = () => page.evaluate(() => [...document.querySelectorAll('.run')].map(s => ({ head: s.querySelector('.rh')?.textContent || '', tiles: [...s.querySelectorAll('.tile canvas')].map(c => [c.width, +c.dataset.n || 0]) })));
     const ready = await waitFor(async () => { const s = await secs(); return s.length === 2 && s.every(x => x.tiles.some(t => t[0] > 0 && t[1] > 0)) && s; }, 30000);
     const s = ready || await secs();
@@ -576,6 +582,18 @@ async function scenarioRuns() {
     check('i runs: two .run sections, headers with label and runId', s.length === 2 && !!sa && !!sb && sa.head.includes(ida) && sb.head.includes(idb), JSON.stringify(s.map(x => x.head)));
     check('i runs: each section has a tile with a drawn frame', !!ready, JSON.stringify(s.map(x => x.tiles)));
     check('i runs: #run shows 2 runs', (await page.textContent('#run')).trim().startsWith('2 '), await page.textContent('#run'));
+    if (L.banner) { // `/` for alpha, with beta also running: the banner names the runs of this computer and links to /local
+      const db = await openDash(pa, 'banner', a, { index: free }); const bp = db.page;
+      const ban = () => bp.evaluate(() => { const b = document.getElementById('local'); return { shown: !!b && !b.hidden && b.offsetParent !== null, text: b?.querySelector('.ln')?.textContent || '', href: b?.querySelector('a')?.getAttribute('href') || '' }; });
+      const bv = await waitFor(async () => { const x = await ban(); return x.shown && x; }, 10000) || await ban();
+      check('i runs: `/` shows the local runs banner (2 runs) with a link to /local', bv.shown && bv.text === 'Tests are running on this computer (2 runs).' && bv.href === `/local?port=${free}`, JSON.stringify(bv));
+      const stv = await getStatus(free);
+      check('i runs: the banner is not counted as an index viewer', stv?.viewers === 1, JSON.stringify(stv));
+      await bp.click('#local a'); await bp.waitForURL(u => new URL(u).pathname === '/local', { timeout: 5000 }).catch(() => {});
+      const two = await waitFor(() => bp.evaluate(() => document.querySelectorAll('.run:not([hidden])').length === 2), 15000);
+      check('i runs: the banner link opens /local with both runs', new URL(bp.url()).pathname === '/local' && !!two, bp.url());
+      stopped.add(db.ctx); report('runs banner', db.issues); await db.ctx.close(); d.issues.push(...db.issues);
+    }
     // Stopping a run closes its live socket while the page may still retry it: those WebSocket failures (this step, that port) are expected.
     d.step('runs after stop');
     allow.set(pb, new Set(['runs after stop', 'runs after alpha stop'])); const exb = await stop(b);
@@ -585,18 +603,25 @@ async function scenarioRuns() {
     const n0 = (await secs())[0]?.tiles[0]?.[1] || 0;
     check('i runs: alpha keeps getting frames', !!await waitFor(async () => ((await secs())[0]?.tiles[0]?.[1] || 0) > n0, 8000), `n0=${n0}`);
     // The single-run page still works for alpha.
-    const d1 = await openDash(pa, 'single run', a);
+    const d1 = await openDash(pa, 'single run', a, { index: free });
     check('i runs: single-run page `/` connected to alpha', d1.connected);
     check('i runs: single-run page draws a frame', !!await waitFor(async () => (await snap(d1.page)).some(painted), 15000));
     check('i runs: single-run page shows the run id', !!await waitFor(async () => (await d1.page.textContent('#run')).includes(ida), 5000), await d1.page.textContent('#run'));
+    if (L.banner) {
+      const solo = await waitFor(() => d1.page.evaluate(() => { const b = document.getElementById('local'); return b.querySelector('.ln').textContent.includes('(1 run)') && b.hidden; }), 8000);
+      check('i runs: no banner when the index lists only this page\'s run', !!solo, await d1.page.evaluate(() => document.getElementById('local').outerHTML.slice(0, 200)));
+    }
     stopped.add(d1.ctx); report('runs single', d1.issues); await d1.ctx.close(); d.issues.push(...d1.issues);
     d.step('runs after alpha stop');
     allow.set(pa, new Set(['runs after alpha stop'])); const exa = await stop(a);
     check('i runs: alpha SIGINT exits 130, no leftover process', exa?.code === 130 && !a.leftover.length, JSON.stringify(exa) + ' leftover=' + a.leftover);
     check('i runs: no run left -> state none', !!await waitFor(() => page.evaluate(() => document.body.dataset.state === 'none' && !document.querySelector('.run')), 8000), await page.evaluate(() => document.body.dataset.state));
     stopped.add(d.ctx); await d.ctx.close(); // a viewer keeps the index alive: close the page, then the index must go idle and exit
+    // A `/` page left open (its banner peeks at the index) must not keep the index alive. Its failed peeks once the index is gone are expected: not collected.
+    const pctx = L.banner ? await dashBrowser.newContext() : null; if (pctx) await (await pctx.newPage()).goto(`${SITE_ORIGIN}/?port=${NO_INDEX}&index=${free}`);
     const exited = await waitFor(() => listenerPid(free).length === 0, 40000, 500);
-    check('i runs: the index exits by itself when idle', !!exited, 'pids ' + listenerPid(free));
+    check(`i runs: the index exits by itself when idle${pctx ? ' (a `/` page peeking at it stays open)' : ''}`, !!exited, 'pids ' + listenerPid(free));
+    await pctx?.close();
     const left = execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => l.includes('__runs-serve') && l.includes(` ${free}`));
     check('i runs: no e2ebot index process left', left.length === 0, left.join('|'));
   } finally {

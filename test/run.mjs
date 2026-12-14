@@ -1754,8 +1754,8 @@ test('createLive: no port falls back to a free one when 8787 is taken; an explic
   } finally { if (held) await new Promise(r => hold.close(r)); }
 });
 
-const connect = (port, { origin = ORIGIN, host } = {}) => new Promise(res => {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/runs`, { ...(origin && { origin }), ...(host && { headers: { host } }) }); ws.msgs = [];
+const connect = (port, { origin = ORIGIN, host, peek = false } = {}) => new Promise(res => {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/runs${peek ? '?peek=1' : ''}`, { ...(origin && { origin }), ...(host && { headers: { host } }) }); ws.msgs = [];
   ws.on('message', d => ws.msgs.push(JSON.parse(d.toString()))); ws.on('open', () => res(ws)); ws.on('unexpected-response', (q, r) => res(r.statusCode)); ws.on('error', () => {});
 });
 
@@ -1784,8 +1784,13 @@ test('runs index: Origin/Host checks, list on connect, updates, origin filtering
     const [code, body] = await get('/status'); assert.equal(code, 200);
     const j = JSON.parse(body);
     assert.deepEqual(j, { app: 'e2ebot-runs', version: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version, runs: 2, viewers: 2, stateHash: stateHash(), origins: [ORIGIN, OTHER] });
+    // A peek socket (banner of the single-run page) gets the list but is not a viewer and keeps nothing alive.
+    const pk = await connect(port, { peek: true }); await until(() => pk.msgs.length, 3000, 'peek list');
+    assert.deepEqual(pk.msgs[0].runs.map(r => r.runId), ['run-a', 'run-c']);
+    assert.equal(JSON.parse((await get('/status'))[1]).viewers, 2, 'a peek socket is not a viewer');
     a.remove(); c.remove(); w.close(); v.terminate();
-    await until(() => idled, 8000, 'idle exit');
+    await until(() => idled, 8000, 'idle exit with only a peek socket open');
+    assert.equal(pk.readyState, WebSocket.OPEN, 'the peek socket was still open'); pk.close();
   } finally { await idx.close(); }
 }));
 
@@ -1794,17 +1799,18 @@ test('runs index: listen rejects with EADDRINUSE', async () => {
   try { await assert.rejects(createRunsIndex({ port: hold.address().port }).listen(), { code: 'EADDRINUSE' }); } finally { await new Promise(r => hold.close(r)); }
 });
 
-test('CLI runs: starts the index detached, a second call reuses it, a foreign server on the port is refused', async () => {
+test('CLI watch: starts the index detached, a second call reuses it, a foreign server on the port is refused', async () => {
   const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
   const free = await new Promise(r => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = port => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', '--port', String(port)], { env }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
+  const run = (port, cmd = 'watch') => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, cmd, '--no-open', '--port', String(port)], { env }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
   const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
   try {
     let r = await run(hold.address().port); assert.equal(r.code, 1); assert.match(r.out, /port \d+ is in use by another program/);
-    r = await run(free); assert.equal(r.code, 0, r.out); assert.match(r.out, new RegExp(`runs index on ws://127.0.0.1:${free}/runs`)); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/runs\\?port=${free}`));
+    r = await run(free); assert.equal(r.code, 0, r.out); assert.match(r.out, new RegExp(`runs index on ws://127.0.0.1:${free}/runs`)); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/local\\?port=${free}\\n`));
     assert.equal((await status(free)).app, 'e2ebot-runs');
-    r = await run(free); assert.equal(r.code, 0, r.out);
+    r = await run(free); assert.equal(r.code, 0, r.out); assert.doesNotMatch(r.out, /runs index started/, 'the index is reused');
+    r = await run(free, 'runs'); assert.equal(r.code, 0, r.out); assert.match(r.out, /"runs" is now "watch"/); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/local\\?port=${free}\\n`), 'the old name still works');
   } finally {
     await new Promise(r => hold.close(r));
     killIndex();
@@ -1909,10 +1915,10 @@ test('runs index: a viewer that misses a pong is terminated; /status has stateHa
   } finally { await idx.close(); }
 }));
 
-test('CLI runs: --port 0 is refused; an index with another state dir or origin is refused', async () => {
+test('CLI watch: --port 0 is refused; an index with another state dir or origin is refused', async () => {
   const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'runs', '--no-open', ...args], { env: e }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
-  let r = await run(['--port', '0']); assert.equal(r.code, 2); assert.match(r.out, /runs needs a fixed port \(1-65535\)/);
+  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'watch', '--no-open', ...args], { env: e }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
+  let r = await run(['--port', '0']); assert.equal(r.code, 2); assert.match(r.out, /watch needs a fixed port \(1-65535\)/);
   const free = await new Promise(res => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
   const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sa-')), dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sb-'));
   try {

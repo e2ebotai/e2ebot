@@ -28,9 +28,9 @@ export interface LiveServerOptions {
    */
   logFile?: string;
   runId?: string;
-  /** Name of this run on the runs page (`npx e2ebot runs`). Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
+  /** Name of this run on the local runs page (`npx e2ebot watch`). Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
   label?: string;
-  /** Write this run to the registry (`<E2EBOT_STATE_DIR or ~/.e2ebot>/runs/`) so the runs page lists it. Default true. */
+  /** Write this run to the registry (`<E2EBOT_STATE_DIR or ~/.e2ebot>/runs/`) so the local runs page lists it. Default true. */
   register?: boolean;
   /**
    * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,

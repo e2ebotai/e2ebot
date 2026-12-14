@@ -32,7 +32,7 @@ Video frames need Chromium (CDP screencast). Firefox and WebKit contexts stream 
 npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
 npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
 npx e2ebot run [options] <script.mjs> [script args...]
-npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page.
+npx e2ebot watch [--port <n>] [--no-open] Watch every running e2ebot run on one page.
 ```
 
 A `run` script default-exports an async function. It runs as ordinary Node code with your user's privileges: only run
@@ -59,7 +59,7 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 | `--profile <dir>` | `E2EBOT_PROFILE` | Headless persistent Chromium profile in this folder (created if missing): cookies and logins stay on disk between runs, and its first blank tab is the first page. It keeps logins on disk: use a dedicated folder, never your everyday Chrome profile. A profile another browser holds is refused (exit 1). CLI and `launchPersistentChromium(dir)` only, not the Playwright Test fixtures. |
 | | `E2EBOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2ebot.ai`). |
 | | `E2EBOT_LOG` | Append the run's text messages to this JSONL file (see below). |
-| | `E2EBOT_LABEL` | Name of this run on the runs page (default: folder name plus git branch, e.g. `shop · feature-x`). |
+| | `E2EBOT_LABEL` | Name of this run on the local runs page (default: folder name plus git branch, e.g. `shop · feature-x`). |
 | | `E2EBOT_STATE_DIR` | Where runs register themselves (default `~/.e2ebot`, in `runs/`). |
 | | `E2EBOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
 
@@ -71,16 +71,23 @@ The file is made private (mode 0600); if it cannot be (a file owned by another u
 file), nothing is written and a warning is printed. On Windows the mode bits do not set an ACL: the file gets its
 folder's permissions, so point it at a private folder. Lines are dropped, with a warning, if the disk falls far behind.
 
-### Watching many runs at once (`npx e2ebot runs`)
+### Watching many runs at once (`npx e2ebot watch`)
 
 Several sessions, or several Playwright workers, can each run their own live server. Every run writes a small record
-to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. `npx e2ebot runs` starts a small index
+to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. `npx e2ebot watch` starts a small index
 server on `ws://127.0.0.1:3223/runs` (if none runs yet; `--port <n>` picks another port) and opens
-**https://e2ebot.ai/runs** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
+**https://e2ebot.ai/local** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
 lists the runs and connects to each one directly: frames never pass through the index. Run it again to focus the open
 tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints the link. The index stops by itself
 after 10 minutes with no runs and no viewers. It applies the same `Origin` and `Host` checks as a live server, and a
-viewer only sees runs that list its origin. The port must be fixed (1-65535). `runs` exits 1 when the index on that port uses another state dir or does not allow the first origin. A viewer that stops answering pings, or falls far behind, is dropped.
+viewer only sees runs that list its origin. The port must be fixed (1-65535). `watch` exits 1 when the index on that port uses another state dir or does not allow the first origin. A viewer that stops answering pings, or falls far behind, is dropped.
+
+The single-run page (`https://e2ebot.ai/?port=<n>`) also asks the index on port 3223 (`&index=<n>` for another port)
+which runs exist. When it lists a run other than the one shown, a banner says that tests are running on this computer
+and links to `/local`. That page is not counted as a viewer: it does not keep an idle index alive.
+
+Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`. `runs` still works (it prints a notice), and
+`https://e2ebot.ai/runs` redirects to `/local`.
 
 A run captures frames only while a dashboard watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.
@@ -132,7 +139,7 @@ use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 - The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
 - Off when `CI` is set, unless `E2EBOT=1`. `E2EBOT=0` turns it off everywhere.
-- Every parallel worker streams. Worker 0 uses the configured port (or 8787, falling back to a free one); the other workers use free ports. `npx e2ebot runs` shows them all; each is labelled `<label> · w<N>`. Only worker 0 opens the dashboard.
+- Every parallel worker streams. Worker 0 uses the configured port (or 8787, falling back to a free one); the other workers use free ports. `npx e2ebot watch` shows them all; each is labelled `<label> · w<N>`. Only worker 0 opens the dashboard.
 - With `E2EBOT_LOG` / `logFile`, worker 0 keeps the file name; worker N writes `<name>.w<N><ext>` (`run.jsonl` becomes `run.w2.jsonl`).
 - `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs.
 
@@ -199,7 +206,7 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
 ## AI agents
 
 `AGENTS.md` (also in the npm package, at `node_modules/e2ebot/AGENTS.md`) tells coding agents how to drive the CLI:
-`--no-open`, running many runs side by side (`E2EBOT_LABEL`, `npx e2ebot runs`), blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
+`--no-open`, running many runs side by side (`E2EBOT_LABEL`, `npx e2ebot watch`), blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
 
 ## License
 
