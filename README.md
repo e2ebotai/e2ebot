@@ -86,8 +86,7 @@ The single-run page (`https://e2ebot.ai/?port=<n>`) also asks the index on port 
 which runs exist. When it lists a run other than the one shown, a banner says that tests are running on this computer
 and links to `/local`. That page is not counted as a viewer: it does not keep an idle index alive.
 
-Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`. `runs` still works (it prints a notice) and opens
-`/local`; the `/runs` page is gone.
+Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`; both are gone.
 
 A run captures frames only while a dashboard watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.

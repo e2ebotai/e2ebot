@@ -1810,7 +1810,7 @@ test('CLI watch: starts the index detached, a second call reuses it, a foreign s
     r = await run(free); assert.equal(r.code, 0, r.out); assert.match(r.out, new RegExp(`runs index on ws://127.0.0.1:${free}/runs`)); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/local\\?port=${free}\\n`));
     assert.equal((await status(free)).app, 'e2ebot-runs');
     r = await run(free); assert.equal(r.code, 0, r.out); assert.doesNotMatch(r.out, /runs index started/, 'the index is reused');
-    r = await run(free, 'runs'); assert.equal(r.code, 0, r.out); assert.match(r.out, /"runs" is now "watch"/); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/local\\?port=${free}\\n`), 'the old name still works');
+    r = await run(free, 'runs'); assert.equal(r.code, 2, r.out); assert.match(r.out, /unknown command "runs"/, 'the old name is gone');
   } finally {
     await new Promise(r => hold.close(r));
     killIndex();

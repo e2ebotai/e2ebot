@@ -82,10 +82,8 @@ function parse(argv) {
 const o = parse(process.argv.slice(2));
 if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
-const [arg0, ...pos] = o.positionals;
-if (!arg0) { console.log(HELP); process.exit(2); }
-if (arg0 === 'runs') console.error('e2ebot: "runs" is now "watch"');
-const cmd = arg0 === 'runs' ? 'watch' : arg0; // the old name still works
+const [cmd, ...pos] = o.positionals;
+if (!cmd) { console.log(HELP); process.exit(2); }
 if (!['demo', 'open', 'run', 'watch', '__runs-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
