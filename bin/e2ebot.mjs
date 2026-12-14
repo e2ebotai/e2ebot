@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// e2ebot CLI: watch headless Chromium tabs live at https://e2e.bot.
+// e2ebot CLI: watch headless Chromium tabs live at https://e2ebot.ai.
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -18,7 +18,7 @@ Usage:
   npx e2ebot run [options] <script.mjs> [script args...]
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
-  npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page (https://e2e.bot/runs).
+  npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page (https://e2ebot.ai/runs).
         Starts a small index server (default port 8786) when none is running; it stops by itself when idle.
 
 Options:
@@ -40,12 +40,12 @@ Options:
   -v, --version
   -h, --help
 
-Other env: E2EBOT_ORIGINS (dashboard origins, default https://e2e.bot), E2EBOT_LOG (JSONL log file),
+Other env: E2EBOT_ORIGINS (dashboard origins, default https://e2ebot.ai), E2EBOT_LOG (JSONL log file),
 E2EBOT_LABEL (name of this run on the runs page, default: folder and git branch),
 E2EBOT_STATE_DIR (run registry folder, default ~/.e2ebot),
 E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
 
-Dashboard: https://e2e.bot (Chrome asks to let it reach apps on this device: allow it).`;
+Dashboard: https://e2ebot.ai (Chrome asks to let it reach apps on this device: allow it).`;
 
 function fail(msg) { console.error('e2ebot: ' + msg + '\nRun "npx e2ebot --help" for usage.'); process.exit(2); }
 

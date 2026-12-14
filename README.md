@@ -4,14 +4,16 @@ Watch headless Playwright/Chromium tabs live in your browser.
 
 Your tests keep running headless. e2ebot streams each tab (screencast frames, plus a short event log of clicks,
 inputs, navigations, console messages and requests) to a WebSocket on `127.0.0.1`. The dashboard at
-**https://e2e.bot** shows every window (browser context) as a card with a strip of its tabs. Nothing leaves your machine: the dashboard is a static page, and your
+**https://e2ebot.ai** shows every window (browser context) as a card with a strip of its tabs. Nothing leaves your machine: the dashboard is a static page, and your
 browser connects straight to the local runner.
 
 ```bash
 npx e2ebot demo
 ```
 
-The first time, Chrome asks whether **e2e.bot** may reach apps on this device (Local Network Access). Allow it.
+The first time, Chrome asks whether **e2ebot.ai** may reach apps on this device (Local Network Access). Allow it.
+
+The dashboard moved from https://e2e.bot to https://e2ebot.ai in 0.5.0. Older versions do not work with it: update.
 
 ## Install
 
@@ -55,7 +57,7 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | `--interactive` | `E2EBOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). On by default for `demo`; `--no-interactive` or `E2EBOT_INTERACTIVE=0` (also `false`, `no`, `off`) turns it off. `open` and `run` stay opt-in. |
 | `--profile <dir>` | `E2EBOT_PROFILE` | Headless persistent Chromium profile in this folder (created if missing): cookies and logins stay on disk between runs, and its first blank tab is the first page. It keeps logins on disk: use a dedicated folder, never your everyday Chrome profile. A profile another browser holds is refused (exit 1). CLI and `launchPersistentChromium(dir)` only, not the Playwright Test fixtures. |
-| | `E2EBOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2e.bot`). |
+| | `E2EBOT_ORIGINS` | Dashboard origins allowed to connect (default `https://e2ebot.ai`). |
 | | `E2EBOT_LOG` | Append the run's text messages to this JSONL file (see below). |
 | | `E2EBOT_LABEL` | Name of this run on the runs page (default: folder name plus git branch, e.g. `shop · feature-x`). |
 | | `E2EBOT_STATE_DIR` | Where runs register themselves (default `~/.e2ebot`, in `runs/`). |
@@ -74,7 +76,7 @@ folder's permissions, so point it at a private folder. Lines are dropped, with a
 Several sessions, or several Playwright workers, can each run their own live server. Every run writes a small record
 to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. `npx e2ebot runs` starts a small index
 server on `ws://127.0.0.1:8786/runs` (if none runs yet; `--port <n>` picks another port) and opens
-**https://e2e.bot/runs** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
+**https://e2ebot.ai/runs** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
 lists the runs and connects to each one directly: frames never pass through the index. Run it again to focus the open
 tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints the link. The index stops by itself
 after 10 minutes with no runs and no viewers. It applies the same `Origin` and `Host` checks as a live server, and a

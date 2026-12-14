@@ -18,7 +18,7 @@ export type BlockRule = string | RegExp | ((url: string) => boolean);
 export interface LiveServerOptions {
   /** Port on 127.0.0.1. Not given: 8787, or any free port when that is taken. An explicit port (0 = any free port) never falls back. */
   port?: number;
-  /** Origins allowed to connect (default https://e2e.bot). Comma-separated string or array. */
+  /** Origins allowed to connect (default https://e2ebot.ai). Comma-separated string or array. */
   origins?: string | string[];
   /** Dashboard page to open (default: the first allowed origin). Must be on an allowed origin. */
   dashboardUrl?: string;
@@ -123,7 +123,7 @@ export interface LiveView {
 }
 
 export const DEFAULT_PORT: 8787;
-export const DEFAULT_ORIGIN: 'https://e2e.bot';
+export const DEFAULT_ORIGIN: 'https://e2ebot.ai';
 export function liveView(context: BrowserContextLike | null, opts?: LiveViewOptions): Promise<LiveView>;
 export function createLive(opts?: LiveServerOptions): LiveServer;
 export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promise<Attachment>;

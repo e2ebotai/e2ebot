@@ -167,7 +167,7 @@ export function defaultLabel(cwd = process.cwd()) {
  * viewer's Origin), on connect and whenever that list changes. GET /status answers for health checks.
  */
 export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, pollMs = 1000, pingMs = 10000, onIdle } = {}) {
-  const allowedSet = new Set((Array.isArray(origins) ? origins : String(origins || withLegacyEnv().E2EBOT_ORIGINS || 'https://e2e.bot').split(',')).map(s => s.trim()).filter(Boolean).map(s => new URL(s).origin));
+  const allowedSet = new Set((Array.isArray(origins) ? origins : String(origins || withLegacyEnv().E2EBOT_ORIGINS || 'https://e2ebot.ai').split(',')).map(s => s.trim()).filter(Boolean).map(s => new URL(s).origin));
   let boundPort = null, closed = false, runs = [], emptySince = Date.now(), timer = null;
   const clients = new Set();
   const hostOk = req => boundPort !== null && req.headers.host === `127.0.0.1:${boundPort}`;

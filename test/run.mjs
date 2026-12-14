@@ -16,7 +16,7 @@ process.env.E2EBOT_OPEN = '0';
 const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-state-')); process.env.E2EBOT_STATE_DIR = STATE; // never the real ~/.e2ebot
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
-const ORIGIN = 'https://e2e.bot';
+const ORIGIN = 'https://e2ebot.ai';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (fn, ms = 8000, what = 'condition') => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return; await sleep(50); } throw new Error('timeout: ' + what); };
 

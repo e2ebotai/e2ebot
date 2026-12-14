@@ -1,4 +1,4 @@
-// Local live server: the dashboard (https://e2e.bot by default) connects to ws://127.0.0.1:<port>/live and receives
+// Local live server: the dashboard (https://e2ebot.ai by default) connects to ws://127.0.0.1:<port>/live and receives
 // tab metadata/events as JSON text messages and JPEG frames as binary messages ([1][u16 tabId length][tabId][jpeg]).
 // Only browser pages served from an allowed origin may connect (Origin + Host checks defeat cross-site pages and
 // DNS rebinding). Any local process can still connect: do not stream what other local users must not see.
@@ -10,7 +10,7 @@ import { WebSocketServer } from 'ws';
 import { registerRun, defaultLabel, cleanLabel } from './runs.mjs';
 
 export const DEFAULT_PORT = 8787;
-export const DEFAULT_ORIGIN = 'https://e2e.bot';
+export const DEFAULT_ORIGIN = 'https://e2ebot.ai';
 const HIGH = 256 * 1024; // per-socket backlog above which frames are coalesced (latest frame per tab wins)
 const MAX_TEXT_BACKLOG = 4 * 1024 * 1024; // a viewer this far behind is dropped (it reconnects and gets a snapshot)
 const MAX_LOG_BACKLOG = 4 * 1024 * 1024; // JSONL lines are dropped (and counted) while the disk is this far behind

@@ -2,7 +2,7 @@
 
 ## Problem
 
-e2ebot streams headless Chromium tabs to https://e2e.bot, read-only. Many real sites stop a bot with a human check
+e2ebot streams headless Chromium tabs to https://e2ebot.ai, read-only. Many real sites stop a bot with a human check
 (checkbox CAPTCHA, slider, "press and hold"), a consent wall, an MFA prompt or a form only a person can fill. The
 person watching could not act: the WebSocket was send-only (`maxPayload: 1024`, messages ignored).
 
@@ -15,7 +15,7 @@ several people controlling at once, touch, HTML5 drag-and-drop, file pickers, cl
 ## Overview
 
 ```
- dashboard (e2e.bot, person's Chrome)            runner (node, 127.0.0.1:<port>)                 headless Chromium
+ dashboard (e2ebot.ai, person's Chrome)          runner (node, 127.0.0.1:<port>)                 headless Chromium
  ┌───────────────────────────────┐   WS /live   ┌──────────────────────────────────┐  Playwright      ┌─────────────┐
  │ card canvas ── pointer/wheel ─┼─ JSON text ─▶│ live-server: token, owner lease, │  page.mouse /    │             │
  │ hidden <textarea> ─ keys/text ┼─────────────▶│   shape check, per-tab queue     │─ page.keyboard ─▶│  page       │

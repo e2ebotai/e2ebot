@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Deploys site/ (the dashboard served at https://e2e.bot) to Cloudflare Pages.
+# Deploys site/ (the dashboard served at https://e2ebot.ai) to Cloudflare Pages.
 # Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (a token scoped to Pages edit only; never commit it). When unset,
 # they are read from .secrets/cloudflare-token and .secrets/cloudflare-account-id (gitignored, mode 600); the
-# environment wins. Optional: CF_PAGES_PROJECT (default e2e-bot), CF_PAGES_BRANCH (default main).
+# environment wins. Optional: CF_PAGES_PROJECT (default e2ebot), CF_PAGES_BRANCH (default main).
 # The site is staged in a temp directory with cache-busted asset URLs; the checkout is left untouched.
 set +x
 set -euo pipefail
@@ -39,4 +39,4 @@ for page in index.html runs.html; do
     exit 1
   fi
 done
-npx --yes "$WRANGLER" pages deploy "$out" --project-name "${CF_PAGES_PROJECT:-e2e-bot}" --branch "${CF_PAGES_BRANCH:-main}" --commit-dirty=true
+npx --yes "$WRANGLER" pages deploy "$out" --project-name "${CF_PAGES_PROJECT:-e2ebot}" --branch "${CF_PAGES_BRANCH:-main}" --commit-dirty=true
