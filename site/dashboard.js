@@ -49,7 +49,7 @@ const T = PT ? {
     deniedStep1: 'Clique no ícone {tune} à esquerda de <b>e2ebot.ai</b> na barra de endereço.',
     deniedStep2: 'Ligue <b>Apps on device</b>.',
     deniedStep3: 'Pronto: a página conecta sozinha. Se não conectar, <button type="button" class="link" id="reload">recarregue a página</button>.',
-    idleTitle: 'Nenhum bot rodando',
+    idleTitle: 'Nenhum bot rodando', startTitle: 'Inicie um bot',
     idleText: 'A permissão está OK, mas não há bot de testes rodando neste computador. Inicie uma execução no terminal:',
     idleWait: '<span class="dot"></span>Esperando o bot em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
     homeWait: '<span class="dot"></span>Esperando execuções no índice local em 127.0.0.1:<span class="port"></span>. Um aviso aparece aqui quando uma começar.',
@@ -513,7 +513,7 @@ let localRuns = null; // runList() of the last index message, null while the ind
 function showLocal() {
   const b = $('local'); if (!b) return;
   const all = localRuns ? [...localRuns.values()] : [];
-  b.hidden = !all.length;
+  b.hidden = !all.length; if (HOME) document.body.classList.toggle('has-runs', !!all.length); // home: "Start a bot" under the banner
   b.querySelector('.ln').textContent = T.localText(all.length); b.querySelector('.la').textContent = T.localLink;
   b.querySelector('.la').href = '/local' + (IDX_PORT === 3223 ? '' : '?port=' + IDX_PORT);
 }

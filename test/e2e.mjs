@@ -628,10 +628,10 @@ async function scenarioRuns() {
       hp.on('response', r => { if (r.status() >= 400) hnote(`http ${r.status()}: ${r.url()}`); }); hp.on('websocket', ws => sockets.push(ws.url()));
       await hp.goto(`${SITE_ORIGIN}/?index=${free}`);
       const view = () => hp.evaluate(() => { const b = document.getElementById('local'), vis = id => { const e = document.getElementById(id); return !!e && getComputedStyle(e).display !== 'none'; };
-        return { state: document.body.dataset.state, idle: vis('es-idle'), title: document.querySelector('#es-idle h2')?.textContent, banner: !b.hidden && b.offsetParent !== null, text: b.querySelector('.ln').textContent, href: b.querySelector('a').getAttribute('href'), tiles: document.querySelectorAll('.tile, canvas').length,
+        return { state: document.body.dataset.state, idle: vis('es-idle'), title: [...document.querySelectorAll('#es-idle h2')].filter(h => getComputedStyle(h).display !== 'none').map(h => h.textContent).join('|'), banner: !b.hidden && b.offsetParent !== null, text: b.querySelector('.ln').textContent, href: b.querySelector('a').getAttribute('href'), tiles: document.querySelectorAll('.tile, canvas').length,
           wait: [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|'), cmd: document.querySelector('#es-idle .run-cmd')?.textContent }; });
       const hv = await waitFor(async () => { const x = await view(); return x.state === 'idle' && x.banner && x; }, 10000) || await view();
-      check('i runs: bare `/` with a run listed: the start page (`npx e2ebot demo`) under the banner (1 run, link to /local)', hv.idle && hv.title === 'No bot running' && hv.cmd === 'npx e2ebot demo' && hv.text === 'Tests are running on this computer (1 run).' && hv.href === `/local?port=${free}`, JSON.stringify(hv));
+      check('i runs: bare `/` with a run listed: the start page ("Start a bot", `npx e2ebot demo`) under the banner (1 run, link to /local)', hv.idle && hv.title === 'Start a bot' && hv.cmd === 'npx e2ebot demo' && hv.text === 'Tests are running on this computer (1 run).' && hv.href === `/local?port=${free}`, JSON.stringify(hv));
       await sleep(1500);
       check('i runs: bare `/` streams nothing: no tile, only a peek socket to the index', (await view()).tiles === 0 && sockets.length > 0 && sockets.every(u => u === `ws://127.0.0.1:${free}/runs?peek=1`), JSON.stringify(sockets));
       check('i runs: bare `/` is not counted as an index viewer', (await getStatus(free))?.viewers === 1, JSON.stringify(await getStatus(free)));
@@ -642,8 +642,8 @@ async function scenarioRuns() {
     check('i runs: no run left -> state none', !!await waitFor(() => page.evaluate(() => document.body.dataset.state === 'none' && !document.querySelector('.run')), 8000), await page.evaluate(() => document.body.dataset.state));
     if (home) {
       const hv = await waitFor(() => home.page.evaluate(() => { const b = document.getElementById('local'), w = [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|');
-        return document.body.dataset.state === 'idle' && b.hidden && getComputedStyle(document.getElementById('es-idle')).display !== 'none' && { wait: w, cmd: document.querySelector('#es-idle .run-cmd').textContent }; }), 8000);
-      check('i runs: bare `/` with no run: "No bot running", `npx e2ebot demo`, waits on the index port, no banner', !!hv && hv.cmd === 'npx e2ebot demo' && hv.wait.includes(`127.0.0.1:${free}`) && hv.wait.includes('runs index'), JSON.stringify(hv));
+        return document.body.dataset.state === 'idle' && b.hidden && getComputedStyle(document.getElementById('es-idle')).display !== 'none' && { wait: w, cmd: document.querySelector('#es-idle .run-cmd').textContent, title: [...document.querySelectorAll('#es-idle h2')].filter(h => getComputedStyle(h).display !== 'none').map(h => h.textContent).join('|') }; }), 8000);
+      check('i runs: bare `/` with no run: "No bot running", `npx e2ebot demo`, waits on the index port, no banner', !!hv && hv.title === 'No bot running' && hv.cmd === 'npx e2ebot demo' && hv.wait.includes(`127.0.0.1:${free}`) && hv.wait.includes('runs index'), JSON.stringify(hv));
       d.issues.push(...home.issues); report('runs home', home.issues);
     }
     stopped.add(d.ctx); await d.ctx.close(); // a viewer keeps the index alive: close the page, then the index must go idle and exit

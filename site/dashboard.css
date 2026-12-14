@@ -6,7 +6,7 @@ h1{font-size:16px;margin:0;display:flex;align-items:center;gap:8px;color:#f2f2f2
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 #run,#count{color:#999;font-size:13px}
 .local-banner{flex:none;display:flex;gap:10px;align-items:center;padding:6px 14px;background:#14261a;border-bottom:1px solid #1f3d29;color:#cfe8d6;font-size:13px}
-.local-banner a{color:#4ade80;font-weight:600}body.home .not-home,body:not(.home) .home-only{display:none}.local-banner[hidden],body.has-ctl .local-banner{display:none}
+.local-banner a{color:#4ade80;font-weight:600}body.home .not-home,body:not(.home) .home-only{display:none}.runs-only,body.home.has-runs .no-runs{display:none}body.home.has-runs .runs-only{display:block}.local-banner[hidden],body.has-ctl .local-banner{display:none}
 main{flex:1;min-height:0;overflow:auto;position:relative;display:flex;flex-direction:column}
 
 /* Empty states: one per body[data-state]; the idle one only while no run is on screen. */
