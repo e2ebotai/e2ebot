@@ -27,7 +27,7 @@ fi
 }
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-cp site/index.html site/local.html site/dashboard.js site/dashboard.css site/_headers site/_redirects "$out/"
+cp site/index.html site/local.html site/dashboard.js site/dashboard.css site/_headers "$out/"
 for page in index.html local.html; do
   for f in dashboard.js dashboard.css; do
     v=$(shasum "site/$f" | cut -c1-8)

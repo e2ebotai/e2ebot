@@ -102,7 +102,7 @@ Commands:
 npm test                 # whole suite, headless; run it after every change
 npm run check            # eslint, tsc (.d.ts), jscpd, knip, shellcheck, shfmt; the pre-commit hook runs it
 npm run demo -- --no-open
-npm run site [-- <port>]  # serves site/ on http://127.0.0.1:8080 like Pages (/local, /runs redirect); runs need E2EBOT_ORIGINS=http://127.0.0.1:8080
+npm run site [-- <port>]  # serves site/ on http://127.0.0.1:8080 like Pages (/local); runs need E2EBOT_ORIGINS=http://127.0.0.1:8080
 npm run e2e             # headless end-to-end run of the CLI and the dashboard (test/e2e.mjs)
 npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
 ```
