@@ -16,6 +16,8 @@ The first time, Chrome asks whether **e2ebot.ai** may reach apps on this device 
 The dashboard moved from https://e2e.bot to https://e2ebot.ai in 0.5.0. Older versions do not work with it: update.
 Since 0.6.0 the bare https://e2ebot.ai/ never shows a run (it only says whether runs exist): the links of 0.5.0, which
 have no `?port=`, need an update too.
+Since 0.7.0 a run takes any free port unless `--port` is given (no fixed default port): use the `/local` page, or the
+port the run prints.
 
 ## Install
 
