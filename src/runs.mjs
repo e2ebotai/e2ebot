@@ -6,10 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { withLegacyEnv } from './legacy-env.mjs';
+import { probeStatus, spawnDetached, idleClock } from './single-instance.mjs';
 
 export const RUNS_PORT = 3223;
 const MAX_FILE = 4096;
@@ -174,13 +174,14 @@ export function defaultLabel(cwd = process.cwd()) {
  */
 export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, pollMs = 1000, pingMs = 10000, onIdle } = {}) {
   const allowedSet = new Set((Array.isArray(origins) ? origins : String(origins || withLegacyEnv().E2EBOT_ORIGINS || 'https://e2ebot.ai').split(',')).map(s => s.trim()).filter(Boolean).map(s => new URL(s).origin));
-  let boundPort = null, closed = false, runs = [], emptySince = Date.now(), timer = null;
+  let boundPort = null, closed = false, runs = [], timer = null;
+  const idle = idleClock(idleMs);
   const clients = new Set();
   const viewers = () => { let n = 0; for (const c of clients) if (!c.peek) n++; return n; };
   const hostOk = req => boundPort !== null && req.headers.host === `127.0.0.1:${boundPort}`;
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/status' && hostOk(req)) {
-      emptySince = Date.now(); // a health check counts as activity: a just-confirmed index does not exit right away
+      idle.touch(); // a health check counts as activity: a just-confirmed index does not exit right away
       return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ app: 'e2ebot-runs', version: VERSION, runs: runs.length, viewers: viewers(), stateHash: stateHash(), origins: [...allowedSet] }));
     }
     res.writeHead(404).end();
@@ -208,8 +209,7 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
   const tick = () => {
     runs = readRuns();
     for (const c of clients) push(c);
-    if (runs.length || viewers()) emptySince = Date.now();
-    else if (Date.now() - emptySince >= idleMs) { clearInterval(timer); clearInterval(hb); onIdle?.(); }
+    if (idle.expired(!!(runs.length || viewers()))) { clearInterval(timer); clearInterval(hb); onIdle?.(); }
   };
   return {
     server, wss,
@@ -217,7 +217,7 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
     listen() {
       return new Promise((res, rej) => {
         const onErr = e => { server.off('listening', onOk); rej(e.code === 'EADDRINUSE' ? Object.assign(new Error(`e2ebot: port ${port} is in use`), { code: e.code }) : e); };
-        const onOk = () => { server.off('error', onErr); boundPort = server.address().port; runs = readRuns(); emptySince = Date.now(); timer = setInterval(tick, pollMs); timer.unref?.(); hb = setInterval(beat, pingMs); hb.unref?.(); res(boundPort); };
+        const onOk = () => { server.off('error', onErr); boundPort = server.address().port; runs = readRuns(); idle.touch(); timer = setInterval(tick, pollMs); timer.unref?.(); hb = setInterval(beat, pingMs); hb.unref?.(); res(boundPort); };
         server.once('error', onErr).once('listening', onOk).listen(port, '127.0.0.1');
       });
     },
@@ -231,14 +231,7 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
 }
 
 /** GET /status of 127.0.0.1:<port>: { kind: 'index', ...status } (an e2ebot runs index), { kind: 'none' } (nothing listens) or { kind: 'other' }. */
-export const indexStatus = port => new Promise(res => {
-  const req = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, r => {
-    let b = ''; r.setEncoding('utf8'); r.on('data', d => { if (b.length < 4096) b += d; });
-    r.on('end', () => { try { const j = JSON.parse(b); res(r.statusCode === 200 && j?.app === 'e2ebot-runs' ? { kind: 'index', ...j } : { kind: 'other' }); } catch { res({ kind: 'other' }); } });
-  });
-  req.on('timeout', () => { req.destroy(); res({ kind: 'other' }); });
-  req.on('error', e => res({ kind: e.code === 'ECONNREFUSED' ? 'none' : 'other' }));
-});
+export const indexStatus = port => probeStatus(port, 'e2ebot-runs');
 
 /**
  * Makes sure a runs index listens on 127.0.0.1:<port>: when nothing does, starts one in the background (a detached
@@ -250,7 +243,7 @@ export async function ensureRunsIndex({ port = RUNS_PORT, origins, wait = false 
   let st = await indexStatus(port), pid;
   if (st.kind === 'none') {
     const env = { ...process.env, E2EBOT_ORIGINS: origins.join(',') };
-    try { const child = spawn(process.execPath, [BIN, '__runs-serve', String(port)], { detached: true, stdio: 'ignore', env }); child.on('error', () => {}); child.unref(); pid = child.pid; }
+    try { pid = spawnDetached(BIN, ['__runs-serve', String(port)], env); }
     catch (e) { return { ...st, problem: 'could not start it: ' + e.message }; }
     for (let t = Date.now(); wait && Date.now() - t < 5000 && st.kind !== 'index'; ) { await new Promise(r => setTimeout(r, 100)); st = await indexStatus(port); }
   }
