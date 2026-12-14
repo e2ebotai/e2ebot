@@ -10,8 +10,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import net from 'node:net';
-import { startHub, readHubInfo, HubBusyError } from '../src/hub.mjs';
-import { writePrivateJson } from '../src/state-files.mjs';
+import { startHub, readHubInfo, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
+import { lockName } from '../src/hub-lock.mjs';
+import { writePrivateJson, readPrivateJson, trustedDir } from '../src/state-files.mjs';
+import crypto from 'node:crypto';
 import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
@@ -1999,33 +2001,89 @@ test('hub: starts, writes a private ui.json, answers /status, close cleans up', 
   const r = await hubGet(hub.port, { url: '/status' });
   assert.equal(r.status, 200); assert.equal(JSON.parse(r.body).generation, hub.generation); assert.equal(JSON.parse(r.body).app, 'e2ebot-hub');
   assert.equal(r.headers['cache-control'], 'no-store');
-  assert.ok(!fs.existsSync(path.join(dir, 'hub.lock')), 'lock released');
   await hub.close();
   assert.ok(!fs.existsSync(f)); assert.equal(await hubListening(hub.port), false);
 }));
 
-test('hub: a second start on the same dir is refused (live ui.json and fresh lock)', () => hubWith(async (hub, dir) => {
-  await assert.rejects(startHub({ dir, port: 0 }), HubBusyError, 'live ui.json');
+test('hub: a second start on the same dir is refused; a stale ui.json is overwritten', () => hubWith(async (hub, dir) => {
+  await assert.rejects(startHub({ dir, port: 0 }), HubBusyError, 'live hub');
   await assert.rejects(startHub({ dir, port: hub.port }), HubBusyError);
-  fs.writeFileSync(path.join(dir, 'hub.lock'), JSON.stringify({ pid: process.pid, generation: 'x', ts: Date.now() }), { mode: 0o600 });
-  await assert.rejects(startHub({ dir, port: 0 }), HubBusyError, 'fresh lock of a live pid');
-  assert.ok(fs.existsSync(path.join(dir, 'hub.lock')), 'the other holder keeps its lock');
+  assert.equal(readHubInfo(dir).generation, hub.generation, 'the holder keeps its record');
+  await hub.close();
+  fs.writeFileSync(path.join(dir, 'ui.json'), JSON.stringify({ app: 'e2ebot-hub', pid: 99999999, port: 4000, key: 'a'.repeat(43), version: '1', proto: 1, generation: 'b'.repeat(32) }), { mode: 0o600 });
+  const h2 = await startHub({ dir, port: 0 });
+  try { assert.equal(readHubInfo(dir).generation, h2.generation); assert.equal(readHubInfo(dir).pid, process.pid); } finally { await h2.close(); }
 }));
 
-test('hub: a stale lock and a stale ui.json are replaced', async () => {
-  const dir = hubDir(); let hub;
+test('hub: lock names per platform', () => {
+  const sha = s => crypto.createHash('sha256').update(s).digest('hex').slice(0, 32);
+  assert.equal(lockName('darwin', '/d', 501), path.join('/d', 'hub.lock')); assert.equal(lockName('freebsd', '/d', 1), path.join('/d', 'hub.lock'));
+  assert.equal(lockName('linux', '/d', 1000), `\0e2ebot-hub-1000-${sha('/d')}`);
+  assert.equal(lockName('win32', 'C:\\d', 'bob'), `\\\\.\\pipe\\e2ebot-hub-${sha('bobC:\\d')}`);
+  assert.notEqual(lockName('linux', '/d', 1), lockName('linux', '/e', 1)); assert.notEqual(lockName('linux', '/d', 1), lockName('linux', '/d', 2));
+  assert.notEqual(lockName('win32', 'C:\\d', 'a'), lockName('win32', 'C:\\d', 'b'));
+  assert.equal(lockName('aix', '/d', 1), null);
+});
+
+// Hubs as child processes: the lock is held by the process and the kernel frees it.
+const hubChild = dir => {
+  const p = spawn(process.execPath, [path.join(ROOT, 'bin/e2ebot.mjs'), '__hub-serve', '--port', '0'], { env: { ...process.env, E2EBOT_STATE_DIR: dir }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const c = { p, err: '', exited: new Promise(r => p.on('exit', (code, sig) => r({ code, sig }))) };
+  p.stderr.on('data', d => { c.err += d; });
+  c.up = () => /hub on http/.test(c.err); c.busy = () => /already runs/.test(c.err);
+  return c;
+};
+const settled = c => until(() => c.up() || c.busy(), 10000, 'hub or busy line');
+const killAll = cs => Promise.all(cs.map(async c => { c.p.kill('SIGKILL'); await c.exited; }));
+
+test('hub: two processes started together: one holds the lock, the other exits 0 busy', async () => {
+  const dir = hubDir(); const cs = [hubChild(dir), hubChild(dir)];
   try {
-    const dead = spawn(process.execPath, ['-e', '']); await new Promise(r => dead.on('exit', r));
-    fs.writeFileSync(path.join(dir, 'hub.lock'), JSON.stringify({ pid: dead.pid, generation: 'x', ts: Date.now() }), { mode: 0o600 });
-    hub = await startHub({ dir, port: 0 }); assert.ok(readHubInfo(dir)); await hub.close();
-    fs.writeFileSync(path.join(dir, 'hub.lock'), JSON.stringify({ pid: process.pid, generation: 'x', ts: Date.now() - 60000 }), { mode: 0o600 });
-    hub = await startHub({ dir, port: 0 }); await hub.close();
-    fs.writeFileSync(path.join(dir, 'hub.lock'), 'not json', { mode: 0o600 });
-    hub = await startHub({ dir, port: 0 }); await hub.close();
-    fs.writeFileSync(path.join(dir, 'ui.json'), JSON.stringify({ app: 'e2ebot-hub', pid: dead.pid, port: 4000, key: 'a'.repeat(43), version: '1', proto: 1, generation: 'b'.repeat(32) }), { mode: 0o600 });
-    hub = await startHub({ dir, port: 0 });
-    assert.equal(readHubInfo(dir).pid, process.pid); assert.equal(readHubInfo(dir).generation, hub.generation);
-  } finally { await hub?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+    await Promise.all(cs.map(settled));
+    const up = cs.filter(c => c.up()), busy = cs.filter(c => c.busy());
+    assert.equal(up.length, 1); assert.equal(busy.length, 1);
+    assert.deepEqual(await busy[0].exited, { code: 0, sig: null });
+    assert.equal(readHubInfo(dir).pid, up[0].p.pid, 'ui.json is the holder\'s');
+    assert.equal(up[0].p.exitCode, null, 'the holder keeps running');
+  } finally { await killAll(cs); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: after SIGKILL of the holder a new hub starts at once', async () => {
+  const dir = hubDir(); const a = hubChild(dir); let b;
+  try {
+    await settled(a); assert.ok(a.up());
+    a.p.kill('SIGKILL'); await a.exited;
+    assert.ok(readHubInfo(dir), 'the dead hub left its ui.json'); // stale, overwritten below
+    const t = Date.now(); b = hubChild(dir); await settled(b);
+    assert.ok(b.up(), b.err); assert.ok(Date.now() - t < 5000, 'no wait');
+    assert.equal(readHubInfo(dir).pid, b.p.pid);
+  } finally { await killAll([a, ...(b ? [b] : [])]); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: a hub stopped while another starts: the second ends up the only one with its record', async () => {
+  const dir = hubDir(); const a = hubChild(dir); const all = [a];
+  try {
+    await settled(a); assert.ok(a.up());
+    a.p.kill('SIGTERM');
+    let b; // retried while a still holds the lock (busy exits 0)
+    for (let i = 0; i < 100; i++) { b = hubChild(dir); all.push(b); await settled(b); if (b.up()) break; await b.exited; await sleep(20); }
+    assert.ok(b.up(), 'second hub started'); assert.deepEqual(await a.exited, { code: 0, sig: null });
+    const info = readHubInfo(dir); assert.equal(info.pid, b.p.pid);
+    const st = JSON.parse((await hubGet(info.port, { url: '/status' })).body);
+    assert.equal(st.generation, info.generation);
+    assert.equal(all.filter(c => c.p.exitCode === null && c.p.signalCode === null).length, 1, 'one hub left');
+  } finally { await killAll(all); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: a start under umask 0777 still writes a readable 0600 ui.json', { skip: process.platform === 'win32' }, async () => {
+  const dir = hubDir(); const um = process.umask(0o777); let hub;
+  try { hub = await startHub({ dir, port: 0 }); process.umask(um); assert.equal(mode(path.join(dir, 'ui.json')), 0o600); assert.equal(readHubInfo(dir).pid, process.pid); }
+  finally { process.umask(um); await hub?.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: constants', async () => {
+  assert.equal(HUB_PORT, 3223); assert.equal(HUB_PROTO, 1);
+  await hubWith(async hub => assert.equal(JSON.parse((await hubGet(hub.port, { url: '/status' })).body).proto, HUB_PROTO));
 });
 
 test('hub: a held preferred port falls back to a free one', async () => {
@@ -2050,6 +2108,49 @@ test('hub: HTTP checks (Host, Origin, Fetch Metadata, methods, static map, heade
   assert.equal((await hubGet(p, { url: '/dashboard.js?v=1' })).status, 200);
   assert.match((await hubGet(p, { url: '/dashboard.css' })).headers['content-type'], /^text\/css/);
   assert.ok((await hubGet(p, { url: '/nope' })).headers['content-security-policy'], 'errors carry the headers');
+  const sec = h => Object.fromEntries(SEC.map(k => [k, h[k.toLowerCase()]]));
+  const want = sec(r.headers);
+  for (const [k, v] of Object.entries(want)) assert.ok(v, k);
+  for (const [name, x] of [['404', await hubGet(p, { url: '/nope' })], ['405', await hubGet(p, { method: 'POST' })], ['421', await hubGet(p, { host: 'evil.test' })], ['status', await hubGet(p, { url: '/status' })]]) assert.deepEqual(sec(x.headers), want, name);
+  assert.equal((await hubGet(p, { host: 'evil.test' })).body, ''); assert.equal((await hubGet(p, { method: 'HEAD' })).body, '');
+  assert.equal((await hubGet(p, { method: 'HEAD' })).status, 200);
+}));
+
+const SEC = ['Content-Security-Policy', 'X-Content-Type-Options', 'Referrer-Policy', 'Cache-Control', 'Cross-Origin-Resource-Policy', 'Cross-Origin-Opener-Policy'];
+// Raw TCP: sends `text`, returns everything the hub writes until it closes the socket (or `ms` pass).
+const rawHttp = (port, text, ms = 3000) => new Promise(res => {
+  const s = net.connect(port, '127.0.0.1'); let out = ''; const t0 = Date.now();
+  const done = () => { clearTimeout(t); s.destroy(); res({ out, ms: Date.now() - t0, closed }); }; let closed = false;
+  const t = setTimeout(done, ms);
+  s.on('connect', () => s.write(text)); s.on('data', d => { out += d; }); s.on('error', () => {});
+  s.on('close', () => { closed = true; done(); });
+});
+const rawStatus = r => Number(/^HTTP\/1\.1 (\d+)/.exec(r.out)?.[1]);
+
+test('hub: raw HTTP edges answer with the security headers', () => hubWith(async hub => {
+  const p = hub.port, host = `Host: 127.0.0.1:${p}\r\n`;
+  const cases = [
+    ['no Host', `GET / HTTP/1.1\r\n\r\n`, 421],
+    ['two Host', `GET / HTTP/1.1\r\n${host}${host}\r\n`, 421],
+    ['60 headers', `GET / HTTP/1.1\r\n${host}${Array.from({ length: 60 }, (_, i) => `X-${i}: 1\r\n`).join('')}\r\n`, 431],
+    ['Expect', `POST / HTTP/1.1\r\n${host}Expect: 100-continue\r\nContent-Length: 1\r\n\r\n`, 417],
+    ['CONNECT', `CONNECT 127.0.0.1:80 HTTP/1.1\r\n${host}\r\n`, 405],
+    ['garbage', `\x01\x02 not http\r\n\r\n`, 400],
+    ['two Origin', `GET / HTTP/1.1\r\n${host}Origin: http://127.0.0.1:${p}\r\nOrigin: http://127.0.0.1:${p}\r\n\r\n`, 403],
+    ['two Sec-Fetch-Site', `GET / HTTP/1.1\r\n${host}Sec-Fetch-Site: none\r\nSec-Fetch-Site: none\r\n\r\n`, 403],
+  ];
+  for (const [name, text, code] of cases) {
+    const r = await rawHttp(p, text); assert.equal(rawStatus(r), code, name + ': ' + r.out.slice(0, 80));
+    assert.doesNotMatch(r.out, /HTTP\/1\.1 100/, name);
+    assert.match(r.out, /Content-Security-Policy: default-src 'none'/i, name); assert.match(r.out, /X-Content-Type-Options: nosniff/i, name);
+  }
+  const r = await rawHttp(p, `GET / HTTP/1.1\r\n${host}\r\n`, 1000); assert.equal(rawStatus(r), 200, 'control request');
+}));
+
+test('hub: an incomplete request is closed within about 6 s', async () => hubWith(async hub => {
+  const r = await rawHttp(hub.port, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\n`, 9000);
+  assert.ok(r.closed, 'closed by the hub'); assert.ok(r.ms < 7000, `closed after ${r.ms} ms`);
+  if (r.out) assert.match(r.out, /Content-Security-Policy/i);
 }));
 
 test('hub: fails closed on an unsafe state dir and a bad ui.json', async () => {
@@ -2057,7 +2158,6 @@ test('hub: fails closed on an unsafe state dir and a bad ui.json', async () => {
   try {
     const real = path.join(base, 'real'); fs.mkdirSync(real, { mode: 0o700 });
     const link = path.join(base, 'link'); fs.symlinkSync(real, link);
-    await assert.rejects(startHub({ dir: link, port: 0 }), /symlink/);
     const good = { app: 'e2ebot-hub', pid: process.pid, port: 4000, key: 'a'.repeat(43), version: '1.0.0', proto: 1, generation: 'b'.repeat(32) };
     const put = (v, mode = 0o600) => { const f = path.join(real, 'ui.json'); fs.rmSync(f, { force: true }); fs.writeFileSync(f, typeof v === 'string' ? v : JSON.stringify(v), { mode }); fs.chmodSync(f, mode); };
     put(good); assert.ok(readHubInfo(real), 'baseline valid');
@@ -2073,6 +2173,59 @@ test('hub: fails closed on an unsafe state dir and a bad ui.json', async () => {
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
+test('hub: state dir trust: aliases resolve once, unsafe dirs are refused and never chmodded', { skip: process.platform === 'win32' }, async () => {
+  const base = hubDir();
+  try {
+    const real = fs.realpathSync(base) + '/real'; fs.mkdirSync(real, { mode: 0o700 });
+    const link = path.join(base, 'link'); fs.symlinkSync(real, link);
+    const aliasDir = path.join(base, 'aliasdir'); fs.symlinkSync(base, aliasDir);
+    for (const d of [real, real + '/', link, link + '/', path.join(aliasDir, 'real'), path.join(base, 'real', '..', 'real')]) assert.equal(trustedDir(d), real, d);
+    const h = await startHub({ dir: link + '/', port: 0 });
+    try { assert.equal(readHubInfo(link).pid, process.pid); assert.ok(fs.existsSync(path.join(real, 'ui.json'))); } finally { await h.close(); }
+    const open = path.join(base, 'open'); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+    await assert.rejects(startHub({ dir: open, port: 0 }), /writable by group or others/); assert.equal(mode(open), 0o777, 'not chmodded');
+    assert.equal(readHubInfo(open), null);
+    const kid = path.join(open, 'kid'); fs.mkdirSync(kid, { mode: 0o700 });
+    await assert.rejects(startHub({ dir: kid, port: 0 }), /writable by group or others/, 'unsafe ancestor');
+    fs.chmodSync(open, 0o1777); await assert.rejects(startHub({ dir: open, port: 0 }), /writable/, 'the last dir may not be group/other writable even with sticky');
+    assert.doesNotThrow(() => trustedDir(kid), 'sticky ancestor passes'); // 0700 kid in a sticky 1777 parent
+    fs.chmodSync(open, 0o755); assert.equal(trustedDir(open), fs.realpathSync(open), '0755 passes'); assert.equal(mode(open), 0o755);
+    const made = path.join(base, 'a', 'b'); trustedDir(made, { create: true }); assert.equal(mode(made), 0o700, 'created 0700');
+    assert.throws(() => trustedDir(path.join(base, 'missing')), /cannot be resolved/);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('registry: a 0755 state dir stays 0755 (only runs/ is chmodded)', { skip: process.platform === 'win32' }, () => withState(async dir => {
+  fs.chmodSync(dir, 0o755); registerRun(rec()); assert.equal(readRuns().length, 1);
+  assert.equal(mode(dir), 0o755); assert.equal(mode(path.join(dir, 'runs')), 0o700);
+}));
+
+test('registry: a valid 0644 record is read like a 0600 one', { skip: process.platform === 'win32' }, () => withState(async dir => {
+  registerRun(rec()); const d = path.join(dir, 'runs');
+  const r2 = { v: 1, runId: 'run-two', pid: process.pid, port: 2, label: '', origins: [], startedAt: 2 };
+  fs.writeFileSync(path.join(d, 'run-two.json'), JSON.stringify(r2), { mode: 0o644 }); fs.chmodSync(path.join(d, 'run-two.json'), 0o644);
+  assert.deepEqual(readRuns().map(r => r.runId).sort(), ['run-abc-123456', 'run-two']);
+}));
+
+test('readPrivateJson: a swap between lstat and open is refused, the control record is read', () => {
+  const base = hubDir();
+  try {
+    const f = path.join(base, 'x.json'), other = path.join(base, 'other.json');
+    const put = o => { fs.rmSync(f, { force: true }); fs.writeFileSync(f, JSON.stringify(o), { mode: 0o600 }); fs.chmodSync(f, 0o600); };
+    const swaps = {
+      symlink: () => { fs.writeFileSync(other, '{"a":2}', { mode: 0o600 }); fs.rmSync(f); fs.symlinkSync(other, f); },
+      fifo: () => { fs.rmSync(f); execFileSync('mkfifo', [f]); },
+      bigger: () => { fs.rmSync(f); fs.writeFileSync(f, JSON.stringify({ a: 'x'.repeat(100) }), { mode: 0o600 }); },
+    };
+    for (const [name, swap] of Object.entries(swaps)) {
+      put({ a: 1 }); assert.deepEqual(readPrivateJson(f, 50, { private: true }), { a: 1 }, name + ' control');
+      put({ a: 1 }); assert.equal(readPrivateJson(f, 50, { private: true, _afterLstat: swap }), null, name);
+    }
+    put({ a: 1 }); fs.chmodSync(f, 0o644);
+    assert.equal(readPrivateJson(f, 50, { private: true }), null, 'group/other readable, private'); assert.deepEqual(readPrivateJson(f, 50), { a: 1 }, 'not private');
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
 test('hub: close() keeps a ui.json of another generation', async () => {
   const dir = hubDir(); const hub = await startHub({ dir, port: 0 });
   try {
@@ -2083,10 +2236,13 @@ test('hub: close() keeps a ui.json of another generation', async () => {
 });
 
 test('hub: closes itself when idle; /status polls do not keep it alive', () => hubWith(async (hub, dir) => {
-  const poll = setInterval(() => hubGet(hub.port, { url: '/status' }).catch(() => {}), 50);
+  const t0 = performance.now(); let ok = 0;
+  const poll = setInterval(() => hubGet(hub.port, { url: '/status' }).then(r => { if (r.status === 200 && performance.now() - t0 < 500) ok++; }, () => {}), 50);
   try { await Promise.race([hub.closed, sleep(5000).then(() => { throw new Error('still running'); })]); } finally { clearInterval(poll); }
-  assert.ok(!fs.existsSync(path.join(dir, 'ui.json')));
-}, { idleMs: 200, checkMs: 50 }));
+  const took = performance.now() - t0;
+  assert.ok(ok >= 3, `${ok} successful polls before the deadline`); assert.ok(took >= 450 && took < 500 + 500, `closed after ${took} ms`);
+  assert.ok(!fs.existsSync(path.join(dir, 'ui.json'))); assert.equal(await hubListening(hub.port), false);
+}, { idleMs: 500, checkMs: 50 }));
 
 test('hub: port validation', async () => {
   const dir = hubDir();

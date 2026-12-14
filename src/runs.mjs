@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { withLegacyEnv } from './legacy-env.mjs';
-import { stateDir, alive, ours, ensurePrivateDir, readPrivateJson } from './state-files.mjs';
+import { stateDir, alive, ours, readPrivateJson } from './state-files.mjs';
 import { probeStatus, spawnDetached, idleClock } from './single-instance.mjs';
 
 export const RUNS_PORT = 3223;
@@ -29,8 +29,19 @@ export const cleanLabel = s => String(s ?? '').replace(/[\p{Cc}\u2028\u2029]/gu,
 // The runs directory, created private, or null (fail closed) with one warning when it cannot be trusted.
 let warnedDir = false;
 function ensureDir() {
-  try { ensurePrivateDir(stateDir()); ensurePrivateDir(runsDir()); return runsDir(); }
-  catch (e) { if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + e.message); } return null; }
+  const dir = runsDir();
+  try {
+    fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+    for (const d of [stateDir(), dir]) {
+      if (d === dir) { try { fs.mkdirSync(d, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; } }
+      const st = fs.lstatSync(d);
+      if (st.isSymbolicLink()) throw new Error(`${d} is a symlink`);
+      if (!st.isDirectory()) throw new Error(`${d} is not a directory`);
+      if (!ours(st)) throw new Error(`${d} is owned by another user`);
+    }
+    fs.chmodSync(dir, 0o700); // only runs/, never the state dir the user chose
+    return dir;
+  } catch (e) { warnOnce(e.message); return null; }
 }
 
 export const stateHash = () => crypto.createHash('sha256').update(path.resolve(stateDir())).digest('hex').slice(0, 12);

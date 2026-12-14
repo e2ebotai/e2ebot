@@ -21,14 +21,14 @@ export function spawnDetached(script, args, env) {
   return child.pid;
 }
 
-/** Idle clock: `touch()` marks activity; `expired(active)` touches when `active`, else tells whether `idleMs` passed since the last touch. */
+/** Idle clock: monotonic; `touch()` marks activity; `expired(active)` touches when `active`, else tells whether `idleMs` passed since the last touch. */
 export function idleClock(idleMs) {
-  let since = Date.now();
+  let since = performance.now();
   return {
-    touch() { since = Date.now(); },
+    touch() { since = performance.now(); },
     expired(active) {
-      if (active) { since = Date.now(); return false; }
-      return Date.now() - since >= idleMs;
+      if (active) { since = performance.now(); return false; }
+      return performance.now() - since >= idleMs;
     },
   };
 }
