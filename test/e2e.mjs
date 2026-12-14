@@ -86,13 +86,13 @@ const BIN = ['bin/e2ebot.mjs', 'bin/e2e.bot.mjs'].find(f => fs.existsSync(path.j
 const bothEnv = e => Object.fromEntries(Object.entries(e).flatMap(([k, v]) => [[k, v], [k.replace(/^E2EBOT/, 'E2E_BOT'), v]]));
 function cli(args, { env = {}, label } = {}) {
   const proc = spawn('node', [path.join(REPO, BIN), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, E2EBOT_INDEX_PORT: '0', ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
   h.closed = new Promise(r => proc.on('close', (code, sig) => r(h.exit || { code, sig }))); // 'close': stdout and stderr are fully drained
-  const got = d => { h.out += d; addSecrets(h.out); for (const m of h.out.matchAll(/runs index started \(pid (\d+)\)/g)) indexPids.add(+m[1]); }; proc.stdout.on('data', got); proc.stderr.on('data', got); // got also records the detached index pid as it prints (only pids our own CLI printed)
+  const got = d => { h.out += d; addSecrets(h.out); for (const m of h.out.matchAll(/runs index started (?:on port \d+ )?\(pid (\d+)\)/g)) indexPids.add(+m[1]); }; proc.stdout.on('data', got); proc.stderr.on('data', got); // got also records the detached index pid as it prints (only pids our own CLI printed)
   h.port = waitFor(() => { const m = h.out.match(/live view on ws:\/\/127\.0\.0.1:(\d+)\/live/); return m && +m[1]; }, 60000, 100);
   return h;
 }
@@ -550,7 +550,9 @@ const cmdOf = pid => { try { return execFileSync('ps', ['-o', 'command=', '-p', 
 const killIndexes = () => { for (const pid of [...indexPids]) { if (cmdOf(pid).includes('__runs-serve')) { try { process.kill(pid, 'SIGKILL'); } catch {} } else indexPids.delete(pid); } };
 const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, res => { let b = ''; res.on('data', d => b += d); res.on('end', () => { try { r(JSON.parse(b)); } catch { r(null); } }); }); q.on('error', () => r(null)); q.on('timeout', () => { q.destroy(); r(null); }); });
 async function scenarioRuns() {
-  const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
+  // home: the bare / never streams a run (it only says whether runs exist), the banner also counts the page's own run,
+  // and every run starts the runs index when none listens.
+  const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(SITE, 'index.html'), 'utf8').includes('es-running') } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
   console.log(`\n== i. runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
   if (!L) { console.log('n/a   i runs: this checkout has no local runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
@@ -565,10 +567,11 @@ async function scenarioRuns() {
   check(`i runs: second \`${L.cmd}\` finds the index, exits 0, spawns no other index`, x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
   let a, b, d; const allow = new Map(); // run port -> steps where its exact refusal is expected; set right before that run is stopped
   try {
-    a = cli(['open', '--port', '0', '--no-open', P('/home?auto')], { env: { ...env, E2EBOT_LABEL: 'alpha' } });
-    b = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { ...env, E2EBOT_LABEL: 'beta' } });
+    a = cli(['open', '--port', '0', '--no-open', P('/home?auto')], { env: { ...env, E2EBOT_INDEX_PORT: String(free), E2EBOT_LABEL: 'alpha' } });
+    b = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { ...env, E2EBOT_INDEX_PORT: String(free), E2EBOT_LABEL: 'beta' } });
     const [pa, pb] = [await a.port, await b.port];
     if (!check('i runs: both runs print their live port', !!pa && !!pb, `${pa} ${pb}`)) return [];
+    if (L.home) check('i runs: the runs reuse the running index (no second index)', !/runs index/.test(a.out + b.out) && listenerPid(free).join() === pids.join(), a.out.slice(-200) + b.out.slice(-200));
     const ids = () => fs.readdirSync(path.join(STATE_DIR, 'runs')).filter(f => /^run-.*\.json$/.test(f)).map(f => JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'runs', f), 'utf8')));
     const idOf = p => ids().find(r => r.port === p)?.runId;
     const [ida, idb] = [idOf(pa), idOf(pb)];
@@ -607,21 +610,60 @@ async function scenarioRuns() {
     check('i runs: single-run page `/` connected to alpha', d1.connected);
     check('i runs: single-run page draws a frame', !!await waitFor(async () => (await snap(d1.page)).some(painted), 15000));
     check('i runs: single-run page shows the run id', !!await waitFor(async () => (await d1.page.textContent('#run')).includes(ida), 5000), await d1.page.textContent('#run'));
-    if (L.banner) {
+    if (L.home) {
+      const solo = await waitFor(() => d1.page.evaluate(() => { const b = document.getElementById('local'); return b.querySelector('.ln').textContent === 'Tests are running on this computer (1 run).' && !b.hidden && b.offsetParent !== null; }), 8000);
+      check('i runs: the banner shows when the index lists only this page\'s run', !!solo, await d1.page.evaluate(() => document.getElementById('local').outerHTML.slice(0, 200)));
+    } else if (L.banner) {
       const solo = await waitFor(() => d1.page.evaluate(() => { const b = document.getElementById('local'); return b.querySelector('.ln').textContent.includes('(1 run)') && b.hidden; }), 8000);
       check('i runs: no banner when the index lists only this page\'s run', !!solo, await d1.page.evaluate(() => document.getElementById('local').outerHTML.slice(0, 200)));
     }
     stopped.add(d1.ctx); report('runs single', d1.issues); await d1.ctx.close(); d.issues.push(...d1.issues);
+    // The bare / (no ?port=): never streams a run; with a run listed it says so under the banner, with none it is the start page.
+    let home = null;
+    if (L.home) {
+      const hctx = await dashBrowser.newContext(), hp = await hctx.newPage(), hIssues = [], sockets = []; home = { ctx: hctx, page: hp, issues: hIssues };
+      const hnote = s => { if (!stopped.has(hctx)) hIssues.push('[home] ' + s); };
+      hp.on('console', m => { if (['error', 'warning'].includes(m.type())) hnote(`console.${m.type()}: ${m.text()}`); });
+      hp.on('pageerror', e => hnote('pageerror: ' + e.message)); hp.on('requestfailed', r => hnote(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
+      hp.on('response', r => { if (r.status() >= 400) hnote(`http ${r.status()}: ${r.url()}`); }); hp.on('websocket', ws => sockets.push(ws.url()));
+      await hp.goto(`${SITE_ORIGIN}/?index=${free}`);
+      const view = () => hp.evaluate(() => { const b = document.getElementById('local'), vis = id => { const e = document.getElementById(id); return !!e && getComputedStyle(e).display !== 'none'; };
+        return { state: document.body.dataset.state, running: vis('es-running'), idle: vis('es-idle'), title: document.querySelector('#es-running h2')?.textContent, banner: !b.hidden && b.offsetParent !== null, text: b.querySelector('.ln').textContent, href: b.querySelector('a').getAttribute('href'), tiles: document.querySelectorAll('.tile, canvas').length,
+          wait: [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|'), cmd: document.querySelector('#es-idle .run-cmd')?.textContent }; });
+      const hv = await waitFor(async () => { const x = await view(); return x.state === 'running' && x.banner && x; }, 10000) || await view();
+      check('i runs: bare `/` with a run listed: "Tests are running" under the banner (1 run, link to /local)', hv.running && !hv.idle && hv.title === 'Tests are running' && hv.text === 'Tests are running on this computer (1 run).' && hv.href === `/local?port=${free}`, JSON.stringify(hv));
+      await sleep(1500);
+      check('i runs: bare `/` streams nothing: no tile, only a peek socket to the index', (await view()).tiles === 0 && sockets.length > 0 && sockets.every(u => u === `ws://127.0.0.1:${free}/runs?peek=1`), JSON.stringify(sockets));
+      check('i runs: bare `/` is not counted as an index viewer', (await getStatus(free))?.viewers === 1, JSON.stringify(await getStatus(free)));
+    }
     d.step('runs after alpha stop');
     allow.set(pa, new Set(['runs after alpha stop'])); const exa = await stop(a);
     check('i runs: alpha SIGINT exits 130, no leftover process', exa?.code === 130 && !a.leftover.length, JSON.stringify(exa) + ' leftover=' + a.leftover);
     check('i runs: no run left -> state none', !!await waitFor(() => page.evaluate(() => document.body.dataset.state === 'none' && !document.querySelector('.run')), 8000), await page.evaluate(() => document.body.dataset.state));
+    if (home) {
+      const hv = await waitFor(() => home.page.evaluate(() => { const b = document.getElementById('local'), w = [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|');
+        return document.body.dataset.state === 'idle' && b.hidden && getComputedStyle(document.getElementById('es-idle')).display !== 'none' && { wait: w, cmd: document.querySelector('#es-idle .run-cmd').textContent }; }), 8000);
+      check('i runs: bare `/` with no run: "No bot running", `npx e2ebot demo`, waits on the index port, no banner', !!hv && hv.cmd === 'npx e2ebot demo' && hv.wait.includes(`127.0.0.1:${free}`) && hv.wait.includes('runs index'), JSON.stringify(hv));
+      d.issues.push(...home.issues); report('runs home', home.issues);
+    }
     stopped.add(d.ctx); await d.ctx.close(); // a viewer keeps the index alive: close the page, then the index must go idle and exit
-    // A `/` page left open (its banner peeks at the index) must not keep the index alive. Its failed peeks once the index is gone are expected: not collected.
-    const pctx = L.banner ? await dashBrowser.newContext() : null; if (pctx) await (await pctx.newPage()).goto(`${SITE_ORIGIN}/?port=${NO_INDEX}&index=${free}`);
+    // A `/` page left open (it peeks at the index) must not keep the index alive. Its failed peeks once the index is gone are expected: not collected.
+    let pctx = null;
+    if (home) { stopped.add(home.ctx); pctx = home.ctx; } else if (L.banner) { pctx = await dashBrowser.newContext(); await (await pctx.newPage()).goto(`${SITE_ORIGIN}/?port=${NO_INDEX}&index=${free}`); }
     const exited = await waitFor(() => listenerPid(free).length === 0, 40000, 500);
     check(`i runs: the index exits by itself when idle${pctx ? ' (a `/` page peeking at it stays open)' : ''}`, !!exited, 'pids ' + listenerPid(free));
     await pctx?.close();
+    if (L.home) { // a run with no index listening starts one in the background; it lists the run and exits by itself once idle
+      const free2 = await new Promise(r => { const x = http.createServer(); x.listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => r(p)); }); });
+      const g = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { E2EBOT_RUNS_IDLE_MS: '5000', E2EBOT_INDEX_PORT: String(free2), E2EBOT_LABEL: 'gamma' } });
+      const pg = await g.port;
+      check('i runs: a run starts the runs index when none listens', !!pg && new RegExp(`runs index started on port ${free2} \\(pid \\d+\\)`).test(g.out), g.out.slice(-300));
+      const sg = await waitFor(async () => { const x = await getStatus(free2); return x?.runs === 1 && x; }, 10000);
+      check('i runs: that index lists the run and allows the dashboard origin', !!sg && sg.origins?.includes(SITE_ORIGIN), JSON.stringify(sg));
+      const exg = await stop(g);
+      check('i runs: gamma SIGINT exits 130, no leftover process (the index is not its child)', exg?.code === 130 && !g.leftover.some(p => !indexPids.has(p)), JSON.stringify(exg) + ' leftover=' + g.leftover);
+      check('i runs: the auto-started index exits by itself when idle', !!await waitFor(() => listenerPid(free2).length === 0, 30000, 500), 'pids ' + listenerPid(free2));
+    }
     const left = execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => l.includes('__runs-serve') && l.includes(` ${free}`));
     check('i runs: no e2ebot index process left', left.length === 0, left.join('|'));
   } finally {

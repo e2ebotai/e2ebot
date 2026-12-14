@@ -1,16 +1,21 @@
 // e2ebot dashboard: connects to the local live server and shows one row per browser window, one live tile per tab.
-const RUNS = /^\/local(\.html)?\/?$/.test(location.pathname); // /local: every run of this machine, via the runs index (view only)
-const DEF_PORT = RUNS ? 3223 : 8787; // runs index / live server
+// Three pages: /local (every run of this machine, via the runs index, view only), /?port=<n> (one run, from its own live
+// server) and the bare / (home: never streams a run; it only tells, through the runs index, whether runs exist).
+const RUNS = /^\/local(\.html)?\/?$/.test(location.pathname);
 const qp = new URLSearchParams(location.search).get('port');
-const BAD_PORT = qp !== null && !(/^\d{1,5}$/.test(qp) && +qp >= 1 && +qp <= 65535); // shown as an error, never guessed
+const HOME = !RUNS && qp === null;
+const DEF_PORT = RUNS ? 3223 : 8787; // runs index / live server
+const okPort = v => /^\d{1,5}$/.test(v) && +v >= 1 && +v <= 65535;
+// Home and single-run page: the runs index to ask (?index=<n>, default 3223). Bad value: no banner (home: an error).
+const IDX_Q = new URLSearchParams(location.search).get('index');
+const IDX_PORT = RUNS ? null : IDX_Q === null ? 3223 : okPort(IDX_Q) ? +IDX_Q : null;
+const BAD_PORT = (qp !== null && !okPort(qp)) || (HOME && IDX_PORT === null); // shown as an error, never guessed
 const PORT = qp !== null && !BAD_PORT ? +qp : DEF_PORT;
-const URL_WS = `ws://127.0.0.1:${PORT}/${RUNS ? 'runs' : 'live'}`;
+// Home: a peek socket (not counted as a viewer of the index, see peekIndex).
+const URL_WS = RUNS ? `ws://127.0.0.1:${PORT}/runs` : HOME ? `ws://127.0.0.1:${IDX_PORT}/runs?peek=1` : `ws://127.0.0.1:${PORT}/live`;
 // Command shown in the "no bot running" state.
 const RUN_CMD = (RUNS ? 'npx e2ebot watch' : 'npx e2ebot demo') + (PORT === DEF_PORT ? '' : ' --port ' + PORT);
 const MAX_RUNS = 64;
-// Single-run page: the banner asks the runs index (?index=<n>, default 3223) which runs this computer has. Bad value: no banner.
-const IDX_Q = new URLSearchParams(location.search).get('index');
-const IDX_PORT = RUNS ? null : IDX_Q === null ? 3223 : /^\d{1,5}$/.test(IDX_Q) && +IDX_Q >= 1 && +IDX_Q <= 65535 ? +IDX_Q : null;
 const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, then goes away
 
 // Remote input (runner started with --interactive). The runner's control link carries a single-use claim in the
@@ -21,13 +26,15 @@ const store = { get: k => { try { return sessionStorage.getItem(k); } catch { re
 {
   const m = RUNS ? null : /^#control=([^&]+)$/.exec(location.hash);
   if (m) { try { store.set(KEY_CLAIM, decodeURIComponent(m[1])); } catch {} history.replaceState(null, '', location.pathname + location.search); }
+  // A control link without ?port= (e2ebot 0.5.0 and older, port 8787) goes to that run's page; the claim stays in this tab.
+  if (m && HOME) location.replace('/?port=8787');
 }
 const TOP = window.top === window; // framed by another page: never take control (clickjacking)
 
 const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
 const T = PT ? {
   badport: 'Porta inválida', ok: '✓ Conectado',
-  connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
+  connecting: 'Conectando ao bot', live: 'Bot conectado', running: 'Testes rodando', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
   take: 'Assumir controle', reload: 'Recarregar', tabsLabel: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada', noControl: 'Inicie a execução com --interactive para assumir o controle', viewOnly: 'Abra o dashboard próprio desta execução para assumir o controle', none: 'Nenhum teste rodando', run: 'execução', runs: 'execuções',
@@ -45,6 +52,9 @@ const T = PT ? {
     idleTitle: 'Nenhum bot rodando',
     idleText: 'A permissão está OK, mas não há bot de testes rodando neste computador. Inicie uma execução no terminal:',
     idleWait: '<span class="dot"></span>Esperando o bot em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
+    homeWait: '<span class="dot"></span>Esperando execuções no índice local em 127.0.0.1:<span class="port"></span>. Um aviso aparece aqui quando uma começar.',
+    runningTitle: 'Há testes rodando',
+    runningText: 'Abra a página de execuções locais para assisti-los.',
     unknownTitle: 'Sem conexão com o bot',
     unknownText: 'Este navegador não informa a permissão de rede local. Use o Chrome, ou confira se o bot está rodando:',
     rIdleTitle: 'Índice de execuções ausente',
@@ -57,7 +67,7 @@ const T = PT ? {
   },
 } : {
   badport: 'Invalid port', ok: '✓ Connected',
-  connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
+  connecting: 'Connecting to the bot', live: 'Bot connected', running: 'Tests running', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
   take: 'Take control', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control', viewOnly: "Open this run's own dashboard to take control", none: 'No test runs', run: 'run', runs: 'runs',
@@ -74,7 +84,8 @@ function translate() {
     document.querySelectorAll('[data-i18n]').forEach(el => { const h = T.html[el.dataset.i18n]; if (h) el.innerHTML = h.replace('{tune}', tune); });
   }
   document.querySelectorAll('.bw-page[data-ok]').forEach(el => { el.dataset.ok = T.ok; });
-  document.querySelectorAll('.port').forEach(el => { el.textContent = PORT; });
+  document.querySelectorAll('.port').forEach(el => { el.textContent = HOME ? IDX_PORT : PORT; });
+  document.body.classList.toggle('home', HOME);
   document.querySelectorAll('.copy').forEach(el => { el.textContent = T.copy; });
 }
 
@@ -481,6 +492,7 @@ function runList(m) {
 }
 function onRuns(m) {
   const list = runList(m); if (!list) return;
+  if (HOME) { localRuns = list; showLocal(); setState(list.size ? 'running' : 'idle'); return; } // never connects to the runs
   for (const [k, c] of [...conns]) if (!list.has(k)) removeConn(k, c);
   for (const [k, r] of list) {
     const label = r.label.slice(0, 200); let c = conns.get(k);
@@ -493,17 +505,17 @@ function removeConn(k, c) {
   c.closed = true; clearTimeout(c.timer); clearTimeout(c.hs); const s = c.ws; c.ws = null; if (s) s.close();
   reset(c); c.section.remove(); conns.delete(k); layout();
 }
-const dropRuns = () => { for (const [k, c] of [...conns]) removeConn(k, c); };
+const dropRuns = () => { for (const [k, c] of [...conns]) removeConn(k, c); if (HOME) { localRuns = null; showLocal(); } };
 
-// ---- single-run page: banner for the other runs of this computer --------------------------------------------------
+// ---- home and single-run page: banner for the runs of this computer ----------------------------------------------
 // A peek socket (?peek=1) to the runs index: the index lists the runs but does not count it as a viewer (it neither
-// keeps an idle index alive nor makes `npx e2ebot watch` think /local is open). The banner shows when the index lists a
-// run other than the one on this page; its link opens /local (with the index port when it is not the default).
+// keeps an idle index alive nor makes `npx e2ebot watch` think /local is open). The banner shows whenever the index
+// lists a run (the one on this page included); its link opens /local (with the index port when it is not the default).
 let localRuns = null; // runList() of the last index message, null while the index is not reachable
 function showLocal() {
   const b = $('local'); if (!b) return;
-  const all = localRuns ? [...localRuns.values()] : [], mine = hub?.runId;
-  b.hidden = !all.some(r => r.runId !== mine);
+  const all = localRuns ? [...localRuns.values()] : [];
+  b.hidden = !all.length;
   b.querySelector('.ln').textContent = T.localText(all.length); b.querySelector('.la').textContent = T.localLink;
   b.querySelector('.la').href = '/local' + (IDX_PORT === 3223 ? '' : '?port=' + IDX_PORT);
 }
@@ -535,7 +547,7 @@ async function queryLna() {
 // Grant: drop a socket that may still hang on the old decision and connect now. Revoke/reset: drop the live socket.
 function onPermChange(state) {
   const old = hub.ws; hub.ws = null; clearTimeout(hub.timer); hub.timer = null;
-  if (old) { old.onclose = null; old.close(); if (RUNS) dropRuns(); else endRun(hub); }
+  if (old) { old.onclose = null; old.close(); if (hub.kind === 'index') dropRuns(); else endRun(hub); }
   if (state === 'granted') { hub.delay = 250; setState('connecting'); connect(hub); }
   else { showDown(state); hub.timer = setTimeout(() => connect(hub), 2000); }
 }
@@ -559,7 +571,7 @@ $('reload').addEventListener('click', () => location.reload());
 if (BAD_PORT) setState('badport');
 else {
   setState('connecting');
-  if (RUNS) hub = mkConn('index', PORT, null, '', $('grid'));
+  if (RUNS || HOME) hub = mkConn('index', PORT, null, '', $('grid'));
   else { hub = mkConn('main', PORT, null, '', $('grid')); conns.set('main', hub); if (IDX_PORT) peekIndex(); }
   // Show the permission state right away (the first socket may hang while Chrome's prompt is open).
   lnaState().then(s => { if (s === 'prompt' || s === 'denied') showDown(s); });

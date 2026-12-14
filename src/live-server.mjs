@@ -207,10 +207,9 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     runId, label, stats, wss, server, origins: allowed,
     get port() { return boundPort ?? port; },
     get closed() { return closed; },
-    /** Dashboard URL for this server; adds ?port= when the port is not the default one. */
+    /** Dashboard URL for this server, always with ?port= (the bare / of the dashboard never streams a run). */
     get dashboardUrl() {
-      const p = boundPort ?? port; const u = new URL(dash.href);
-      if (p !== DEFAULT_PORT) u.searchParams.set('port', String(p)); else u.searchParams.delete('port'); // the bound port wins
+      const u = new URL(dash.href); u.searchParams.set('port', String(boundPort ?? port)); // the bound port wins
       return u.href;
     },
     viewers,

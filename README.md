@@ -52,7 +52,7 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
 | `--no-open` | `E2EBOT_OPEN=0` | Do not open the dashboard. Also off when `CI` is set. |
-| `--port <n>` | `E2EBOT_PORT` | Live server port. Not given: 8787, or any free port when 8787 is taken (the run prints its port). An explicit port never falls back (0 = any free port). The dashboard URL carries `?port=<n>` for any port but 8787. |
+| `--port <n>` | `E2EBOT_PORT` | Live server port. Not given: 8787, or any free port when 8787 is taken (the run prints its port). An explicit port never falls back (0 = any free port). The dashboard URL always carries `?port=<n>`. |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | `--interactive` | `E2EBOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). On by default for `demo`; `--no-interactive` or `E2EBOT_INTERACTIVE=0` (also `false`, `no`, `off`) turns it off. `open` and `run` stay opt-in. |
@@ -61,6 +61,7 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 | | `E2EBOT_LOG` | Append the run's text messages to this JSONL file (see below). |
 | | `E2EBOT_LABEL` | Name of this run on the local runs page (default: folder name plus git branch, e.g. `shop · feature-x`). |
 | | `E2EBOT_STATE_DIR` | Where runs register themselves (default `~/.e2ebot`, in `runs/`). |
+| | `E2EBOT_INDEX_PORT` | Port of the runs index that each run starts in the background when none listens (default 3223; `0` = never; `0` when `CI` is set). |
 | | `E2EBOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
 
 Command-line options win over `E2EBOT_*` variables; block rules from both are combined.
@@ -73,9 +74,12 @@ folder's permissions, so point it at a private folder. Lines are dropped, with a
 
 ### Watching many runs at once (`npx e2ebot watch`)
 
-Several sessions, or several Playwright workers, can each run their own live server. Every run writes a small record
-to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. `npx e2ebot watch` starts a small index
-server on `ws://127.0.0.1:3223/runs` (if none runs yet; `--port <n>` picks another port) and opens
+Several sessions, or several Playwright workers, can each run their own live server (8787, or a free port). Every run
+writes a small record to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. One small index
+server per computer lists them on `ws://127.0.0.1:3223/runs`: every run (`demo`, `open`, `run`, `liveView()`, the
+Playwright Test fixtures) starts it in the background when none listens there (not under `CI`; `E2EBOT_INDEX_PORT`
+picks another port, `0` turns it off). When another program holds the port, the run prints a warning and goes on,
+unlisted. `npx e2ebot watch` starts the same index if needed (`--port <n>` picks another port) and opens
 **https://e2ebot.ai/local** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
 lists the runs and connects to each one directly: frames never pass through the index. Run it again to focus the open
 tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints the link. The index stops by itself
@@ -83,8 +87,10 @@ after 10 minutes with no runs and no viewers. It applies the same `Origin` and `
 viewer only sees runs that list its origin. The port must be fixed (1-65535). `watch` exits 1 when the index on that port uses another state dir or does not allow the first origin. A viewer that stops answering pings, or falls far behind, is dropped.
 
 The single-run page (`https://e2ebot.ai/?port=<n>`) also asks the index on port 3223 (`&index=<n>` for another port)
-which runs exist. When it lists a run other than the one shown, a banner says that tests are running on this computer
-and links to `/local`. That page is not counted as a viewer: it does not keep an idle index alive.
+which runs exist. While it lists any run (the one shown included), a banner says that tests are running on this
+computer and links to `/local`. The bare `https://e2ebot.ai/` (no `?port=`) never streams a run: it asks the same index
+and says "Tests are running" under that banner, or shows how to start one. Neither page is counted as a viewer: they do
+not keep an idle index alive.
 
 Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`; both are gone.
 

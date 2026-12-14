@@ -30,8 +30,10 @@ npx e2ebot watch [--port <n>] [--no-open]            # one page (https://e2ebot.
 - The person watches all runs at `npx e2ebot watch` (opens `https://e2ebot.ai/local`, or the first origin of
   `E2EBOT_ORIGINS`) in Chrome **on the same machine** (the page connects to its own `127.0.0.1`). They must allow its
   access to local apps the first time. One run alone: `https://e2ebot.ai/?port=<port>`. A short `run` may end before
-  anyone connects. `watch` leaves a small index server running (stops by itself when idle): pass `--no-open` unless
-  asked. The single-run page shows a banner linking to `/local` when the index lists other runs.
+  anyone connects. Every run starts the runs index on 3223 in the background when none listens (not under `CI`;
+  `E2EBOT_INDEX_PORT` moves it, `0` turns it off); it stops by itself after 10 minutes idle. `watch` starts it too: pass
+  `--no-open` unless asked. The single-run page shows a banner linking to `/local` while the index lists any run; the
+  bare `https://e2ebot.ai/` never streams a run (it only says whether runs exist).
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
   (`/login` also matches `/login-help`; use `/login/` for the subtree only). While a tab's request for a blocked URL is pending, or the tab is

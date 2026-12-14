@@ -13,6 +13,7 @@ import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, state
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
+process.env.E2EBOT_INDEX_PORT = '0'; // runs never start a runs index on the real 3223 (the tests that want one set a free port)
 const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-state-')); process.env.E2EBOT_STATE_DIR = STATE; // never the real ~/.e2ebot
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
@@ -164,8 +165,11 @@ test('parsePort, parseOrigins, envOptions, splitList', () => {
   assert.throws(() => parseOrigins('ftp://a.test')); assert.throws(() => parseOrigins(''));
   assert.deepEqual(splitList(' a, ,b '), ['a', 'b']);
   const e = envOptions({ E2EBOT_PORT: '9000', E2EBOT_BLOCK: '/login,/mfa', E2EBOT_VALUES: '1', CI: 'true' });
-  assert.deepEqual(e, { port: 9000, block: ['/login', '/mfa'], values: true, open: false });
+  assert.deepEqual(e, { port: 9000, block: ['/login', '/mfa'], values: true, open: false, indexPort: 0 });
   assert.equal(envOptions({ CI: '1', E2EBOT_OPEN: '1' }).open, true);
+  assert.equal(envOptions({}).indexPort, undefined); assert.equal(envOptions({ CI: '1' }).indexPort, 0, 'CI: no background index');
+  assert.equal(envOptions({ CI: '1', E2EBOT_INDEX_PORT: '4000' }).indexPort, 4000); assert.equal(envOptions({ E2EBOT_INDEX_PORT: '0' }).indexPort, 0);
+  assert.throws(() => envOptions({ E2EBOT_INDEX_PORT: 'x' }), /invalid port/);
   assert.throws(() => envOptions({ E2EBOT_PORT: 'x' }));
   assert.equal(envOptions({ E2EBOT_PORT: '' }).port, undefined);
   assert.deepEqual(mergeOptions({ port: 0, block: ['/b'], values: undefined }, { E2EBOT_PORT: 'bad', E2EBOT_BLOCK: '/a', E2EBOT_VALUES: '1' }),
@@ -225,7 +229,7 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const errs = []; const origErr = console.error; console.error = (...a) => errs.push(a.join(' '));
   let w; try { w = mergeOptions({ port: 0 }, winEnv); } finally { console.error = origErr; }
   assert.deepEqual(errs, [], 'an explicit port neither reads nor warns about E2E_BOT_PORT');
-  assert.ok(readKeys.includes('e2ebot_block') && !readKeys.some(k => /port/.test(k)), 'an explicit port does not read any port variable');
+  assert.ok(readKeys.includes('e2ebot_block') && !readKeys.some(k => /port/.test(k) && k !== 'e2ebot_index_port'), 'an explicit port does not read any live port variable (the runs index port is separate)');
   assert.deepEqual(w.block, ['/login'], 'case-insensitive env keeps its block rule with an explicit port');
   assert.equal(w.open, false, 'and its CI');
 });
@@ -252,8 +256,8 @@ test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRIN
   assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.url === 'again'), 'closed tab not resurrected');
   assert.ok(!/LEAK-|huge|circ|"big"/.test(v.text()), 'blocked tab metadata, oversized and unserialisable events dropped');
   assert.equal(live.closed, true);
-  assert.equal(createLive({ port: 8787 }).dashboardUrl, ORIGIN + '/');
-  assert.equal(createLive({ port: 8787, dashboardUrl: ORIGIN + '/?port=9000' }).dashboardUrl, ORIGIN + '/', 'the bound port wins');
+  assert.equal(createLive({ port: 8787 }).dashboardUrl, ORIGIN + '/?port=8787', 'always ?port=: the bare / never streams a run');
+  assert.equal(createLive({ port: 8787, dashboardUrl: ORIGIN + '/?port=9000' }).dashboardUrl, ORIGIN + '/?port=8787', 'the bound port wins');
   const a = createLive({ port: 9001, origins: 'https://dash.test' }); assert.equal(a.dashboardUrl, 'https://dash.test/?port=9001');
 });
 
@@ -1653,7 +1657,7 @@ const quiet = async fn => { const errs = []; const orig = console.error; console
 // Stops the detached indexes this test started. The pids come only from `[e2ebot] runs index started (pid N)` lines
 // that our own `runs` runs printed; a pid is signaled only when it is alive and its command is a `__runs-serve`.
 const startedIdx = new Set();
-const noteIdx = out => { for (const m of out.matchAll(/runs index started \(pid (\d+)\)/g)) startedIdx.add(+m[1]); };
+const noteIdx = out => { for (const m of out.matchAll(/runs index started on port \d+ \(pid (\d+)\)/g)) startedIdx.add(+m[1]); };
 const killIndex = () => {
   for (const pid of startedIdx) {
     try { process.kill(pid, 0); if (execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).includes('__runs-serve')) process.kill(pid); } catch {}
@@ -1746,7 +1750,7 @@ test('createLive: no port falls back to a free one when 8787 is taken; an explic
     if (held) { assert.notEqual(port, 8787); await assert.rejects(createLive({ port: 8787 }).listen(), { code: 'EADDRINUSE' }); }
     const m = await new Promise(res => { const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin: ORIGIN }); ws.on('message', d => { res(JSON.parse(d.toString())); ws.close(); }); });
     assert.equal(m.label, 'my label'); assert.equal(m.runId, a.runId);
-    assert.equal(a.dashboardUrl, ORIGIN + (port === 8787 ? '/' : `/?port=${port}`));
+    assert.equal(a.dashboardUrl, `${ORIGIN}/?port=${port}`);
     const file = path.join(STATE, 'runs', a.runId + '.json');
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).port, port, 'registered');
     await a.close(); assert.ok(!fs.existsSync(file), 'unregistered on close');
@@ -1930,6 +1934,35 @@ test('CLI watch: --port 0 is refused; an index with another state dir or origin 
     fs.rmSync(dirA, { recursive: true, force: true }); fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('liveView: starts the runs index when none listens, reuses it, warns on a foreign port; not with register:false or indexPort 0', () => withState(async () => {
+  const freePort = () => new Promise(r => { const x = http.createServer().listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => r(p)); }); });
+  const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
+  const start = async opts => { const logs = []; let v; const errs = await quiet(async () => { v = await liveView(null, { port: 0, open: false, log: m => logs.push(m), ...opts }); }); return { v, out: logs.join('\n'), errs: errs.join('\n') }; };
+  const port = await freePort(); const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
+  const prev = process.env.E2EBOT_RUNS_IDLE_MS; process.env.E2EBOT_RUNS_IDLE_MS = '600000';
+  const views = [];
+  try {
+    let r = await start({ indexPort: port }); views.push(r.v); noteIdx(r.out);
+    assert.match(r.out, new RegExp(`runs index started on port ${port} \\(pid \\d+\\)`)); assert.equal(r.errs, '');
+    let st; await until(async () => { st = await status(port); return st?.runs === 1; }, 8000, 'index lists the run');
+    assert.equal(st.app, 'e2ebot-runs'); assert.equal(st.stateHash, stateHash()); assert.deepEqual(st.origins, [ORIGIN]);
+    r = await start({ indexPort: port }); views.push(r.v); noteIdx(r.out);
+    assert.doesNotMatch(r.out, /runs index started/, 'reused'); assert.equal(r.errs, '');
+    r = await start({ indexPort: port, origins: 'https://other.test' }); views.push(r.v);
+    assert.match(r.errs, /does not allow https:\/\/other\.test.*not listed on https:\/\/other\.test\/local/, 'an index that cannot list it: warned');
+    r = await start({ indexPort: hold.address().port }); views.push(r.v);
+    assert.ok(r.v.live.port > 0, 'the run goes on'); assert.match(r.errs, /runs index: port \d+ is in use by another program/);
+    const p2 = await freePort();
+    r = await start({ indexPort: p2, register: false }); views.push(r.v); assert.doesNotMatch(r.out, /runs index/); assert.equal(await status(p2), null, 'register:false: no index');
+    r = await start({}); views.push(r.v); assert.doesNotMatch(r.out, /runs index/, 'E2EBOT_INDEX_PORT=0 (set for these tests): no index');
+  } finally {
+    for (const v of views) await v?.close();
+    if (prev === undefined) delete process.env.E2EBOT_RUNS_IDLE_MS; else process.env.E2EBOT_RUNS_IDLE_MS = prev;
+    await new Promise(r => hold.close(r)); killIndex();
+    await until(async () => !(await status(port)), 5000, 'index stopped');
+  }
+}));
 
 test('fixture: register:false streams but writes no record', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-')), st = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-fx-'));

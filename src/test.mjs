@@ -1,14 +1,15 @@
 // Playwright Test fixture. `import { test, expect } from 'e2ebot/test'` streams every test's pages to the dashboard,
 // or merge `fixtures` into your own test: `base.extend(fixtures)` / `mergeTests(...)`.
-// Options: `use: { e2ebot: { block, port, open, values, fullUrls, origins, logFile, interactive } }` in playwright.config, plus the
+// Options: `use: { e2ebot: { block, port, open, values, fullUrls, origins, logFile, interactive, indexPort } }` in playwright.config, plus the
 // E2EBOT_* environment variables (config options win; block rules from both are combined).
 // Off when CI is set, unless E2EBOT=1; E2EBOT=0 turns it off everywhere.
 // Every parallel worker streams: worker 0 on the configured port, the others on free ports, all listed at `npx e2ebot watch`.
+// Worker 0 starts the runs index (port 3223, `indexPort` / E2EBOT_INDEX_PORT) in the background when none listens.
 // Extra options: `label` (default: folder + git branch, then ' · w<N>'); E2EBOT_LABEL.
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { withLegacyEnv, mergeFixtureOptions } from './legacy-env.mjs';
-import { createLive, attachLive, showDashboard, mergeOptions } from './index.mjs';
+import { createLive, attachLive, showDashboard, mergeOptions, startRunsIndex } from './index.mjs';
 import { defaultLabel } from './runs.mjs';
 
 const log = m => console.log('[e2ebot] ' + m);
@@ -34,6 +35,7 @@ export const fixtures = {
     try {
       log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
       if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
+      if (workerInfo.parallelIndex === 0) await startRunsIndex(live, o, log); // one worker is enough: they all share it
       if (o.open !== false && workerInfo.parallelIndex === 0) await showDashboard(live, { log, waitMs: o.waitMs });
       await use({ live, options: o });
     } finally { await live.close(); }

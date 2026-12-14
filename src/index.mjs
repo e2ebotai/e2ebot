@@ -7,6 +7,7 @@ import { createLive, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN } fro
 import { attachLive, blockMatcher, cleanUrl } from './attach.mjs';
 import { showDashboard, openUrl } from './dashboard.mjs';
 import { withLegacyEnv } from './legacy-env.mjs';
+import { ensureRunsIndex, RUNS_PORT } from './runs.mjs';
 
 export { createLive, attachLive, showDashboard, openUrl, blockMatcher, cleanUrl, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN };
 
@@ -30,6 +31,8 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
   else if (off(env.E2EBOT_INTERACTIVE)) o.interactive = false; // an explicit "no": the demo then stays view only
   if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
+  if (rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
+  else if (env.CI) o.indexPort = 0; // CI: no background index
   return o;
 }
 
@@ -45,6 +48,21 @@ export function mergeOptions(opts = {}, env = process.env) {
 }
 
 const defaultLog = m => console.log('[e2ebot] ' + m);
+
+/**
+ * The runs index lists a run on the local runs page (/local) and in the banner of every dashboard page. When none
+ * listens on `o.indexPort` (default 3223; 0: never), one is started in the background. Never throws: a port in use by
+ * another program, or an index that cannot list this run, is a warning on stderr.
+ */
+export async function startRunsIndex(live, o, log = defaultLog) {
+  const port = o.indexPort ?? RUNS_PORT;
+  if (!port || o.register === false || live.closed) return;
+  try {
+    const st = await ensureRunsIndex({ port, origins: live.origins });
+    if (st.pid) log(`runs index started on port ${port} (pid ${st.pid})`); // same line as \`watch\`
+    if (st.problem) console.error(`[e2ebot] runs index: ${st.problem}; this run is not listed on ${live.origins[0]}/local`);
+  } catch (e) { console.error('[e2ebot] runs index: ' + e.message); }
+}
 
 /**
  * Starts the live server, streams `context` to it, then opens (or focuses) the dashboard.
@@ -79,6 +97,7 @@ export async function liveView(context, opts = {}) {
   })();
   try {
     log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
+    await startRunsIndex(live, o, log);
     // Single-use: the first dashboard that opens it gets control of the tabs (see docs/remote-input.md).
     if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
     // opts.signal aborts the start-up (a Ctrl-C while waiting for the dashboard): everything is closed, then it throws.

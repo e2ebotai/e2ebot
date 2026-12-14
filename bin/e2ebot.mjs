@@ -2,12 +2,10 @@
 // e2ebot CLI: watch headless Chromium tabs live at https://e2ebot.ai.
 import fs from 'node:fs';
 import path from 'node:path';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { liveView, launchChromium, launchPersistentChromium, mergeOptions, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
 import { focusChromeTab } from '../src/dashboard.mjs';
-import { createRunsIndex, RUNS_PORT, stateHash } from '../src/runs.mjs';
+import { createRunsIndex, ensureRunsIndex, indexStatus, RUNS_PORT } from '../src/runs.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -44,6 +42,7 @@ Options:
 Other env: E2EBOT_ORIGINS (dashboard origins, default https://e2ebot.ai), E2EBOT_LOG (JSONL log file),
 E2EBOT_LABEL (name of this run on the local runs page, default: folder and git branch),
 E2EBOT_STATE_DIR (run registry folder, default ~/.e2ebot),
+E2EBOT_INDEX_PORT (runs index each run starts when none listens, default 3223; 0 = never; 0 under CI),
 E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
 
 Dashboard: https://e2ebot.ai (Chrome asks to let it reach apps on this device: allow it).`;
@@ -90,14 +89,6 @@ if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
 // ---- watch: one page for every run --------------------------------------------------------------------------------
-const statusOf = port => new Promise(res => {
-  const req = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, r => {
-    let b = ''; r.setEncoding('utf8'); r.on('data', d => { if (b.length < 4096) b += d; });
-    r.on('end', () => { try { const j = JSON.parse(b); res(r.statusCode === 200 && j?.app === 'e2ebot-runs' ? { kind: 'index', ...j } : { kind: 'other' }); } catch { res({ kind: 'other' }); } });
-  });
-  req.on('timeout', () => { req.destroy(); res({ kind: 'other' }); });
-  req.on('error', e => res({ kind: e.code === 'ECONNREFUSED' ? 'none' : 'other' }));
-});
 const originsOf = () => { try { return parseOrigins(envOptions(process.env, { skipPort: true }).origins ?? DEFAULT_ORIGIN); } catch (e) { return fail(e.message.replace('e2ebot: ', '')); } };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -108,24 +99,18 @@ if (cmd === '__runs-serve') {
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
 } else if (cmd === 'watch') {
-  const port = o.port ?? RUNS_PORT;
+  let envIndex; try { envIndex = envOptions(process.env, { skipPort: true }).indexPort; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+  const port = o.port ?? (envIndex || RUNS_PORT);
   if (port === 0) fail('watch needs a fixed port (1-65535)');
-  let st = await statusOf(port);
-  if (st.kind === 'other') { console.error(`e2ebot: port ${port} is in use by another program`); process.exit(1); }
-  if (st.kind === 'none') {
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '__runs-serve', String(port)], { detached: true, stdio: 'ignore' }); child.unref();
-    console.log(`[e2ebot] runs index started (pid ${child.pid})`);
-    for (let t = Date.now(); Date.now() - t < 5000 && st.kind !== 'index'; ) { await wait(100); st = await statusOf(port); }
-    if (st.kind !== 'index') { console.error(`e2ebot: the runs index did not start on port ${port}`); process.exit(1); }
-  }
-  if (st.stateHash !== stateHash()) { console.error(`e2ebot: the runs index on port ${port} uses another state dir (E2EBOT_STATE_DIR); stop it or pick another --port`); process.exit(1); }
-  if (!Array.isArray(st.origins) || !st.origins.includes(originsOf()[0])) { console.error(`e2ebot: the runs index on port ${port} does not allow ${originsOf()[0]} (E2EBOT_ORIGINS); stop it or pick another --port`); process.exit(1); }
+  const st = await ensureRunsIndex({ port, origins: originsOf(), wait: true });
+  if (st.pid) console.log(`[e2ebot] runs index started on port ${port} (pid ${st.pid})`);
+  if (st.problem) { console.error(`e2ebot: ${st.problem}` + (st.kind === 'index' ? '; stop it or pick another --port' : '')); process.exit(1); }
   const url = originsOf()[0] + '/local' + (port === RUNS_PORT ? '' : '?port=' + port);
   console.log(`[e2ebot] runs index on ws://127.0.0.1:${port}/runs`);
   console.log(`[e2ebot] watch: ${url}`);
   if (o.open ?? envOptions(process.env, { skipPort: true }).open ?? true) {
     let seen = false;
-    for (let t = Date.now(); Date.now() - t < 3000 && !seen; ) { seen = (await statusOf(port)).viewers > 0; if (!seen) await wait(200); }
+    for (let t = Date.now(); Date.now() - t < 3000 && !seen; ) { seen = (await indexStatus(port)).viewers > 0; if (!seen) await wait(200); }
     if (seen && process.platform === 'darwin') await focusChromeTab(url, { port8787: false });
     else if (!seen) openUrl(url);
   }

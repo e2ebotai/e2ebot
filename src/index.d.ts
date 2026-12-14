@@ -33,6 +33,12 @@ export interface LiveServerOptions {
   /** Write this run to the registry (`<E2EBOT_STATE_DIR or ~/.e2ebot>/runs/`) so the local runs page lists it. Default true. */
   register?: boolean;
   /**
+   * Port of the runs index (`npx e2ebot watch`) that liveView() and the Playwright Test fixtures start in the background
+   * when none listens there, so the local runs page and the banner of `/` list this run. Default 3223; 0 = never.
+   * Env: E2EBOT_INDEX_PORT (CI sets the default to 0). A port held by another program only prints a warning.
+   */
+  indexPort?: number;
+  /**
    * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,
    * scroll and type into the tabs. Blocked tabs never receive input. Env: E2EBOT_INTERACTIVE=1. Default false.
    */
@@ -44,7 +50,7 @@ export interface LiveServer {
   readonly label: string;
   readonly port: number;
   readonly origins: string[];
-  /** Dashboard URL for this server (adds ?port= for a non-default port). */
+  /** Dashboard URL for this server, always with ?port=<port> (the bare page only says whether runs exist). */
   readonly dashboardUrl: string;
   readonly interactive: boolean;
   /** Dashboard URL with this run's single-use control claim (interactive mode), else null. */

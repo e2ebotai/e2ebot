@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { withLegacyEnv } from './legacy-env.mjs';
 
@@ -15,6 +17,8 @@ const MAX_LABEL = 120;
 const MAX_BACKLOG = 1024 * 1024;
 const MAX_LIST = 200;
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+const BIN = fileURLToPath(new URL('../bin/e2ebot.mjs', import.meta.url));
 
 export const stateDir = () => process.env.E2EBOT_STATE_DIR || path.join(os.homedir(), '.e2ebot');
 const runsDir = () => path.join(stateDir(), 'runs');
@@ -224,4 +228,36 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
       await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
     },
   };
+}
+
+/** GET /status of 127.0.0.1:<port>: { kind: 'index', ...status } (an e2ebot runs index), { kind: 'none' } (nothing listens) or { kind: 'other' }. */
+export const indexStatus = port => new Promise(res => {
+  const req = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, r => {
+    let b = ''; r.setEncoding('utf8'); r.on('data', d => { if (b.length < 4096) b += d; });
+    r.on('end', () => { try { const j = JSON.parse(b); res(r.statusCode === 200 && j?.app === 'e2ebot-runs' ? { kind: 'index', ...j } : { kind: 'other' }); } catch { res({ kind: 'other' }); } });
+  });
+  req.on('timeout', () => { req.destroy(); res({ kind: 'other' }); });
+  req.on('error', e => res({ kind: e.code === 'ECONNREFUSED' ? 'none' : 'other' }));
+});
+
+/**
+ * Makes sure a runs index listens on 127.0.0.1:<port>: when nothing does, starts one in the background (a detached
+ * `e2ebot __runs-serve <port>` that allows `origins` and stops by itself after 10 minutes without runs or viewers).
+ * `wait`: wait up to 5 s for it to answer. Returns the last status plus `pid` when it started one, and `problem`: why
+ * this index cannot list a run of `origins` (null when it can, or when it did not answer yet).
+ */
+export async function ensureRunsIndex({ port = RUNS_PORT, origins, wait = false } = {}) {
+  let st = await indexStatus(port), pid;
+  if (st.kind === 'none') {
+    const env = { ...process.env, E2EBOT_ORIGINS: origins.join(',') };
+    try { const child = spawn(process.execPath, [BIN, '__runs-serve', String(port)], { detached: true, stdio: 'ignore', env }); child.on('error', () => {}); child.unref(); pid = child.pid; }
+    catch (e) { return { ...st, problem: 'could not start it: ' + e.message }; }
+    for (let t = Date.now(); wait && Date.now() - t < 5000 && st.kind !== 'index'; ) { await new Promise(r => setTimeout(r, 100)); st = await indexStatus(port); }
+  }
+  let problem = null;
+  if (st.kind === 'other') problem = `port ${port} is in use by another program`;
+  else if (st.kind === 'none') problem = wait ? `the runs index did not start on port ${port}` : null;
+  else if (st.stateHash !== stateHash()) problem = `the runs index on port ${port} uses another state dir (E2EBOT_STATE_DIR)`;
+  else if (!Array.isArray(st.origins) || !st.origins.includes(origins[0])) problem = `the runs index on port ${port} does not allow ${origins[0]} (E2EBOT_ORIGINS)`;
+  return { ...st, pid, problem };
 }
