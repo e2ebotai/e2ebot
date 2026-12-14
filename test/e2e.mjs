@@ -46,11 +46,12 @@ async function waitFor(fn, ms = 15000, step = 200) {
 // ---- servers ----
 const servers = [];
 const listen = srv => new Promise(r => { servers.push(srv); srv.listen(0, '127.0.0.1', () => r(srv.address().port)); });
-const SITE = path.join(REPO, 'site');
+const SITE = path.join(REPO, 'site'); // Pages files (_headers)
+const UI = fs.existsSync(path.join(REPO, 'src/ui')) ? path.join(REPO, 'src/ui') : SITE; // dashboard assets (master: site/)
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 const csp = fs.readFileSync(path.join(SITE, '_headers'), 'utf8').match(/Content-Security-Policy: (.*)/)[1];
 const sitePort = await listen(http.createServer((q, r) => {
-  const p = q.url.split('?')[0]; const f = path.join(SITE, p === '/' ? 'index.html' : /^\/[a-z]+$/.test(p) ? p.slice(1) + '.html' : path.basename(p)); // /local -> local.html, as on Pages
+  const p = q.url.split('?')[0]; const f = path.join(UI, p === '/' ? 'index.html' : /^\/[a-z]+$/.test(p) ? p.slice(1) + '.html' : path.basename(p)); // /local -> local.html, as on Pages
   if (!fs.existsSync(f)) return r.writeHead(404).end();
   r.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream', 'content-security-policy': csp }).end(fs.readFileSync(f));
 }));
@@ -304,7 +305,7 @@ async function scenarioRun() {
 
 // Interactive: --interactive, the control link the runner prints (its dashboard origin swapped for the local one).
 // Only a dashboard with tiles and a runner with --interactive have it (older checkouts: n/a).
-const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'utf8').includes("'tiles'") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
+const hasInteractive = () => fs.readFileSync(path.join(UI, 'dashboard.js'), 'utf8').includes("'tiles'") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
 const jsonl = f => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const inputs = (f, kind, tabId) => jsonl(f).filter(e => e.type === 'event' && e.ev.type === 'node:input' && e.ev.kind === kind && (!tabId || e.tabId === tabId));
 async function scenarioInteractive() {
@@ -556,7 +557,7 @@ const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0
 async function scenarioRuns() {
   // home: the bare / never streams a run (it only says whether runs exist), the banner also counts the page's own run,
   // and every run starts the runs index when none listens.
-  const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(SITE, 'index.html'), 'utf8').includes('homeWait') } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
+  const L = fs.existsSync(path.join(UI, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(UI, 'index.html'), 'utf8').includes('homeWait') } : fs.existsSync(path.join(UI, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
   section('i', `runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
   if (!L) { na('i runs: this checkout has no local runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });

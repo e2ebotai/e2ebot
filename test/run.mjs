@@ -1548,7 +1548,7 @@ test('mergeFixtureOptions: undefined entries do not clobber; e2ebot wins; enable
 test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards removed, no console errors', async () => {
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
   const dash = http.createServer((q, r) => {
-    const p = q.url.split('?')[0]; const f = path.join(ROOT, 'site', p === '/' ? 'index.html' : path.basename(p));
+    const p = q.url.split('?')[0]; const f = path.join(ROOT, 'src/ui', p === '/' ? 'index.html' : path.basename(p));
     if (!fs.existsSync(f)) return r.writeHead(404).end();
     const csp = fs.readFileSync(path.join(ROOT, 'site/_headers'), 'utf8').match(/Content-Security-Policy: (.*)/)[1];
     r.writeHead(200, { 'content-type': types[path.extname(f)], 'content-security-policy': csp }).end(fs.readFileSync(f));
@@ -1619,7 +1619,7 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
 
 test('dashboard: a snapshot with a duplicate tabId is rejected, the retry with a valid one renders', async () => {
   const dash = http.createServer((q, r) => {
-    const p = q.url.split('?')[0]; const f = path.join(ROOT, 'site', p === '/' ? 'index.html' : path.basename(p));
+    const p = q.url.split('?')[0]; const f = path.join(ROOT, 'src/ui', p === '/' ? 'index.html' : path.basename(p));
     if (!fs.existsSync(f)) return r.writeHead(404).end();
     const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
     r.writeHead(200, { 'content-type': types[path.extname(f)], 'content-security-policy': fs.readFileSync(path.join(ROOT, 'site/_headers'), 'utf8').match(/Content-Security-Policy: (.*)/)[1] }).end(fs.readFileSync(f));

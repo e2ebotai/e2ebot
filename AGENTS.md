@@ -93,7 +93,8 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 | `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`/`runs`, shutdown) |
 | `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `live-server.mjs` (WebSocket server, JSONL log), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/local` and the banner of `/`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
-| `site/` | static dashboard deployed to https://e2ebot.ai: `index.html` (`/`, one run), `local.html` (`/local`, every run of this computer) (English by default, Portuguese when the browser's first preferred language is `pt*`) |
+| `src/ui/` | static dashboard (served by the package, deployed to https://e2ebot.ai): `index.html` (`/`, one run), `local.html` (`/local`, every run of this computer) (English by default, Portuguese when the browser's first preferred language is `pt*`) |
+| `site/` | Cloudflare Pages only: `_headers` (CSP), `404.html` |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
 
@@ -103,7 +104,7 @@ Commands:
 npm test                 # whole suite, headless; run it after every change
 npm run check            # eslint, tsc (.d.ts), jscpd, knip, shellcheck, shfmt; the pre-commit hook runs it
 npm run demo -- --no-open
-npm run site [-- <port>]  # serves site/ on http://127.0.0.1:8080 like Pages (/local); runs need E2EBOT_ORIGINS=http://127.0.0.1:8080
+npm run site [-- <port>]  # serves src/ui/ on http://127.0.0.1:8080 like Pages (/local); runs need E2EBOT_ORIGINS=http://127.0.0.1:8080
 npm run e2e             # headless end-to-end run of the CLI and the dashboard (test/e2e.mjs)
 npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
 ```
@@ -125,7 +126,7 @@ Rules:
   Add a test for each case.
 - `npm test` is not enough to call a change done. Before saying it works, and before any merge or publish, run
   `npm run e2e` (`node test/e2e.mjs [<repo dir>]`): the real CLI from the working tree (`demo`, `open`, `run`) with the
-  dashboard from `site/` served locally and opened in a headless browser on the live server's port. It checks that
+  dashboard from `src/ui/` served locally and opened in a headless browser on the live server's port. It checks that
   windows, tabs, frames and events show up, blocked tabs show only the origin and the rule, the exit leaves nothing
   running, and the dashboard and pages log no console errors. A skipped (n/a) section fails; pass `--allow-na` (or `E2E_ALLOW_NA=1`) for checkouts older than 0.7.0. Run the same on `master` (`node test/e2e.mjs <master
   checkout>`) and compare, so a regression shows up as a difference. Headless only: never open the person's browser

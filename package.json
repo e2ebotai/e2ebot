@@ -84,7 +84,7 @@
     "deploy:site": "scripts/deploy-site.sh",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc -p .",
-    "cpd": "jscpd --fail-on-empty bin src test demo site",
+    "cpd": "jscpd --fail-on-empty bin src test demo",
     "knip": "knip",
     "check": "scripts/check.sh"
   }

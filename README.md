@@ -209,7 +209,7 @@ context to the same dashboard. Lower-level pieces (`createLive`, `attachLive`, `
 
 ## Self-hosting the dashboard
 
-`site/` is the whole dashboard (static files). Serve it from your own origin and allow that origin:
+`src/ui/` is the whole dashboard (static files; `site/` only holds the Cloudflare Pages extras). Serve it from your own origin and allow that origin:
 `E2EBOT_ORIGINS=https://dash.example.com`. `scripts/deploy-site.sh` deploys it to Cloudflare Pages.
 
 ## AI agents
