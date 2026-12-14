@@ -16,7 +16,7 @@ export type PageLike = object;
 export type BlockRule = string | RegExp | ((url: string) => boolean);
 
 export interface LiveServerOptions {
-  /** Port on 127.0.0.1. Not given: 8787, or any free port when that is taken. An explicit port (0 = any free port) never falls back. */
+  /** Port on 127.0.0.1. Not given or 0: any free port (the run prints it). A port in use is an error. */
   port?: number;
   /** Origins allowed to connect (default https://e2ebot.ai). Comma-separated string or array. */
   origins?: string | string[];
@@ -128,7 +128,7 @@ export interface LiveView {
   close(): Promise<void>;
 }
 
-export const DEFAULT_PORT: 8787;
+export const DEFAULT_PORT: 0;
 export const DEFAULT_ORIGIN: 'https://e2ebot.ai';
 export function liveView(context: BrowserContextLike | null, opts?: LiveViewOptions): Promise<LiveView>;
 export function createLive(opts?: LiveServerOptions): LiveServer;

@@ -4,17 +4,17 @@
 const RUNS = /^\/local(\.html)?\/?$/.test(location.pathname);
 const qp = new URLSearchParams(location.search).get('port');
 const HOME = !RUNS && qp === null;
-const DEF_PORT = RUNS ? 3223 : 8787; // runs index / live server
+const DEF_PORT = 3223; // runs index (/local)
 const okPort = v => /^\d{1,5}$/.test(v) && +v >= 1 && +v <= 65535;
 // Home and single-run page: the runs index to ask (?index=<n>, default 3223). Bad value: no banner (home: an error).
 const IDX_Q = new URLSearchParams(location.search).get('index');
 const IDX_PORT = RUNS ? null : IDX_Q === null ? 3223 : okPort(IDX_Q) ? +IDX_Q : null;
 const BAD_PORT = (qp !== null && !okPort(qp)) || (HOME && IDX_PORT === null); // shown as an error, never guessed
-const PORT = qp !== null && !BAD_PORT ? +qp : DEF_PORT;
+const PORT = qp !== null && !BAD_PORT ? +qp : RUNS ? DEF_PORT : null; // home: no run port
 // Home: a peek socket (not counted as a viewer of the index, see peekIndex).
 const URL_WS = RUNS ? `ws://127.0.0.1:${PORT}/runs` : HOME ? `ws://127.0.0.1:${IDX_PORT}/runs?peek=1` : `ws://127.0.0.1:${PORT}/live`;
 // Command shown in the "no bot running" state.
-const RUN_CMD = (RUNS ? 'npx e2ebot watch' : 'npx e2ebot demo') + (PORT === DEF_PORT ? '' : ' --port ' + PORT);
+const RUN_CMD = RUNS ? 'npx e2ebot watch' + (PORT === DEF_PORT ? '' : ' --port ' + PORT) : 'npx e2ebot demo' + (PORT === null ? '' : ' --port ' + PORT);
 const MAX_RUNS = 64;
 const CLOSED_CARD_MS = 4000; // a closed tab's card stays (dimmed) this long, then goes away
 
@@ -25,9 +25,8 @@ const KEY_CLAIM = 'e2ebot.claim.' + PORT, KEY_SESSION = 'e2ebot.session.' + PORT
 const store = { get: k => { try { return sessionStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} }, del: k => { try { sessionStorage.removeItem(k); } catch {} } };
 {
   const m = RUNS ? null : /^#control=([^&]+)$/.exec(location.hash);
-  if (m) { try { store.set(KEY_CLAIM, decodeURIComponent(m[1])); } catch {} history.replaceState(null, '', location.pathname + location.search); }
-  // A control link without ?port= (e2ebot 0.5.0 and older, port 8787) goes to that run's page; the claim stays in this tab.
-  if (m && HOME) location.replace('/?port=8787');
+  // Home has no run to control: the claim is only removed from the address bar.
+  if (m) { if (!HOME) try { store.set(KEY_CLAIM, decodeURIComponent(m[1])); } catch {} history.replaceState(null, '', location.pathname + location.search); }
 }
 const TOP = window.top === window; // framed by another page: never take control (clickjacking)
 

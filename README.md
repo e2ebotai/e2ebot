@@ -15,7 +15,7 @@ The first time, Chrome asks whether **e2ebot.ai** may reach apps on this device 
 
 The dashboard moved from https://e2e.bot to https://e2ebot.ai in 0.5.0. Older versions do not work with it: update.
 Since 0.6.0 the bare https://e2ebot.ai/ never shows a run (it only says whether runs exist): the links of 0.5.0, which
-leave out `?port=8787`, need an update too.
+have no `?port=`, need an update too.
 
 ## Install
 
@@ -54,7 +54,7 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
 | `--no-open` | `E2EBOT_OPEN=0` | Do not open the dashboard. Also off when `CI` is set. |
-| `--port <n>` | `E2EBOT_PORT` | Live server port. Not given: 8787, or any free port when 8787 is taken (the run prints its port). An explicit port never falls back (0 = any free port). The dashboard URL always carries `?port=<n>`. |
+| `--port <n>` | `E2EBOT_PORT` | Live server port. Not given or 0: any free port (the run prints it). A port in use is an error. The dashboard URL always carries `?port=<n>`. |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | `--interactive` | `E2EBOT_INTERACTIVE=1` | Let the person take control of a tab from the dashboard (see below). On by default for `demo`; `--no-interactive` or `E2EBOT_INTERACTIVE=0` (also `false`, `no`, `off`) turns it off. `open` and `run` stay opt-in. |
@@ -76,7 +76,7 @@ folder's permissions, so point it at a private folder. Lines are dropped, with a
 
 ### Watching many runs at once (`npx e2ebot watch`)
 
-Several sessions, or several Playwright workers, can each run their own live server (8787, or a free port). Every run
+Several sessions, or several Playwright workers, can each run their own live server (on a free port). Every run
 writes a small record to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. One small index
 server per computer lists them on `ws://127.0.0.1:3223/runs`: every run (`demo`, `open`, `run`, `liveView()`, the
 Playwright Test fixtures) starts it in the background when none listens there (not under `CI`; `E2EBOT_INDEX_PORT`
@@ -146,7 +146,7 @@ use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 - The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
 - Off when `CI` is set, unless `E2EBOT=1`. `E2EBOT=0` turns it off everywhere.
-- Every parallel worker streams. Worker 0 uses the configured port (or 8787, falling back to a free one); the other workers use free ports. `npx e2ebot watch` shows them all; each is labelled `<label> · w<N>`. Only worker 0 opens the dashboard.
+- Every parallel worker streams. Worker 0 uses the configured port (default: a free one); the other workers use free ports. `npx e2ebot watch` shows them all; each is labelled `<label> · w<N>`. Only worker 0 opens the dashboard.
 - With `E2EBOT_LOG` / `logFile`, worker 0 keeps the file name; worker N writes `<name>.w<N><ext>` (`run.jsonl` becomes `run.w2.jsonl`).
 - `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs.
 

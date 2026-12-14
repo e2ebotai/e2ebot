@@ -16,7 +16,6 @@ export function openUrl(url, log = console.log) {
 // macOS: raise the Google Chrome window/tab showing `url` (or `url#…`). Resolves false (never throws) if none is found.
 const FOCUS_SCRIPT = `on run argv
   set prefix to item 1 of argv
-  set alt to item 2 of argv
   if application "Google Chrome" is not running then return "none"
   tell application "Google Chrome"
     repeat with w in windows
@@ -24,7 +23,7 @@ const FOCUS_SCRIPT = `on run argv
       repeat with t in tabs of w
         set i to i + 1
         set u to URL of t
-        if u is prefix or u starts with (prefix & "#") or u is alt or u starts with (alt & "#") then
+        if u is prefix or u starts with (prefix & "#") then
           set active tab index of w to i
           set index of w to 1
           activate
@@ -35,11 +34,9 @@ const FOCUS_SCRIPT = `on run argv
   end tell
   return "none"
 end run`;
-export function focusChromeTab(url, { port8787 = true } = {}) {
+export function focusChromeTab(url) {
   return new Promise(res => {
-    // The default port also matches a dashboard opened with an explicit ?port=8787.
-    let alt = url; try { const u = new URL(url); if (port8787 && !u.searchParams.has('port')) { u.searchParams.set('port', '8787'); alt = u.href; } } catch {}
-    let p; try { p = spawn('osascript', ['-e', FOCUS_SCRIPT, url, alt], { stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return res(false); }
+    let p; try { p = spawn('osascript', ['-e', FOCUS_SCRIPT, url], { stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return res(false); }
     let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', () => {});
     const t = setTimeout(() => { p.kill(); res(false); }, 3000); t.unref();
     p.on('error', () => { clearTimeout(t); res(false); });

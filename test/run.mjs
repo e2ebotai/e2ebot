@@ -159,7 +159,7 @@ test('cleanUrl redacts query, token fragments and credentials', () => {
 });
 
 test('parsePort, parseOrigins, envOptions, splitList', () => {
-  assert.equal(parsePort('0'), 0); assert.equal(parsePort(undefined), 8787); assert.equal(parsePort('65535'), 65535);
+  assert.equal(parsePort('0'), 0); assert.equal(parsePort(undefined), 0); assert.equal(parsePort('65535'), 65535);
   for (const bad of ['-1', '65536', '1.5', 'abc', '', ' ', '1e3']) assert.throws(() => parsePort(bad));
   assert.deepEqual(parseOrigins('https://a.test/x/, http://b.test:8080'), ['https://a.test', 'http://b.test:8080']);
   assert.throws(() => parseOrigins('ftp://a.test')); assert.throws(() => parseOrigins(''));
@@ -256,8 +256,8 @@ test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRIN
   assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.url === 'again'), 'closed tab not resurrected');
   assert.ok(!/LEAK-|huge|circ|"big"/.test(v.text()), 'blocked tab metadata, oversized and unserialisable events dropped');
   assert.equal(live.closed, true);
-  assert.equal(createLive({ port: 8787 }).dashboardUrl, ORIGIN + '/?port=8787', 'always ?port=: the bare / never streams a run');
-  assert.equal(createLive({ port: 8787, dashboardUrl: ORIGIN + '/?port=9000' }).dashboardUrl, ORIGIN + '/?port=8787', 'the bound port wins');
+  assert.equal(createLive({ port: 9002 }).dashboardUrl, ORIGIN + '/?port=9002', 'always ?port=: the bare / never streams a run');
+  assert.equal(createLive({ port: 9002, dashboardUrl: ORIGIN + '/?port=9000' }).dashboardUrl, ORIGIN + '/?port=9002', 'the bound port wins');
   const a = createLive({ port: 9001, origins: 'https://dash.test' }); assert.equal(a.dashboardUrl, 'https://dash.test/?port=9001');
 });
 
@@ -1380,11 +1380,10 @@ test('CLI run: script gets args (including option-like ones) and exits 0', async
   const bad = await cli(['run', '--port', '0', noDefault]);
   fs.rmSync(dir, { recursive: true });
   assert.equal(bad.status, 1); assert.match(bad.stderr, /default/);
-  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /ARGS=\["--block","x","--","y"\]/); assert.doesNotMatch(r.stdout, /PORT=8787/);
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /ARGS=\["--block","x","--","y"\]/); assert.match(r.stdout, /PORT=[1-9]\d*/, 'E2EBOT_PORT ignored: a free port');
 });
 
 test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 1001 and exits 130', async () => {
-  // Port 0 keeps clear of a user's runner on 8787; the demo pages pick a free port too.
   const ch = spawn(process.execPath, [BIN, 'demo', '--port', '0', '--no-open'], { env: { ...process.env } });
   let out = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { out += d; });
   await until(() => /ws:\/\/127\.0\.0\.1:(\d+)\/live/.test(out), 30000, 'live server');
@@ -1740,14 +1739,14 @@ test('defaultLabel: repo branch, worktree, detached HEAD, no repo, never throws'
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('createLive: no port falls back to a free one when 8787 is taken; an explicit port stays strict; runId unique; label; registered', async () => {
-  const hold = http.createServer(); const held = await new Promise(r => { hold.once('error', () => r(false)); hold.listen(8787, '127.0.0.1', () => r(true)); });
+test('createLive: no port takes a free one; a port in use is an error; runId unique; label; registered', async () => {
+  const hold = http.createServer(); await new Promise(r => hold.listen(0, '127.0.0.1', r)); const held = hold.address().port;
   try {
     const a = createLive({ label: 'my\u0001 label' }); const b = createLive({});
     assert.notEqual(a.runId, b.runId); assert.match(a.runId, /^run-[a-z0-9]+-[0-9a-f]{6}$/);
     assert.equal(a.label, 'my label');
     const port = await a.listen();
-    if (held) { assert.notEqual(port, 8787); await assert.rejects(createLive({ port: 8787 }).listen(), { code: 'EADDRINUSE' }); }
+    assert.ok(port > 0 && port !== held); await assert.rejects(createLive({ port: held }).listen(), { code: 'EADDRINUSE' });
     const m = await new Promise(res => { const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin: ORIGIN }); ws.on('message', d => { res(JSON.parse(d.toString())); ws.close(); }); });
     assert.equal(m.label, 'my label'); assert.equal(m.runId, a.runId);
     assert.equal(a.dashboardUrl, `${ORIGIN}/?port=${port}`);
@@ -1755,7 +1754,7 @@ test('createLive: no port falls back to a free one when 8787 is taken; an explic
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).port, port, 'registered');
     await a.close(); assert.ok(!fs.existsSync(file), 'unregistered on close');
     const c = createLive({ port: 0, register: false }); await c.listen(); assert.ok(!fs.existsSync(path.join(STATE, 'runs', c.runId + '.json'))); await c.close();
-  } finally { if (held) await new Promise(r => hold.close(r)); }
+  } finally { await new Promise(r => hold.close(r)); }
 });
 
 const connect = (port, { origin = ORIGIN, host, peek = false } = {}) => new Promise(res => {

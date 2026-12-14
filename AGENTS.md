@@ -23,7 +23,7 @@ npx e2ebot watch [--port <n>] [--no-open]            # one page (https://e2ebot.
 **Before starting it**
 - Pass `--no-open` (or set `E2EBOT_OPEN=0`) unless the person asked for the dashboard to open: otherwise the CLI
   opens a browser tab on their machine. `CI` also turns it off, unless `E2EBOT_OPEN=1`.
-- Ports: without `--port`, a run takes 8787 and falls back to a free port when it is busy, so `--port 0` is optional.
+- Ports: without `--port`, a run takes any free port, so several runs never clash.
   The port is in the line `[e2ebot] live view on ws://127.0.0.1:<port>/live (run-…)`.
 - Set `E2EBOT_LABEL` (e.g. the task name) in each session so the person can tell the runs apart. The default label is
   the folder name plus the git branch. Every run registers in `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it).

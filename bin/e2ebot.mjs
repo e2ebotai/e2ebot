@@ -25,7 +25,7 @@ Options:
                      streamed, e.g. login pages; the card header only names the origin and the rule.
                      Added to E2EBOT_BLOCK.
   --no-open          Do not open the dashboard.                          Env: E2EBOT_OPEN=0 (or CI set)
-  --port <n>         Live server port (default: 8787, or any free port when it is taken; 0 = any free port).
+  --port <n>         Live server port (default: any free port; the run prints it).
                      Env: E2EBOT_PORT. For "watch": the index port (default 3223).
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2EBOT_VALUES=1
@@ -111,7 +111,7 @@ if (cmd === '__runs-serve') {
   if (o.open ?? envOptions(process.env, { skipPort: true }).open ?? true) {
     let seen = false;
     for (let t = Date.now(); Date.now() - t < 3000 && !seen; ) { seen = (await indexStatus(port)).viewers > 0; if (!seen) await wait(200); }
-    if (seen && process.platform === 'darwin') await focusChromeTab(url, { port8787: false });
+    if (seen && process.platform === 'darwin') await focusChromeTab(url);
     else if (!seen) openUrl(url);
   }
   process.exit(0);

@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { registerRun, defaultLabel, cleanLabel } from './runs.mjs';
 
-export const DEFAULT_PORT = 8787;
+export const DEFAULT_PORT = 0; // any free port
 export const DEFAULT_ORIGIN = 'https://e2ebot.ai';
 const HIGH = 256 * 1024; // per-socket backlog above which frames are coalesced (latest frame per tab wins)
 const MAX_TEXT_BACKLOG = 4 * 1024 * 1024; // a viewer this far behind is dropped (it reconnects and gets a snapshot)
@@ -94,8 +94,7 @@ export function parsePort(v, fallback = DEFAULT_PORT) {
  * @param {{ port?: number, origins?: string|string[], dashboardUrl?: string, logFile?: string, runId?: string, interactive?: boolean, label?: string, register?: boolean }} [opts]
  */
 export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'), interactive = false, label, register = true } = {}) {
-  const fallback = port === undefined; // no port asked for: try 8787, then any free port
-  port = fallback ? DEFAULT_PORT : parsePort(port);
+  port = parsePort(port);
   label = cleanLabel(label ?? (process.env.E2EBOT_LABEL || defaultLabel()));
   let registration = null;
   const allowed = parseOrigins(origins ?? (withLegacyEnv().E2EBOT_ORIGINS || DEFAULT_ORIGIN));
@@ -233,7 +232,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
         server.once('error', onErr).once('listening', onOk).listen(p, '127.0.0.1');
       });
       return (async () => {
-        try { await bind(port); } catch (e) { if (!fallback || e.code !== 'EADDRINUSE') throw e; await bind(0); }
+        await bind(port);
         if (register && !closed) registration = registerRun({ runId, port: boundPort, label, origins: allowed });
         return boundPort;
       })();
