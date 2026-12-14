@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { liveView, launchChromium, launchPersistentChromium, mergeOptions, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
 import { focusChromeTab } from '../src/dashboard.mjs';
+import { startHub, HubBusyError } from '../src/hub.mjs';
 import { createRunsIndex, ensureRunsIndex, indexStatus, RUNS_PORT } from '../src/runs.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -83,7 +84,7 @@ if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
 if (!cmd) { console.log(HELP); process.exit(2); }
-if (!['demo', 'open', 'run', 'watch', '__runs-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (!['demo', 'open', 'run', 'watch', '__runs-serve', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
@@ -92,7 +93,19 @@ if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run 
 const originsOf = () => { try { return parseOrigins(envOptions(process.env, { skipPort: true }).origins ?? DEFAULT_ORIGIN); } catch (e) { return fail(e.message.replace('e2ebot: ', '')); } };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
-if (cmd === '__runs-serve') {
+if (cmd === '__hub-serve') {
+  if (pos.length) fail('__hub-serve takes no arguments');
+  try {
+    const hub = await startHub(o.port === undefined ? {} : { port: o.port });
+    console.error(`[e2ebot] hub on http://127.0.0.1:${hub.port}/ (pid ${process.pid})`);
+    const stop = () => hub.close().finally(() => process.exit(0));
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, stop);
+    await hub.closed; process.exit(0);
+  } catch (e) {
+    if (e instanceof HubBusyError) { console.error('[e2ebot] ' + e.message); process.exit(0); }
+    console.error('e2ebot: ' + e.message); process.exit(1);
+  }
+} else if (cmd === '__runs-serve') {
   const idle = Number(process.env.E2EBOT_RUNS_IDLE_MS);
   const index = createRunsIndex({ port: Number(pos[0]) || RUNS_PORT, origins: originsOf(), ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
   const stop = () => index.close().finally(() => process.exit(0));

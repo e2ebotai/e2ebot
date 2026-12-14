@@ -3,12 +3,12 @@
 // connects to each run's own live server.
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { withLegacyEnv } from './legacy-env.mjs';
+import { stateDir, alive, ours, ensurePrivateDir, readPrivateJson } from './state-files.mjs';
 import { probeStatus, spawnDetached, idleClock } from './single-instance.mjs';
 
 export const RUNS_PORT = 3223;
@@ -20,7 +20,7 @@ const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.met
 
 const BIN = fileURLToPath(new URL('../bin/e2ebot.mjs', import.meta.url));
 
-export const stateDir = () => process.env.E2EBOT_STATE_DIR || path.join(os.homedir(), '.e2ebot');
+export { stateDir };
 const runsDir = () => path.join(stateDir(), 'runs');
 
 /** Strips control characters, trims, caps at 120 characters. */
@@ -29,26 +29,11 @@ export const cleanLabel = s => String(s ?? '').replace(/[\p{Cc}\u2028\u2029]/gu,
 // The runs directory, created private, or null (fail closed) with one warning when it cannot be trusted.
 let warnedDir = false;
 function ensureDir() {
-  const dir = runsDir();
-  try {
-    fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
-    for (const d of [stateDir(), dir]) {
-      if (d === dir) { try { fs.mkdirSync(d, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; } }
-      const st = fs.lstatSync(d);
-      if (st.isSymbolicLink()) throw new Error(`${d} is a symlink`);
-      if (!st.isDirectory()) throw new Error(`${d} is not a directory`);
-      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) throw new Error(`${d} is owned by another user`);
-    }
-    fs.chmodSync(dir, 0o700);
-    return dir;
-  } catch (e) {
-    if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + e.message); }
-    return null;
-  }
+  try { ensurePrivateDir(stateDir()); ensurePrivateDir(runsDir()); return runsDir(); }
+  catch (e) { if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + e.message); } return null; }
 }
 
 export const stateHash = () => crypto.createHash('sha256').update(path.resolve(stateDir())).digest('hex').slice(0, 12);
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const warnOnce = msg => { if (!warnedDir) { warnedDir = true; console.error('[e2ebot] run registry disabled: ' + msg); } };
 // One id rule for writer, reader and unregister: a plain file-name stem that never starts with a dot.
 const ID_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -56,29 +41,6 @@ const validId = id => typeof id === 'string' && ID_RE.test(id);
 // Temp names start with a dot, so no valid id can match them.
 const TMP_RE = /^\.tmp-\d+-[0-9a-f]{16}$/;
 const TMP_MAX_AGE = 60000;
-const ours = st => typeof process.getuid !== 'function' || st.uid === process.getuid();
-
-// Reads one record file: a regular file of ours, not a symlink, within the size cap. Null otherwise.
-// Opens without blocking (a FIFO swapped in after lstat cannot hang us) and reads at most MAX_FILE + 1 bytes.
-function readRecord(f) {
-  let fd;
-  try {
-    const l = fs.lstatSync(f);
-    if (!l.isFile() || l.size > MAX_FILE || !ours(l)) return null;
-    const c = fs.constants;
-    fd = fs.openSync(f, c.O_RDONLY | (c.O_NOFOLLOW ?? 0) | (c.O_NONBLOCK ?? 0));
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_FILE || !ours(st) || st.ino !== l.ino || st.dev !== l.dev) return null;
-    const buf = Buffer.alloc(MAX_FILE + 1); let n = 0;
-    for (;;) {
-      const k = fs.readSync(fd, buf, n, buf.length - n, null);
-      if (k === 0) break;
-      n += k;
-      if (n > MAX_FILE) return null;
-    }
-    return JSON.parse(buf.toString('utf8', 0, n));
-  } catch { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
-}
 
 /** Writes this run's record; returns { remove() }. Never throws: without a trusted directory or a safe, free id nothing is registered. */
 export function registerRun({ runId, port, label, origins }) {
@@ -102,7 +64,7 @@ export function registerRun({ runId, port, label, origins }) {
   if (!published) return none;
   let removed = false;
   // Only removes the file while it still holds this run's pid and id.
-  const unlink = () => { try { const r = readRecord(file); if (r && r.pid === process.pid && r.runId === runId) fs.unlinkSync(file); } catch {} };
+  const unlink = () => { try { const r = readPrivateJson(file, MAX_FILE); if (r && r.pid === process.pid && r.runId === runId) fs.unlinkSync(file); } catch {} };
   const onExit = () => unlink();
   process.on('exit', onExit);
   return { remove() { if (removed) return; removed = true; process.off('exit', onExit); unlink(); } };
@@ -128,7 +90,7 @@ export function readRuns() {
     }
     if (!n.endsWith('.json')) continue;
     try {
-      const r = readRecord(f);
+      const r = readPrivateJson(f, MAX_FILE);
       if (!valid(r) || r.runId + '.json' !== n) continue;
       if (!alive(r.pid)) { try { fs.unlinkSync(f); } catch {} continue; }
       out.push(r);
