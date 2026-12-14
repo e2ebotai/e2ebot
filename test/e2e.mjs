@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(process.argv[2] || path.join(HERE, '..'));
+const REPO = path.resolve(process.argv.slice(2).find(a => !a.startsWith('--')) || path.join(HERE, '..'));
 const { chromium } = createRequire(path.join(HERE, '..', 'package.json'))('playwright-core');
 const SCRATCH = process.env.E2E_SCRATCH || fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-e2e-'));
 fs.mkdirSync(SCRATCH, { recursive: true });
@@ -31,7 +31,11 @@ const redact = s => {
 const leaks = line => [...claims].some(t => { for (let i = 0; i + 12 <= t.length; i++) if (line.includes(t.slice(i, i + 12))) return true; return false; }); // any 12-char window
 const leakDiag = () => { const ss = [...claims]; printed.forEach((l, pi) => ss.forEach((t, si) => { const offs = []; for (let i = 0; i + 12 <= t.length; i++) if (l.includes(t.slice(i, i + 12))) offs.push(i); if (offs.length) rawLog(`LEAKDIAG line ${pi} secret #${si} (len ${t.length}) window offsets ${offs.join(',')}`); })); }; // indexes only, never text
 console.log = (...a) => { const t = redact(a.map(x => typeof x === 'string' ? x : String(x)).join(' ')); printed.push(t); rawLog(t); };
-const check = (name, ok, detail = '') => { if (!ok) failures++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); return ok; };
+const ALLOW_NA = process.argv.includes('--allow-na') || process.env.E2E_ALLOW_NA === '1';
+const sections = []; let cur = null; // the section that check() counts into
+const section = (letter, title) => { cur = { letter, title, status: 'ran', reason: '', pass: 0, fail: 0 }; sections.push(cur); console.log(`\n== ${letter}. ${title}`); };
+const na = msg => { if (cur) { cur.status = 'n/a'; cur.reason = msg; } console.log(`n/a   ${msg}`); };
+const check = (name, ok, detail = '') => { if (!ok) failures++; if (cur) cur[ok ? 'pass' : 'fail']++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); return ok; };
 
 async function waitFor(fn, ms = 15000, step = 200) {
   const t0 = Date.now();
@@ -188,7 +192,7 @@ async function checkStructure(step, page, nTabs, nRows) {
 
 // ---- scenarios ----
 async function scenarioDemo() {
-  console.log('\n== a. demo');
+  section('a', 'demo');
   const h = cli(['demo', '--port', '0', '--no-open']); const port = await h.port;
   if (!check('a demo: live port printed', !!port, port || h.out.slice(-300))) { await stop(h); return; }
   const d = await openDash(port, 'demo', h);
@@ -213,7 +217,7 @@ async function scenarioDemo() {
 }
 
 async function scenarioOpen() {
-  console.log('\n== b. open --block /login');
+  section('b', 'open --block /login');
   const h = cli(['open', '--port', '0', '--no-open', '--block', '/login', P('/home?auto'), P('/login?token=abc123')]); const port = await h.port;
   if (!check('b open: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await openDash(port, 'open', h);
@@ -261,7 +265,7 @@ async function scenarioOpen() {
 }
 
 async function scenarioRun() {
-  console.log('\n== c. run script');
+  section('c', 'run script');
   const script = path.join(RUN, 'script.mjs');
   fs.writeFileSync(script, `export default async ({ context, page, args }) => {
   await page.goto(${JSON.stringify(P('/home'))});
@@ -304,8 +308,8 @@ const hasInteractive = () => fs.readFileSync(path.join(SITE, 'dashboard.js'), 'u
 const jsonl = f => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const inputs = (f, kind, tabId) => jsonl(f).filter(e => e.type === 'event' && e.ev.type === 'node:input' && e.ev.kind === kind && (!tabId || e.tabId === tabId));
 async function scenarioInteractive() {
-  console.log('\n== d. interactive (take control, popup follow, typing, reload, give back)');
-  if (!hasInteractive()) { console.log('n/a   d interactive: this checkout has no --interactive / tiles'); return []; }
+  section('d', 'interactive (take control, popup follow, typing, reload, give back)');
+  if (!hasInteractive()) { na('d interactive: this checkout has no --interactive / tiles'); return []; }
   const logFile = path.join(RUN, 'interactive.jsonl');
   const h = cli(['open', '--interactive', '--port', '0', '--no-open', P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
   if (!check('d interactive: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
@@ -358,8 +362,8 @@ const near = (a, b, tol = 2) => Math.abs(a - b) <= tol;
 const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, name), scale: 'css' });
 
 async function scenarioTiles() {
-  console.log('\n== e. one window, several tabs side by side (open, no --interactive)');
-  if (!hasInteractive()) { console.log('n/a   e tiles: this checkout has no tiles'); return []; }
+  section('e', 'one window, several tabs side by side (open, no --interactive)');
+  if (!hasInteractive()) { na('e tiles: this checkout has no tiles'); return []; }
   const h = cli(['open', '--port', '0', '--no-open', P('/home?auto'), P('/slow'), P('/static')]); const port = await h.port;
   if (!check('e tiles: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await openDash(port, 'tiles', h, { viewport: { width: 1440, height: 900 } }); const page = d.page;
@@ -396,8 +400,8 @@ async function scenarioTiles() {
 // Two windows (two BrowserContexts) with --interactive: rows, take control (full-area layout, size sent after it), frames at the sharper
 // device scale factor, give back. A `run` script adds a second context with attachLive (the CLI makes the first one, at scale factor 2).
 async function scenarioWindows() {
-  console.log('\n== f. two windows: rows, take control (expanded tile), sharper frames, give back');
-  if (!hasInteractive()) { console.log('n/a   f windows: this checkout has no --interactive / tiles'); return []; }
+  section('f', 'two windows: rows, take control (expanded tile), sharper frames, give back');
+  if (!hasInteractive()) { na('f windows: this checkout has no --interactive / tiles'); return []; }
   const logFile = path.join(RUN, 'windows.jsonl'), script = path.join(RUN, 'windows.mjs');
   fs.writeFileSync(script, `import { attachLive } from ${JSON.stringify(pathToFileURL(path.join(REPO, 'src', 'index.mjs')).href)};
 export default async ({ context, page, live }) => {
@@ -473,8 +477,8 @@ export default async ({ context, page, live }) => {
 
 // A row with more tiles than fit scrolls sideways: a new active tab is scrolled into view, and give back restores the scroll.
 async function scenarioScroll() {
-  console.log('\n== h. row scroll: active tile visible, give back restores scrollLeft');
-  if (!hasInteractive()) { console.log('n/a   h scroll: this checkout has no --interactive / tiles'); return []; }
+  section('h', 'row scroll: active tile visible, give back restores scrollLeft');
+  if (!hasInteractive()) { na('h scroll: this checkout has no --interactive / tiles'); return []; }
   const script = path.join(RUN, 'scroll.mjs');
   fs.writeFileSync(script, `export default async ({ context, page }) => {
   await page.goto(${JSON.stringify(P('/click'))});
@@ -529,8 +533,8 @@ async function scenarioScroll() {
 
 // `demo` is interactive unless turned off: --no-interactive and E2EBOT_INTERACTIVE=0 (any falsy spelling) keep it view only; open stays opt-in.
 async function scenarioOptOut() {
-  console.log('\n== g. demo interactive by default, opt-out, open stays opt-in');
-  if (!hasInteractive()) { console.log('n/a   g opt-out: this checkout has no tiles / --interactive (master)'); return []; } // on this checkout it always runs
+  section('g', 'demo interactive by default, opt-out, open stays opt-in');
+  if (!hasInteractive()) { na('g opt-out: this checkout has no tiles / --interactive (master)'); return []; } // on this checkout it always runs
   const issues = [];
   for (const [name, args, env, want] of [['demo --no-interactive', ['demo', '--no-interactive'], {}, false], ['demo E2EBOT_INTERACTIVE=Off', ['demo'], { E2EBOT_INTERACTIVE: 'Off' }, false], ['demo E2EBOT_INTERACTIVE=1', ['demo'], { E2EBOT_INTERACTIVE: '1' }, true], ['open (no flag)', ['open', P('/static')], {}, false]]) {
     const h = cli([...args, '--port', '0', '--no-open'], { env }); const port = await h.port;
@@ -553,8 +557,8 @@ async function scenarioRuns() {
   // home: the bare / never streams a run (it only says whether runs exist), the banner also counts the page's own run,
   // and every run starts the runs index when none listens.
   const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(SITE, 'index.html'), 'utf8').includes('homeWait') } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
-  console.log(`\n== i. runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
-  if (!L) { console.log('n/a   i runs: this checkout has no local runs page'); return []; }
+  section('i', `runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
+  if (!L) { na('i runs: this checkout has no local runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const env = { E2EBOT_RUNS_IDLE_MS: '10000' };
   const r1 = cli([L.cmd, '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.closed, sleep(15000).then(() => null)]);
@@ -682,7 +686,8 @@ const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
   for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioRuns]) {
-    try { all.push(...((await sc()) || [])); } catch (e) { check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
+    cur = null;
+    try { all.push(...((await sc()) || [])); } catch (e) { if (cur) cur.status = 'crashed'; else { section('?', sc.name); cur.status = 'crashed'; } check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
   }
 } finally {
   for (const p of started) if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
@@ -693,9 +698,18 @@ try {
 const ALLOWED = [
   // none: the dashboard connects to a live server that is up while it is watched, and issues after the CLI stops are not recorded.
 ];
+cur = null; // the summary checks below belong to no section
 const bad = all.filter(i => !ALLOWED.some(re => re.test(i)));
 console.log(`\nDashboard console/network issues total: ${all.length} (${bad.length} unexpected)`); for (const i of all) console.log('  ' + i);
 check('no unexpected dashboard console errors, page errors or failed requests', bad.length === 0, bad.slice(0, 3).join(' | '));
 check('no printed harness line holds a control token (whole, prefix, suffix or any 12-char window)', (!hasInteractive() || secrets.size > 0) && !printed.some(l => /#control=(?!<redacted>)/.test(l) || leaks(l)), hasInteractive() ? `${secrets.size} known token strings` : 'n/a: no control link on this checkout');
+cur = null;
+for (const x of sections) {
+  if (x.status === 'n/a' && !ALLOW_NA) check(`section ${x.letter} (${x.title}) is n/a`, false, x.reason + ' (use --allow-na for old checkouts)');
+  else if (x.status === 'ran' && x.pass + x.fail === 0) check(`section ${x.letter} (${x.title}) ran no check`, false);
+}
+console.log('\nSection  Status   PASS  FAIL  Title');
+for (const x of sections) console.log(`${x.letter.padEnd(8)} ${x.status.padEnd(8)} ${String(x.pass).padStart(4)}  ${String(x.fail).padStart(4)}  ${x.title}`);
+const nRan = sections.filter(x => x.status === 'ran').length, nChecks = sections.reduce((a, x) => a + x.pass + x.fail, 0);
 if (failures) leakDiag();
-console.log(failures ? `\n${failures} FAIL` : '\nall PASS'); process.exit(failures ? 1 : 0);
+console.log(failures ? `\n${failures} FAIL (${nRan}/${sections.length} sections ran)` : `\nall PASS (${nChecks} section checks, ${nRan}/${sections.length} sections)`); process.exit(failures ? 1 : 0);

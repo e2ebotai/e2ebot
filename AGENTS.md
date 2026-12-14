@@ -127,7 +127,7 @@ Rules:
   `npm run e2e` (`node test/e2e.mjs [<repo dir>]`): the real CLI from the working tree (`demo`, `open`, `run`) with the
   dashboard from `site/` served locally and opened in a headless browser on the live server's port. It checks that
   windows, tabs, frames and events show up, blocked tabs show only the origin and the rule, the exit leaves nothing
-  running, and the dashboard and pages log no console errors. Run the same on `master` (`node test/e2e.mjs <master
+  running, and the dashboard and pages log no console errors. A skipped (n/a) section fails; pass `--allow-na` (or `E2E_ALLOW_NA=1`) for checkouts older than 0.7.0. Run the same on `master` (`node test/e2e.mjs <master
   checkout>`) and compare, so a regression shows up as a difference. Headless only: never open the person's browser
   (`--no-open`/`E2EBOT_OPEN=0`); any Chrome for Testing it starts needs `--headless=new --use-mock-keychain` (on macOS
   Chrome waits for the Keychain before any network request, so headless it would load no page).
