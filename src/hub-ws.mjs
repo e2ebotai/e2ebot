@@ -1,0 +1,175 @@
+// The hub's WebSocket side: /run and /ctl (mutual HMAC handshake, see hub-auth.mjs) and /ui (single-use tickets, then
+// sessions). Admission is decided before ws allocates anything; every failure closes the socket and says little.
+// No run data is relayed yet.
+import crypto from 'node:crypto';
+import { WebSocketServer } from 'ws';
+import { serverHello, checkAuth, serverProof, selectProto, HUB_RANGE, canon, exact } from './hub-auth.mjs';
+
+const PATHS = { '/run': { role: 'run', max: 8 << 20 }, '/ctl': { role: 'ctl', max: 4096 }, '/ui': { role: 'ui', max: 65536 } };
+const CAP = { run: 64, ctl: 4 }; // reserved sockets per role; ui is bound by the session cap
+const MAX_PRE = 16, MAX_SESSIONS = 8, MAX_TICKETS = 16, MAX_SPENT = 64, SPENT_MS = 600000;
+const PRE_MSG = 1024, PRE_BYTES = 4096; // before auth: one message at most, and this many raw bytes in all
+export const MAX_CONNECTIONS = 128;
+
+const dg = s => crypto.createHash('sha256').update(s).digest('hex');
+const rand = n => crypto.randomBytes(n).toString('base64url');
+const sleep = ms => new Promise(r => { const t = setTimeout(r, ms); t.unref(); });
+const parse = d => { try { return JSON.parse(d.toString('utf8')); } catch { return undefined; } };
+const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
+
+/** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), and timing options. */
+export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, uiAuthMs = 5000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000 }) {
+  const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
+  const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
+  const tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
+  let pre = 0, down = false, hold = 0;
+
+  const log = (kind, line) => { const n = performance.now(); if (n - (logged.get(kind) ?? -Infinity) >= 10000) { logged.set(kind, n); console.error(line); } };
+  const drop = (c, code, why = '') => {
+    if (c.dead) return; c.dead = true;
+    try { c.ws.close(code, why); } catch {}
+    const t = setTimeout(() => c.ws.terminate(), 1000); t.unref(); c.ws.once('close', () => clearTimeout(t));
+  };
+  const deny = c => { log(c.path, `[e2ebot] hub: rejected ${c.path} auth`); drop(c, 4401); };
+  const send = (c, m) => c.ws.send(JSON.stringify(m));
+
+  const hb = setInterval(() => {
+    for (const c of all) {
+      if (c.ping) { c.ws.terminate(); continue; } // no pong with the last payload: dead or hostile
+      c.ping = crypto.randomBytes(8);
+      try { c.ws.ping(c.ping); } catch { c.ws.terminate(); }
+    }
+  }, pingMs);
+  hb.unref();
+
+  function authenticated(c) {
+    c.authed = true; c.stopBudget(); clearTimeout(c.authTimer);
+    pre--; authed[c.role]++; idle.touch();
+    if (c.role === 'ctl') { c.life = setTimeout(() => drop(c, 1000), ctlMs); }
+  }
+  function attach(c, s) { c.sess = s; s.c = c; authenticated(c); }
+
+  function preAuth(c, data, isBinary) {
+    if (c.dead) return;
+    if (isBinary || data.length > PRE_MSG) return c.ws.terminate();
+    const m = parse(data);
+    if (m === undefined) return c.ws.terminate();
+    if (c.role === 'ui') return uiAuth(c, m);
+    const f = checkAuth(key, m, { path: c.path, gen: generation, sn: c.sn, sp: HUB_RANGE });
+    if (!f) return deny(c);
+    const sel = selectProto(f.cp, HUB_RANGE);
+    if (!sel) { send(c, serverProof(key, f, 0)); return drop(c, 4426); }
+    c.conn = (c.role === 'run' ? 'r' : 'k') + (++seq[c.role === 'run' ? 'r' : 'k']);
+    send(c, serverProof(key, f, sel, c.conn));
+    authenticated(c);
+  }
+
+  function uiAuth(c, m) {
+    if (!exact(m, 't', 'v') || (m.t !== 'ticket' && m.t !== 'session') || !canon(m.v, m.t === 'ticket' ? 22 : 43)) return deny(c);
+    const d = dg(m.v), now = performance.now();
+    let s, token;
+    if (m.t === 'session') {
+      s = sessions.get(d);
+      if (!s) return deny(c);
+      if (s.c) { const old = s.c; old.sess = null; s.c = null; drop(old, 4409); } // one active socket per session
+    } else {
+      for (const [k, v] of spent) if (now - v.t > SPENT_MS) spent.delete(k);
+      const exp = tickets.get(d);
+      if (exp === undefined) {
+        const sp = spent.get(d);
+        if (sp && !sp.warned) { sp.warned = true; console.error(WARN_TWICE); }
+        return deny(c);
+      }
+      // One synchronous step: consume the ticket, make room, create the session, attach the socket.
+      tickets.delete(d); spent.set(d, { t: now, warned: false });
+      while (spent.size > MAX_SPENT) spent.delete(spent.keys().next().value);
+      if (exp < now) return deny(c);
+      if (sessions.size >= MAX_SESSIONS) {
+        const [od, os] = sessions.entries().next().value;
+        sessions.delete(od);
+        if (os.c) { os.c.sess = null; drop(os.c, 4401); }
+      }
+      token = rand(32); s = { c: null }; sessions.set(dg(token), s);
+    }
+    attach(c, s);
+    if (token) send(c, { t: 'session', v: token });
+    send(c, { t: 'ready', gen: generation });
+  }
+
+  function ctlCommand(c, data) {
+    const m = parse(data);
+    if (exact(m, 't') && m.t === 'ticket') {
+      const v = rand(16), now = performance.now();
+      tickets.set(dg(v), now + ticketMs);
+      while (tickets.size > MAX_TICKETS) tickets.delete(tickets.keys().next().value);
+      hold = Math.max(hold, now + ticketMs); idle.touch(); // a ticket in flight keeps the hub alive until it expires
+      return send(c, { t: 'ticket', v, ttl: Math.round(ticketMs / 1000) });
+    }
+    if (exact(m, 't', 'focus') && m.t === 'show' && typeof m.focus === 'boolean') return send(c, { t: 'show', state: 'unsupported' });
+    if (exact(m, 't', 'reason') && m.t === 'stop' && m.reason === 'cli') {
+      try { onStop(); } catch (e) { console.error('[e2ebot] hub: could not write the stop marker: ' + e.message); }
+      send(c, { t: 'bye' });
+      return stop();
+    }
+    drop(c, 4400);
+  }
+
+  function upgrade(req, sock, head) {
+    sock.on('error', () => {});
+    const no = code => reject(sock, code);
+    if (down) return no(503);
+    const bad = rawCheck(req);
+    if (bad) return no(bad);
+    const p = (req.url ?? '').split('?')[0];
+    if (!Object.hasOwn(PATHS, p)) return no(404);
+    const { role } = PATHS[p], h = req.headers;
+    if (role === 'ui' ? h.origin !== `http://127.0.0.1:${port()}` : h.origin !== undefined) return no(403);
+    if (req.method !== 'GET' || h.upgrade?.toLowerCase() !== 'websocket' || !/(^|,)\s*upgrade\s*(,|$)/i.test(h.connection ?? '')
+      || h['sec-websocket-version'] !== '13' || !/^[A-Za-z0-9+/]{22}==$/.test(h['sec-websocket-key'] ?? '')) return no(400);
+    if (pre >= MAX_PRE || (role !== 'ui' && reserved[role] >= CAP[role])) return no(503);
+    pre++; reserved[role]++;
+    let started = false;
+    wss[p].handleUpgrade(req, sock, head, ws => { started = true; start(ws, sock, head, p, role); });
+    if (!started) { pre--; reserved[role]--; }
+  }
+
+  function start(ws, sock, head, path, role) {
+    const c = { ws, role, path, authed: false, dead: false, ping: null, sess: null, bytes: head.length };
+    c.gone = new Promise(r => ws.once('close', r));
+    all.add(c);
+    const budget = d => { c.bytes += d.length; if (c.bytes > PRE_BYTES) sock.destroy(); }; // stops a big frame before ws buffers it
+    sock.on('data', budget); c.stopBudget = () => sock.off('data', budget);
+    ws.on('error', () => {});
+    ws.on('pong', d => { if (c.ping && d.equals(c.ping)) c.ping = null; }); // only the outstanding payload counts
+    ws.on('close', () => {
+      all.delete(c); clearTimeout(c.authTimer); clearTimeout(c.life); c.stopBudget();
+      reserved[role]--;
+      if (c.authed) { authed[role]--; idle.touch(); } else pre--;
+      if (c.sess?.c === c) c.sess.c = null;
+    });
+    ws.on('message', (data, isBinary) => {
+      if (down) return;
+      if (!c.authed) return preAuth(c, data, isBinary);
+      if (c.dead) return;
+      if (role === 'ctl') return ctlCommand(c, data);
+      if (isBinary || parse(data) === undefined) ws.terminate(); // run and ui send nothing yet; valid JSON is ignored
+    });
+    c.authTimer = setTimeout(() => deny(c), role === 'ui' ? uiAuthMs : authMs);
+    if (role !== 'ui') { const h = serverHello(generation); c.sn = h.sn; send(c, h.msg); }
+  }
+
+  /** Starts the shutdown: refuses new upgrades, says goodbye, waits closeGraceMs for the peers, then terminates the rest. */
+  async function shutdown(reason) {
+    down = true; clearInterval(hb);
+    for (const c of all) {
+      try {
+        if (c.role === 'run' && c.authed) send(c, { t: 'bye', reason });
+        c.ws.close(c.role === 'ui' ? 4000 : 1001, c.role === 'ui' ? 'stopped' : '');
+      } catch {}
+    }
+    await Promise.race([Promise.all([...all].map(c => c.gone)), sleep(closeGraceMs)]);
+    for (const c of all) c.ws.terminate();
+  }
+
+  return { upgrade, shutdown, isActive: () => authed.run > 0 || authed.ui > 0 || performance.now() < hold };
+}

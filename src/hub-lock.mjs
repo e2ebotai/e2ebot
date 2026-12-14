@@ -21,7 +21,7 @@ export function lockName(platform, realDir, who) {
 }
 
 const listenLock = name => new Promise((resolve, reject) => {
-  const server = net.createServer(); // never unref'd
+  const server = net.createServer(s => s.destroy()); // never unref'd; a stranger that connects is dropped, so close() cannot hang
   server.once('error', e => reject(e.code === 'EADDRINUSE' ? new HubBusyError() : e));
   server.listen({ path: name }, () => resolve({ release: () => new Promise(r => server.close(() => r())) }));
 });

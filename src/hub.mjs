@@ -1,5 +1,8 @@
 // The hub: one local process per state dir. It serves the dashboard (src/ui/) to the app window and publishes where it
-// listens in <stateDir>/ui.json. This step has the skeleton only: static files, /status, the start lock and the idle exit.
+// listens in <stateDir>/ui.json. It serves static files and /status, takes /run, /ctl and /ui WebSockets (hub-ws.mjs,
+// hub-auth.mjs), holds the start lock and exits when idle.
+// B2b: relay of run data. Viewer identity = the authenticated UI socket; run identity = (generation, conn); a revoked
+// session takes effect in dispatch before its close frame goes out; the run keeps a client-side watchdog.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,13 +10,13 @@ import crypto from 'node:crypto';
 import { stateDir, trustedDir, readPrivateJson, writePrivateJson } from './state-files.mjs';
 import { acquireHubLock, HubBusyError } from './hub-lock.mjs';
 import { idleClock } from './single-instance.mjs';
+import { APP, HUB_PROTO, readHubInfo } from './hub-auth.mjs';
+import { createSockets, MAX_CONNECTIONS } from './hub-ws.mjs';
 
 export const HUB_PORT = 3223;
-export const HUB_PROTO = 1;
-const APP = 'e2ebot-hub';
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
-export { HubBusyError };
+export { HubBusyError, HUB_PROTO, readHubInfo };
 
 // A fixed map: a request path never reaches the file system.
 const UI = new URL('./ui/', import.meta.url);
@@ -21,17 +24,13 @@ const FILES = {
   '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'],
   '/dashboard.js': ['dashboard.js', 'text/javascript'], '/dashboard.css': ['dashboard.css', 'text/css'],
 };
-const HEX32 = /^[0-9a-f]{32}$/, KEY = /^[A-Za-z0-9_-]{43}$/;
-const int = (n, lo, hi) => Number.isInteger(n) && n >= lo && n <= hi;
+const HEX32 = /^[0-9a-f]{32}$/;
 
-/** The hub's ui.json, or null when the dir is not trusted or the file is missing, unsafe or malformed. */
-export function readHubInfo(dir) {
+/** The marker a stopping hub leaves, { generation, ts }, or null. B3 rule: a run that was connected to generation G and lost the socket stays log-only when the marker names G; a run that never connected ignores it. */
+export function readStopMarker(dir) {
   let real; try { real = trustedDir(dir, { create: false }); } catch { return null; }
-  const r = readPrivateJson(path.join(real, 'ui.json'), 4096, { private: true });
-  if (!r || typeof r !== 'object') return null;
-  const ok = r.app === APP && int(r.pid, 1, Infinity) && int(r.port, 1024, 65535) && typeof r.key === 'string' && KEY.test(r.key)
-    && typeof r.version === 'string' && r.version.length <= 32 && int(r.proto, 1, Infinity) && typeof r.generation === 'string' && HEX32.test(r.generation);
-  return ok ? r : null;
+  const r = readPrivateJson(path.join(real, 'stopped.json'), 1024, { private: true });
+  return r && typeof r === 'object' && Object.keys(r).length === 2 && typeof r.generation === 'string' && HEX32.test(r.generation) && Number.isInteger(r.ts) ? r : null;
 }
 
 const securityHeaders = port => ({
@@ -56,15 +55,23 @@ function rawCheck(req, port) {
   return 0;
 }
 
-export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600000, checkMs = 1000 } = {}) {
+export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600000, checkMs = 1000, ...timing } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const real = trustedDir(dir, { create: true });
   const generation = crypto.randomBytes(16).toString('hex');
   const info = path.join(real, 'ui.json');
   // Held until close(): only the holder writes or removes ui.json, so one found now is stale and is overwritten.
   const lock = await acquireHubLock(real);
-  let server, bound;
+  const stopFile = path.join(real, 'stopped.json'), key = crypto.randomBytes(32);
+  const idle = idleClock(idleMs);
+  let server, bound, close;
+  const sockets = createSockets({
+    key, generation, port: () => bound, idle, ...timing,
+    rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound)),
+    onStop: () => writePrivateJson(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'),
+  });
   try {
+    try { fs.unlinkSync(stopFile); } catch {} // a new generation starts clean
     const reply = (res, code, type, body, extra) => res.writeHead(code, { ...securityHeaders(bound), ...extra, ...(type && { 'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : '') }) }).end(body);
     const handler = (req, res) => {
       const bad = rawCheck(req, bound);
@@ -79,6 +86,8 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
     };
     // requireHostHeader off: a request without Host reaches rawCheck (421) instead of Node's headerless 400.
     server = http.createServer({ headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 5000, connectionsCheckingInterval: 1000, requireHostHeader: false }, handler);
+    server.maxConnections = MAX_CONNECTIONS;
+    server.on('upgrade', sockets.upgrade);
     server.maxHeadersCount = 50; // only a property works; rawCheck rejects a list that hit the cap
     // Expect: 100-continue and other expectations: never answer 100, always reject.
     const expect = (req, res) => reply(res, rawCheck(req, bound) || 417, undefined, undefined, { Connection: 'close' });
@@ -89,22 +98,21 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
     const listen = p => new Promise((res, rej) => { const onErr = e => rej(e); server.once('error', onErr); server.listen(p, '127.0.0.1', () => { server.off('error', onErr); res(); }); });
     try { await listen(port); } catch (e) { if (e.code !== 'EADDRINUSE') throw e; await listen(0); }
     bound = server.address().port;
-    writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: crypto.randomBytes(32).toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
-  } catch (e) { server?.close(); server?.closeAllConnections?.(); await lock.release(); throw e; }
+    writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: key.toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
+  } catch (e) { await sockets.shutdown('close'); server?.close(); server?.closeAllConnections?.(); await lock.release(); throw e; }
 
-  const idle = idleClock(idleMs);
-  const isActive = () => false; // B2: true while a run or a viewer is connected
-  let done, timer;
+  let done, timer, closing = null;
   const closed = new Promise(r => { done = r; });
-  let closing = null;
-  const close = () => closing ??= (async () => {
+  // Order: refuse upgrades and say goodbye, terminate what is left after the grace, close HTTP, then ui.json, then the lock.
+  close = (reason = 'close') => closing ??= (async () => {
     clearInterval(timer);
+    await sockets.shutdown(reason);
     await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections(); });
     if (readHubInfo(real)?.generation === generation) try { fs.unlinkSync(info); } catch {}
     await lock.release(); // last: a new hub can only start after ui.json is gone
     done();
   })();
-  timer = setInterval(() => { if (idle.expired(isActive())) close(); }, checkMs);
+  timer = setInterval(() => { if (idle.expired(sockets.isActive())) close(); }, checkMs);
   timer.unref();
   return { port: bound, generation, close, closed };
 }

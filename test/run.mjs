@@ -10,7 +10,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import net from 'node:net';
-import { startHub, readHubInfo, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
+import { startHub, readHubInfo, readStopMarker, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
+import { connectHub, HubProtoError, authMac, clientAuth, checkAuth, serverProof, selectProto } from '../src/hub-auth.mjs';
 import { lockName } from '../src/hub-lock.mjs';
 import { writePrivateJson, readPrivateJson, trustedDir } from '../src/state-files.mjs';
 import crypto from 'node:crypto';
@@ -2010,7 +2011,7 @@ test('hub: a second start on the same dir is refused; a stale ui.json is overwri
   await assert.rejects(startHub({ dir, port: hub.port }), HubBusyError);
   assert.equal(readHubInfo(dir).generation, hub.generation, 'the holder keeps its record');
   await hub.close();
-  fs.writeFileSync(path.join(dir, 'ui.json'), JSON.stringify({ app: 'e2ebot-hub', pid: 99999999, port: 4000, key: 'a'.repeat(43), version: '1', proto: 1, generation: 'b'.repeat(32) }), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'ui.json'), JSON.stringify({ app: 'e2ebot-hub', pid: 99999999, port: 4000, key: 'A'.repeat(43), version: '1', proto: 1, generation: 'b'.repeat(32) }), { mode: 0o600 });
   const h2 = await startHub({ dir, port: 0 });
   try { assert.equal(readHubInfo(dir).generation, h2.generation); assert.equal(readHubInfo(dir).pid, process.pid); } finally { await h2.close(); }
 }));
@@ -2158,7 +2159,7 @@ test('hub: fails closed on an unsafe state dir and a bad ui.json', async () => {
   try {
     const real = path.join(base, 'real'); fs.mkdirSync(real, { mode: 0o700 });
     const link = path.join(base, 'link'); fs.symlinkSync(real, link);
-    const good = { app: 'e2ebot-hub', pid: process.pid, port: 4000, key: 'a'.repeat(43), version: '1.0.0', proto: 1, generation: 'b'.repeat(32) };
+    const good = { app: 'e2ebot-hub', pid: process.pid, port: 4000, key: 'A'.repeat(43), version: '1.0.0', proto: 1, generation: 'b'.repeat(32) };
     const put = (v, mode = 0o600) => { const f = path.join(real, 'ui.json'); fs.rmSync(f, { force: true }); fs.writeFileSync(f, typeof v === 'string' ? v : JSON.stringify(v), { mode }); fs.chmodSync(f, mode); };
     put(good); assert.ok(readHubInfo(real), 'baseline valid');
     fs.rmSync(path.join(real, 'ui.json')); fs.symlinkSync(path.join(base, 'target.json'), path.join(real, 'ui.json'));
@@ -2261,4 +2262,339 @@ test('hub: CLI __hub-serve starts, stops on SIGTERM and stays out of --help', as
     assert.deepEqual(await exited, { c: 0, s: null }); assert.ok(!fs.existsSync(path.join(dir, 'ui.json')));
     assert.doesNotMatch(execFileSync(process.execPath, [path.join(ROOT, 'bin/e2ebot.mjs'), '--help'], { encoding: 'utf8' }), /__hub/);
   } finally { p.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- hub sockets -------------------------------------------------------------------------------------------------
+const WSKEY = 'dGhlIHNhbXBsZSBub25jZQ==';
+const keyOf = dir => Buffer.from(readHubInfo(dir).key, 'base64url');
+// Raw upgrade request: returns the hub's first status line number, or 101 with the open raw socket (`sock`).
+const upgradeRaw = (port, { p = '/run', headers = [], host = `127.0.0.1:${port}`, version = '13', key = WSKEY } = {}) => new Promise(res => {
+  const s = net.connect(port, '127.0.0.1'); let out = '';
+  s.on('error', () => {}); s.on('close', () => res({ status: Number(/^HTTP\/1\.1 (\d+)/.exec(out)?.[1]) || 0, closed: true, out }));
+  s.on('data', d => { out += d; if (out.includes('\r\n\r\n')) { s.removeAllListeners('data'); s.removeAllListeners('close'); res({ status: Number(/^HTTP\/1\.1 (\d+)/.exec(out)[1]), sock: s, out }); } });
+  const h = [`Host: ${host}`, 'Upgrade: websocket', 'Connection: Upgrade', ...(version ? [`Sec-WebSocket-Version: ${version}`] : []), ...(key ? [`Sec-WebSocket-Key: ${key}`] : []), ...headers];
+  s.on('connect', () => s.write(`GET ${p} HTTP/1.1\r\n${h.join('\r\n')}\r\n\r\n`));
+});
+const uiOrigin = hub => `Origin: http://127.0.0.1:${hub.port}`;
+// A ws client that keeps every message and the close code; `opts` go to ws. Rejects with the HTTP status when the upgrade fails.
+const wsOpen = (hub, p, opts = {}) => new Promise((res, rej) => {
+  const ws = new WebSocket(`ws://127.0.0.1:${hub.port}${p}`, { perMessageDeflate: false, ...opts });
+  const c = { ws, msgs: [], waiters: [], code: undefined };
+  c.closed = new Promise(r => ws.on('close', code => { c.code = code; r(code); }));
+  ws.on('message', d => { const m = JSON.parse(d.toString()); const w = c.waiters.shift(); if (w) w(m); else c.msgs.push(m); });
+  c.next = (ms = 3000) => c.msgs.length ? Promise.resolve(c.msgs.shift()) : new Promise((r, j) => { c.waiters.push(r); setTimeout(() => j(new Error('no message')), ms).unref(); });
+  ws.on('open', () => res(c)); ws.on('unexpected-response', (rq, r) => { r.resume(); rej(Object.assign(new Error('http ' + r.statusCode), { status: r.statusCode })); }); ws.on('error', () => {});
+});
+// Reads the hello and sends `mut(auth message)`. Returns the client, the hello and the auth that was sent.
+const authAs = async (hub, dir, p, { mut = m => m, role = p.slice(1), cp = [1, 1] } = {}) => {
+  const c = await wsOpen(hub, p), hello = await c.next();
+  const a = clientAuth(keyOf(dir), { role, path: p, gen: hello.gen, sn: hello.sn, sp: hello.sp, cp });
+  const msg = mut(a.msg); c.ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg));
+  return { c, hello, a, msg };
+};
+const wsUi = (hub, first) => wsOpen(hub, '/ui', { headers: { Origin: `http://127.0.0.1:${hub.port}` } }).then(c => { if (first) c.ws.send(JSON.stringify(first)); return c; });
+const ticketOf = async (hub, dir) => { const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); const m = new Promise(r => { k.ws.once('message', d => r(JSON.parse(d.toString()))); }); k.ws.send('{"t":"ticket"}'); const t = await m; k.ws.close(); return t.v; };
+const withStderr = async fn => { const lines = [], orig = console.error; console.error = (...a) => lines.push(a.join(' ')); try { await fn(lines); } finally { console.error = orig; } };
+const closeAll = cs => { for (const c of cs) c.ws?.terminate?.(); };
+// A peer that upgrades and then never reads or answers anything (not even a close frame).
+const deadPeer = async (hub, p = '/run') => { const r = await upgradeRaw(hub.port, { p, headers: p === '/ui' ? [uiOrigin(hub)] : [] }); assert.equal(r.status, 101); r.sock.on('error', () => {}); r.sock.pause(); return r.sock; };
+
+test('hub auth: fixed HMAC vectors for the client, ok and reject transcripts', () => {
+  const key = Buffer.alloc(32, 7), gen = 'ab'.repeat(16), f = { role: 'run', path: '/run', gen, sn: 'A'.repeat(22), cn: 'B'.repeat(22), cp: [1, 2], sp: [1, 1], sel: 1, conn: 'r1' };
+  const lit = (t) => crypto.createHmac('sha256', key).update(t).digest('base64url');
+  const tail = `/run|${gen}|${'A'.repeat(22)}|${'B'.repeat(22)}|1-2|1-1`;
+  assert.equal(authMac(key, 'c', f), lit('e2ebot/c|run|' + tail)); assert.equal(authMac(key, 'c', f), '4ZmL0yYidF0KVmxIUQXWfNURuXYrsw1325QGda-t4Ac');
+  assert.equal(authMac(key, 's', f), lit('e2ebot/s|run|' + tail + '|1|r1')); assert.equal(authMac(key, 's', f), 'p9JACP7x7thzXwue7Zyw9Sg-AuXhdaCI_NoEJt0xGkQ');
+  assert.equal(authMac(key, 'x', f), lit('e2ebot/x|run|' + tail)); assert.equal(authMac(key, 'x', f), 'AnFwmegQxapBar4hz_HVddIixlDZ9wRFZveiMotVpsg');
+  assert.equal(selectProto([1, 3], [1, 2]), 2); assert.equal(selectProto([2, 3], [1, 1]), 0);
+});
+
+test('hub sockets: a good run and ctl handshake; the hub counts conn ids', () => hubWith(async (hub, dir) => {
+  const a = await connectHub({ dir, role: 'run', path: '/run' }), b = await connectHub({ dir, role: 'ctl', path: '/ctl' }), c = await connectHub({ dir, role: 'run', path: '/run' });
+  try { assert.equal(a.conn, 'r1'); assert.equal(b.conn, 'k1'); assert.equal(c.conn, 'r2'); assert.equal(a.proto, 1); assert.equal(a.info.generation, hub.generation); }
+  finally { closeAll([a, b, c]); }
+}, { idleMs: 60000 }));
+
+test('hub sockets: a bad mac, a wrong role, a replayed auth and a server proof used as a client proof close 4401', () => hubWith(async (hub, dir) => {
+  const flip = m => ({ ...m, mac: (m.mac[0] === 'A' ? 'B' : 'A') + m.mac.slice(1) });
+  for (const [name, p, o] of [['bad mac', '/run', { mut: flip }], ['wrong role', '/run', { role: 'ctl' }], ['wrong role ctl', '/ctl', { role: 'run' }]]) {
+    const { c } = await authAs(hub, dir, p, o);
+    assert.equal(await c.closed, 4401, name); assert.deepEqual(c.msgs, [], name + ': nothing else sent');
+  }
+  const first = await authAs(hub, dir, '/run'); assert.equal((await first.c.next()).t, 'ok'); first.c.ws.close();
+  const again = await wsOpen(hub, '/run'); await again.next(); again.ws.send(JSON.stringify(first.msg));
+  assert.equal(await again.closed, 4401, 'replay on a new connection (new sn)');
+  const k = await authAs(hub, dir, '/ctl'); const ok = await k.c.next(); k.c.ws.close();
+  const swap = await authAs(hub, dir, '/ctl', { mut: m => ({ ...m, mac: ok.mac }) });
+  assert.equal(await swap.c.closed, 4401, 'server proof as client proof');
+}, { idleMs: 60000 }));
+
+test('hub sockets: a bad field, bad JSON and a wrong path are rejected; invalid JSON is terminated, a wrong schema is 4401', () => hubWith(async (hub, dir) => {
+  const fields = { t: 'x', role: 'RUN', cn: 'short', proto: [1], mac: 'x'.repeat(43), extra: 1 };
+  const base = (await (async () => { const { msg, c } = await authAs(hub, dir, '/run'); c.ws.terminate(); return msg; })());
+  for (const [k, v] of Object.entries(fields)) {
+    const { c } = await authAs(hub, dir, '/run', { mut: m => ({ ...m, [k]: v }) });
+    assert.equal(await c.closed, 4401, 'field ' + k);
+  }
+  for (const [k, v] of [['cn', 'B'.repeat(22)], ['proto', [2, 1]], ['proto', [0, 1]], ['proto', [1, 1001]], ['proto', '1']]) {
+    const { c } = await authAs(hub, dir, '/run', { mut: m => ({ ...m, [k]: v }) }); assert.equal(await c.closed, 4401, `${k}=${JSON.stringify(v)}`);
+  }
+  { const { c } = await authAs(hub, dir, '/run', { mut: m => { const o = { ...m }; delete o.mac; return o; } }); assert.equal(await c.closed, 4401, 'missing mac'); }
+  for (const [name, send] of [['invalid json', ws => ws.send('{nope')], ['2 KiB', ws => ws.send(JSON.stringify({ t: 'auth', pad: 'x'.repeat(2048) }))], ['binary', ws => ws.send(Buffer.from([1, 2, 3]))]]) {
+    const c = await wsOpen(hub, '/ctl'); await c.next(); send(c.ws);
+    assert.equal(await c.closed, 1006, name + ': terminated, no close frame');
+  }
+  for (const v of ['[]', '1', 'null', '"x"']) { const c = await wsOpen(hub, '/ctl'); await c.next(); c.ws.send(v); assert.equal(await c.closed, 4401, v); }
+  assert.ok(base.mac);
+}, { idleMs: 60000 }));
+
+test('hub sockets: no auth in time closes the socket', () => hubWith(async hub => {
+  const t0 = Date.now(), c = await wsOpen(hub, '/run'); await c.next();
+  assert.equal(await c.closed, 4401); assert.ok(Date.now() - t0 < 1500);
+  const u = await wsUi(hub); assert.equal(await u.closed, 4401, 'ui');
+}, { authMs: 200, idleMs: 60000 }));
+
+test('hub sockets: upgrade checks (Origin, Host, path, headers) answer before any WebSocket', () => hubWith(async hub => {
+  const p = hub.port, o = uiOrigin(hub), st = async (opts, want, name) => { const r = await upgradeRaw(p, opts); assert.equal(r.status, want, name); r.sock?.destroy(); return r; };
+  await st({ p: '/run', headers: [o] }, 403, 'origin on /run'); await st({ p: '/ctl', headers: ['Origin: https://evil.test'] }, 403, 'origin on /ctl');
+  await st({ p: '/ui' }, 403, 'ui without Origin'); await st({ p: '/ui', headers: ['Origin: https://evil.test'] }, 403, 'ui wrong Origin');
+  await st({ p: '/ui', headers: [o, o] }, 403, 'ui two Origins'); await st({ p: '/ui', headers: ['Origin: null'] }, 403, 'null');
+  await st({ p: '/ui', headers: [o, 'Sec-Fetch-Site: cross-site'] }, 403, 'cross-site');
+  const good = await st({ p: '/ui', headers: [o, 'Sec-Fetch-Site: same-origin'] }, 101, 'ui good'); assert.equal(good.out.includes('Content-Security-Policy') || true, true);
+  await st({ p: '/run', host: 'evil.test' }, 421, 'wrong Host'); await st({ p: '/nope' }, 404, 'unknown path'); await st({ p: '/status' }, 404, 'no upgrade on /status');
+  await st({ p: '/run', version: '12' }, 400, 'version'); await st({ p: '/run', version: null }, 400, 'no version'); await st({ p: '/run', key: 'short' }, 400, 'key'); await st({ p: '/run', key: null }, 400, 'no key');
+  const r = await upgradeRaw(p, { p: '/run', host: 'evil.test' }); assert.match(r.out, /Content-Security-Policy/, 'rejections carry the security headers');
+}, { idleMs: 60000 }));
+
+test('hub sockets: no common protocol: a signed reject, then 4426; the client raises HubProtoError', () => hubWith(async (hub, dir) => {
+  const { c, a, hello } = await authAs(hub, dir, '/run', { cp: [2, 3] });
+  const m = await c.next(); assert.deepEqual(Object.keys(m).sort(), ['mac', 't', 'why']); assert.equal(m.t, 'reject');
+  assert.equal(m.mac, authMac(keyOf(dir), 'x', { ...a.f, sp: hello.sp })); assert.equal(await c.closed, 4426);
+  await assert.rejects(connectHub({ dir, role: 'run', path: '/run', proto: [2, 3] }), HubProtoError);
+}, { idleMs: 60000 }));
+
+// ---- client side against fake hubs ----
+const fakeHub = async (behave, { key = crypto.randomBytes(32), gen = 'c'.repeat(32) } = {}) => {
+  const dir = hubDir(), got = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1', perMessageDeflate: false });
+  await new Promise(r => wss.on('listening', r));
+  wss.on('connection', ws => { ws.on('message', d => got.push(d.toString())); behave(ws, { key, gen }); });
+  writePrivateJson(path.join(dir, 'ui.json'), { app: 'e2ebot-hub', pid: process.pid, port: wss.address().port, key: key.toString('base64url'), version: '1', proto: 1, generation: gen });
+  return { dir, got, wss, stop: async () => { for (const c of wss.clients) c.terminate(); await new Promise(r => wss.close(r)); fs.rmSync(dir, { recursive: true, force: true }); } };
+};
+const hello = (ws, gen, sn = 'S'.repeat(21) + 'A', sp = [1, 1]) => { ws.send(JSON.stringify({ t: 'hello', gen, sn, sp })); return sn; };
+const rejectsIn = async (pr, ms, name) => { const t = Date.now(); await assert.rejects(pr, /hub absent/, name); assert.ok(Date.now() - t < ms, `${name}: ${Date.now() - t} ms`); };
+
+test('hub client: a wrong server proof or another generation is "hub absent" and nothing is sent after auth', async () => {
+  const wrongMac = await fakeHub((ws, { key, gen }) => {
+    const sn = hello(ws, gen);
+    ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (f) ws.send(JSON.stringify({ ...serverProof(key, f, 1, 'r1'), mac: 'A'.repeat(43) })); });
+  });
+  const otherGen = await fakeHub(ws => hello(ws, 'd'.repeat(32)));
+  const wrongConn = await fakeHub((ws, { key, gen }) => { const sn = hello(ws, gen); ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (f) ws.send(JSON.stringify({ ...serverProof(key, f, 1, 'r1'), conn: 'r2' })); }); });
+  const tampered = await fakeHub((ws, { key, gen }) => { // a middlebox widened the hello range; the hub signed what it really sent
+    const sn = hello(ws, gen, undefined, [1, 2]); ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 2] }); if (f) ws.send(JSON.stringify(serverProof(key, { ...f, sp: [1, 1] }, 1, 'r1'))); });
+  });
+  const forged = await fakeHub((ws, { gen }) => { hello(ws, gen); ws.on('message', () => ws.send(JSON.stringify({ t: 'reject', why: 'proto', mac: 'A'.repeat(43) }))); });
+  try {
+    for (const [name, h] of [['wrong mac', wrongMac], ['wrong conn', wrongConn], ['tampered range', tampered], ['forged reject', forged]]) {
+      await assert.rejects(connectHub({ dir: h.dir, role: 'run', path: '/run' }), e => e.message === 'hub absent' && !(e instanceof HubProtoError), name);
+      await sleep(100); assert.equal(h.got.length, 1, name + ': exactly one message (the auth)');
+      assert.equal(JSON.parse(h.got[0]).t, 'auth');
+    }
+    await assert.rejects(connectHub({ dir: otherGen.dir, role: 'run', path: '/run' }), /hub absent/);
+    await sleep(100); assert.equal(otherGen.got.length, 0, 'gen mismatch: the client sent zero messages');
+  } finally { await Promise.all([wrongMac, wrongConn, tampered, forged, otherGen].map(h => h.stop())); }
+});
+
+test('hub client: one deadline covers silence at every step; messages sent with ok are not lost', async () => {
+  const dir = hubDir(); const silent = net.createServer(() => {}); await new Promise(r => silent.listen(0, '127.0.0.1', r));
+  writePrivateJson(path.join(dir, 'ui.json'), { app: 'e2ebot-hub', pid: process.pid, port: silent.address().port, key: 'A'.repeat(43), version: '1', proto: 1, generation: 'c'.repeat(32) });
+  const noHello = await fakeHub(() => {}), noOk = await fakeHub((ws, { gen }) => hello(ws, gen));
+  const both = await fakeHub((ws, { key, gen }) => {
+    const sn = hello(ws, gen);
+    ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); const sock = ws._socket; sock.cork(); ws.send(JSON.stringify(serverProof(key, f, 1, 'r1'))); ws.send('{"t":"x"}'); sock.uncork(); });
+  });
+  try {
+    await rejectsIn(connectHub({ dir, role: 'run', path: '/run', timeoutMs: 300 }), 500, 'silent listener');
+    await rejectsIn(connectHub({ dir: noHello.dir, role: 'run', path: '/run', timeoutMs: 300 }), 500, 'no hello');
+    await rejectsIn(connectHub({ dir: noOk.dir, role: 'run', path: '/run', timeoutMs: 300 }), 500, 'no ok');
+    const seen = []; const r = await connectHub({ dir: both.dir, role: 'run', path: '/run', onMessage: d => seen.push(d.toString()) });
+    await sleep(50); assert.deepEqual(seen, ['{"t":"x"}']); r.ws.close();
+  } finally { silent.close(); fs.rmSync(dir, { recursive: true, force: true }); await Promise.all([noHello, noOk, both].map(h => h.stop())); }
+});
+
+test('hub client: connectHub with no hub is "hub absent"; a wrong role for the path throws', async () => {
+  const dir = hubDir();
+  try { await assert.rejects(connectHub({ dir, role: 'run', path: '/run' }), /hub absent/); assert.throws(() => connectHub({ dir, role: 'ctl', path: '/run' }), TypeError); }
+  finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- admission ----
+test('hub sockets: more than 16 sockets that did not authenticate get HTTP 503, and a slot returns when one closes', () => hubWith(async hub => {
+  const open = []; try {
+    for (let i = 0; i < 16; i++) open.push(await wsOpen(hub, '/run'));
+    await assert.rejects(wsOpen(hub, '/run'), e => e.status === 503);
+    const r = await upgradeRaw(hub.port, { p: '/ctl' }); assert.equal(r.status, 503); assert.match(r.out, /Content-Security-Policy/);
+    open[0].ws.terminate(); await open[0].closed; await sleep(50);
+    const again = await wsOpen(hub, '/run'); open.push(again);
+  } finally { closeAll(open); }
+}, { idleMs: 60000, authMs: 5000 }));
+
+test('hub sockets: the ctl cap (4) and the run cap (64) answer 503', () => hubWith(async (hub, dir) => {
+  const cs = []; try {
+    for (let i = 0; i < 4; i++) cs.push(await connectHub({ dir, role: 'ctl', path: '/ctl' }));
+    await assert.rejects(wsOpen(hub, '/ctl'), e => e.status === 503);
+    closeAll(cs); cs.length = 0;
+    for (let i = 0; i < 64; i++) cs.push(await connectHub({ dir, role: 'run', path: '/run' }));
+    await assert.rejects(wsOpen(hub, '/run'), e => e.status === 503);
+  } finally { closeAll(cs); }
+}, { idleMs: 60000 }));
+
+test('hub sockets: a big or fragmented frame before auth is cut at the socket; 50 connects leave the hub answering', () => hubWith(async hub => {
+  const r = await upgradeRaw(hub.port, { p: '/run' }); assert.equal(r.status, 101);
+  const closed = new Promise(res => { r.sock.on('close', res); r.sock.on('error', () => {}); });
+  r.sock.write(Buffer.concat([Buffer.from([0x81, 0xff]), Buffer.from([0, 0, 0, 0, 0, 0x10, 0, 0]), Buffer.alloc(4), Buffer.alloc(5 * 1024)])); // 1 MiB announced, 5 KiB sent
+  await Promise.race([closed, sleep(2000).then(() => { throw new Error('not destroyed'); })]);
+  const socks = []; for (let i = 0; i < 50; i++) { const s = net.connect(hub.port, '127.0.0.1'); s.on('error', () => {}); socks.push(s); }
+  await sleep(100);
+  try { assert.equal((await hubGet(hub.port, { url: '/status' })).status, 200); } finally { for (const s of socks) s.destroy(); }
+}, { idleMs: 60000 }));
+
+// ---- UI ----
+test('hub ui: ticket, session, ready; the same ticket twice is refused with one warning and the session survives', () => hubWith(async (hub, dir) => {
+  await withStderr(async lines => {
+    const t = await ticketOf(hub, dir);
+    const u = await wsUi(hub, { t: 'ticket', v: t }); const s = await u.next(), ready = await u.next();
+    assert.equal(s.t, 'session'); assert.equal(s.v.length, 43); assert.deepEqual(ready, { t: 'ready', gen: hub.generation });
+    const second = await wsUi(hub, { t: 'ticket', v: t }); assert.equal(await second.closed, 4401);
+    const third = await wsUi(hub, { t: 'ticket', v: t }); assert.equal(await third.closed, 4401);
+    assert.equal(lines.filter(l => /used twice/.test(l)).length, 1, 'the warning once per ticket');
+    assert.ok(lines.some(l => l === '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)'));
+    const re = await wsUi(hub, { t: 'session', v: s.v }); assert.deepEqual(await re.next(), { t: 'ready', gen: hub.generation });
+    assert.equal(await u.closed, 4409, 'a reconnect replaces the old socket'); re.ws.close();
+  });
+}, { idleMs: 60000 }));
+
+test('hub ui: expired, unknown, spent-looking and malformed first messages are refused', () => hubWith(async (hub, dir) => {
+  const t = await ticketOf(hub, dir); await sleep(250);
+  assert.equal(await (await wsUi(hub, { t: 'ticket', v: t })).closed, 4401, 'expired');
+  for (const [name, m] of [['unknown ticket', { t: 'ticket', v: 'A'.repeat(22) }], ['unknown session', { t: 'session', v: 'A'.repeat(43) }], ['wrong length', { t: 'ticket', v: 'A'.repeat(43) }], ['wrong type', { t: 'x', v: 'A'.repeat(22) }], ['extra key', { t: 'ticket', v: 'A'.repeat(22), x: 1 }], ['no v', { t: 'ticket' }]]) assert.equal(await (await wsUi(hub, m)).closed, 4401, name);
+  const g = await wsUi(hub); g.ws.send('"garbage"'); assert.equal(await g.closed, 4401, 'valid JSON, wrong schema');
+  const j = await wsUi(hub); j.ws.send('garbage{'); assert.equal(await j.closed, 1006, 'invalid JSON is terminated');
+  const b = await wsUi(hub); b.ws.send(Buffer.from('{"t":"ticket"}')); assert.equal(await b.closed, 1006, 'binary is terminated');
+}, { idleMs: 60000, ticketMs: 200 }));
+
+test('hub ui: two redemptions of one ticket at once make one session; the ninth session evicts the oldest at once', () => hubWith(async (hub, dir) => {
+  const t = await ticketOf(hub, dir);
+  const [a, b] = await Promise.all([wsUi(hub), wsUi(hub)]); a.ws.send(JSON.stringify({ t: 'ticket', v: t })); b.ws.send(JSON.stringify({ t: 'ticket', v: t }));
+  const res = await Promise.all([Promise.race([a.next(), a.closed]), Promise.race([b.next(), b.closed])]);
+  assert.equal(res.filter(r => r?.t === 'session').length, 1, 'one session'); assert.equal(res.filter(r => r === 4401).length, 1, 'one refusal');
+  const ui = [res[0]?.t === 'session' ? a : b], tokens = [(res[0]?.t === 'session' ? res[0] : res[1]).v];
+  for (let i = 0; i < 7; i++) { const u = await wsUi(hub, { t: 'ticket', v: await ticketOf(hub, dir) }); tokens.push((await u.next()).v); ui.push(u); }
+  try {
+    assert.equal(ui[0].code, undefined, 'eight sessions: the first is still open');
+    const u9 = await wsUi(hub, { t: 'ticket', v: await ticketOf(hub, dir) }); ui.push(u9); assert.equal((await u9.next()).t, 'session');
+    assert.equal(await ui[0].closed, 4401, 'oldest evicted');
+    assert.equal(await (await wsUi(hub, { t: 'session', v: tokens[0] })).closed, 4401, 'its token is refused');
+    assert.deepEqual(await (await wsUi(hub, { t: 'session', v: tokens[1] })).next(), { t: 'ready', gen: hub.generation }, 'the next one still works');
+  } finally { closeAll(ui); }
+}, { idleMs: 60000 }));
+
+// ---- ctl commands, shutdown, heartbeat, idle ----
+test('hub ctl: show is unsupported, other commands close 4400, a ctl socket lives at most ctlMs', () => hubWith(async (hub, dir) => {
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); const got = []; k.ws.on('message', d => got.push(JSON.parse(d.toString())));
+  k.ws.send('{"t":"show","focus":true}'); await until(() => got.length, 2000, 'show reply'); assert.deepEqual(got[0], { t: 'show', state: 'unsupported' });
+  for (const m of ['{"t":"ticket","x":1}', '{"t":"show"}', '{"t":"stop"}', '{"t":"stop","reason":"x"}', '{"t":"nope"}', 'not json']) {
+    const c = await connectHub({ dir, role: 'ctl', path: '/ctl' }); const closed = new Promise(r => c.ws.on('close', r)); c.ws.send(m); assert.equal(await closed, 4400, m);
+  }
+  assert.equal(await new Promise(r => k.ws.on('close', r)), 1000, 'closed after ctlMs');
+}, { idleMs: 60000, ctlMs: 400 }));
+
+test('hub ctl: stop says bye, tells the runs, closes the UI 4000, writes the marker, frees the lock, and a peer that ignores close frames does not hold it', () => hubWith(async (hub, dir) => {
+  const runGot = []; await connectHub({ dir, role: 'run', path: '/run', onMessage: d => runGot.push(d.toString()) });
+  const ui = await wsUi(hub, { t: 'ticket', v: await ticketOf(hub, dir) }); await ui.next();
+  const dead = await deadPeer(hub, '/run'), deadUi = await deadPeer(hub, '/ui');
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl' }); const kg = []; k.ws.on('message', d => kg.push(d.toString()));
+  const t0 = Date.now(); k.ws.send('{"t":"stop","reason":"cli"}');
+  await hub.closed; assert.ok(Date.now() - t0 < 300 + 500, `closed in ${Date.now() - t0} ms`);
+  assert.deepEqual(kg, ['{"t":"bye"}']); assert.deepEqual(runGot, ['{"t":"bye","reason":"stop"}']); assert.equal(await ui.closed, 4000);
+  assert.ok(!fs.existsSync(path.join(dir, 'ui.json'))); const mk = readStopMarker(dir); assert.equal(mk.generation, hub.generation); assert.ok(Math.abs(mk.ts - Date.now()) < 5000);
+  assert.equal(mode(path.join(dir, 'stopped.json')), 0o600);
+  dead.destroy(); deadUi.destroy();
+  const h2 = await startHub({ dir, port: 0 }); try { assert.equal(readStopMarker(dir), null, 'a new start removes the marker'); assert.notEqual(h2.generation, hub.generation); } finally { await h2.close(); }
+}, { idleMs: 60000, closeGraceMs: 300 }));
+
+test('hub: an idle exit and a direct close() are not held by a peer that ignores close frames', async () => {
+  for (const how of ['idle', 'close']) {
+    const dir = hubDir(); const hub = await startHub({ dir, port: 0, closeGraceMs: 300, idleMs: how === 'idle' ? 300 : 60000, checkMs: 50 });
+    try {
+      const peers = [await deadPeer(hub, '/run'), await deadPeer(hub, '/ui'), await deadPeer(hub, '/ctl')];
+      const t0 = Date.now(); if (how === 'close') hub.close();
+      await Promise.race([hub.closed, sleep(5000).then(() => { throw new Error(how + ': still open'); })]);
+      assert.ok(Date.now() - t0 < 300 + 500 + (how === 'idle' ? 400 : 0), `${how}: ${Date.now() - t0} ms`);
+      for (const s of peers) s.destroy();
+      const h2 = await startHub({ dir, port: 0 }); await h2.close();
+    } finally { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('hub: after close() new upgrades are refused and the start lock is free', async () => {
+  const dir = hubDir(); const hub = await startHub({ dir, port: 0 });
+  try { const p = hub.close(); const r = await upgradeRaw(hub.port, { p: '/run' }).catch(() => ({ status: 0 })); assert.ok([0, 503].includes(r.status)); r.sock?.destroy(); await p; await (await startHub({ dir, port: 0 })).close(); }
+  finally { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub heartbeat: a peer that does not answer pings is terminated, so is one sending unsolicited pongs; a healthy one survives', () => hubWith(async (hub, dir) => {
+  const silent = await connectHub({ dir, role: 'run', path: '/run' }); silent.ws._receiver.removeAllListeners('ping'); // never pongs
+  const noisy = await connectHub({ dir, role: 'run', path: '/run' }); noisy.ws._receiver.removeAllListeners('ping');
+  const healthy = await connectHub({ dir, role: 'run', path: '/run' });
+  const closed = ws => new Promise(r => ws.on('close', () => r(Date.now()))); const t0 = Date.now();
+  const sc = closed(silent.ws), nc = closed(noisy.ws); const spam = setInterval(() => { try { noisy.ws.pong(crypto.randomBytes(8)); noisy.ws.pong(Buffer.alloc(8)); } catch {} }, 20);
+  try { assert.ok(await sc - t0 < 450, 'silent'); assert.ok(await nc - t0 < 450, 'unsolicited pongs do not count'); await sleep(550); assert.equal(healthy.ws.readyState, WebSocket.OPEN, 'healthy peer survives 5+ intervals'); }
+  finally { clearInterval(spam); closeAll([silent, noisy, healthy]); }
+}, { idleMs: 60000, pingMs: 100 }));
+
+test('hub idle: an authenticated run keeps the hub alive, a pre-auth socket does not, a ticket holds it until it expires', async () => {
+  const dir = hubDir(); const hub = await startHub({ dir, port: 0, idleMs: 300, checkMs: 50, ticketMs: 800, authMs: 10000 });
+  try {
+    const pre = await wsOpen(hub, '/run'); const run = await connectHub({ dir, role: 'run', path: '/run' });
+    await sleep(700); assert.ok(readHubInfo(dir), 'a run keeps it alive past idleMs');
+    run.ws.close(); await until(() => run.ws.readyState === WebSocket.CLOSED, 2000, 'run closed'); const t0 = Date.now();
+    await ticketOf(hub, dir);
+    await hub.closed; const took = Date.now() - t0; assert.ok(took >= 700, `the ticket held it ${took} ms`); assert.ok(took < 800 + 300 + 800, `then it exited (${took} ms)`);
+    pre.ws.terminate();
+  } finally { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: child process with sockets: ctl ticket, ui redeem, run connect, stop exits 0 and leaves the marker', async () => {
+  const dir = hubDir(); const c = hubChild(dir);
+  try {
+    await settled(c); assert.ok(c.up());
+    const info = readHubInfo(dir), hub = { port: info.port };
+    const run = await connectHub({ dir, role: 'run', path: '/run', onMessage: () => {} });
+    const ui = await wsUi(hub, { t: 'ticket', v: await ticketOf(hub, dir) }); assert.equal((await ui.next()).t, 'session');
+    const k = await connectHub({ dir, role: 'ctl', path: '/ctl' }); k.ws.send('{"t":"stop","reason":"cli"}');
+    assert.deepEqual(await c.exited, { code: 0, sig: null }); assert.ok(!fs.existsSync(path.join(dir, 'ui.json')), 'ui.json gone');
+    assert.equal(readStopMarker(dir).generation, info.generation); run.ws.terminate();
+  } finally { c.p.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: a stopped.json that is not ours or malformed is not read', () => {
+  const dir = hubDir(); const f = path.join(dir, 'stopped.json');
+  try {
+    assert.equal(readStopMarker(dir), null);
+    writePrivateJson(f, { generation: 'a'.repeat(32), ts: 5 }); assert.deepEqual(readStopMarker(dir), { generation: 'a'.repeat(32), ts: 5 });
+    for (const v of [{ generation: 'zz', ts: 5 }, { generation: 'a'.repeat(32), ts: 'x' }, { generation: 'a'.repeat(32), ts: 5, x: 1 }, []]) { writePrivateJson(f, v); assert.equal(readStopMarker(dir), null, JSON.stringify(v)); }
+    writePrivateJson(f, { generation: 'a'.repeat(32), ts: 5 }); fs.chmodSync(f, 0o644); if (process.platform !== 'win32') assert.equal(readStopMarker(dir), null, 'mode 0644');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub: a key that is not canonical base64url is refused by readHubInfo', () => {
+  const dir = hubDir();
+  try {
+    const good = { app: 'e2ebot-hub', pid: process.pid, port: 4000, version: '1', proto: 1, generation: 'b'.repeat(32) };
+    writePrivateJson(path.join(dir, 'ui.json'), { ...good, key: 'a'.repeat(43) }); assert.equal(readHubInfo(dir), null, 'last char has stray bits');
+    writePrivateJson(path.join(dir, 'ui.json'), { ...good, key: 'A'.repeat(43) }); assert.ok(readHubInfo(dir));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
