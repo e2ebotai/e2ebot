@@ -14,6 +14,8 @@ npx e2ebot demo
 The first time, Chrome asks whether **e2ebot.ai** may reach apps on this device (Local Network Access). Allow it.
 
 The dashboard moved from https://e2e.bot to https://e2ebot.ai in 0.5.0. Older versions do not work with it: update.
+Since 0.6.0 the bare https://e2ebot.ai/ never shows a run (it only says whether runs exist): the links of 0.5.0, which
+leave out `?port=8787`, need an update too.
 
 ## Install
 
@@ -92,7 +94,7 @@ computer and links to `/local`. The bare `https://e2ebot.ai/` (no `?port=`) neve
 and says "Tests are running" under that banner, or shows how to start one. Neither page is counted as a viewer: they do
 not keep an idle index alive.
 
-Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`; both are gone.
+Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`; both are gone (`/runs` answers 404).
 
 A run captures frames only while a dashboard watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.
