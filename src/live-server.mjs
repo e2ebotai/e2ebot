@@ -4,7 +4,7 @@
 // DNS rebinding). Any local process can still connect: do not stream what other local users must not see.
 import http from 'node:http';
 import { withLegacyEnv } from './legacy-env.mjs';
-import fs from 'node:fs';
+import { createRunState } from './run-state.mjs';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { registerRun, defaultLabel, cleanLabel } from './runs.mjs';
@@ -13,21 +13,14 @@ export const DEFAULT_PORT = 0; // any free port
 export const DEFAULT_ORIGIN = 'https://e2ebot.ai';
 const HIGH = 256 * 1024; // per-socket backlog above which frames are coalesced (latest frame per tab wins)
 const MAX_TEXT_BACKLOG = 4 * 1024 * 1024; // a viewer this far behind is dropped (it reconnects and gets a snapshot)
-const MAX_LOG_BACKLOG = 4 * 1024 * 1024; // JSONL lines are dropped (and counted) while the disk is this far behind
-const MAX_EVENTS = 300;
-const MAX_EVENT_BYTES = 4096;
-const MAX_FIELD = 2048;
 // Remote input (interactive mode only). See docs/remote-input.md.
 const MAX_PRE_HELLO = 1024; // bytes a socket may send before it holds control
-const MAX_INPUT_QUEUE = 256; // per tab; overflow drops the queue and releases held buttons and keys
-const INPUT_TIMEOUT = 2000; // ms a single dispatch may take before the queue moves on
 /**
  * Was `seq` issued in the current block epoch? `last` is the newest seq sent, `start` the first of the epoch (u32 arithmetic,
  * as the seq counter itself wraps). 0 is never issued (the counter skips it).
  * Accepted limit: an epoch longer than 2^31 frames (about 2 years at 30 fps) is not handled.
  */
 export const issuedInEpoch = (seq, last, start) => seq >= 1 && ((last - start) >>> 0) < 0x80000000 && ((last - seq) >>> 0) <= ((last - start) >>> 0);
-const FRAME_METAS = 64; // geometry of the last frames sent per tab, looked up by the seq an input names
 const MIN_VIEW = [320, 240], MAX_VIEW = [2560, 1600]; // device pixels of the controlled card's picture
 const MOUSE_ACTIONS = new Set(['move', 'down', 'up']);
 const BUTTONS = new Set(['left', 'middle', 'right', 'none']);
@@ -101,16 +94,14 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   const allowedSet = new Set(allowed);
   const dash = new URL(dashboardUrl || allowed[0] + '/');
   if (!allowedSet.has(dash.origin)) throw new Error(`e2ebot: dashboardUrl ${dash.href} is not on an allowed origin`);
-  let boundPort = null, closed = false, closing = null, nextTab = 1, nextWin = 1, logStream = null, logBroken = false, logDropped = 0;
+  let boundPort = null, closed = false, closing = null;
   const viewerCbs = new Set(); let watched = false; // listeners of the 0 -> 1 / 1 -> 0 change of the open viewers
-  const tabs = new Map(); const gone = new Set(); const events = []; const clients = new Set(); const waiters = new Set();
+  const clients = new Set(); const waiters = new Set();
   const stats = { framesSent: 0, framesSkipped: 0, rejected: 0, accepted: 0, viewersDropped: 0, logLinesDropped: 0, inputs: 0, inputsDropped: 0 };
   // Interactive mode: a single-use claim token (in the dashboard URL fragment), exchanged on the first hello for a
   // session token that reconnects of that dashboard reuse. Tokens are compared as SHA-256 digests (constant time).
   let claim = interactive ? token() : null, spent = null; const sessions = [];
-  const handlers = new Map(); // tabId -> input handler (attach.mjs)
   const owners = new Map(); // tabId -> the socket controlling it
-  const queues = new Map(); // tabId -> { q, busy }
   const server = http.createServer((q, r) => r.writeHead(404).end('e2ebot live server: connect a dashboard to /live'));
   const wss = new WebSocketServer({
     server, path: '/live', maxPayload: interactive ? 16384 : 1024, // read-only viewers never need to send data
@@ -122,51 +113,29 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   });
   wss.on('error', () => {}); // http server errors (EADDRINUSE...) are re-emitted here; listen() reports them
 
-  // JSONL log: tab, event, blocked and closed messages (not snapshots, not frames), one JSON object per line.
-  const disableLog = msg => { logBroken = true; console.error('[e2ebot] log file disabled: ' + msg); try { logStream?.destroy(); } catch {} logStream = null; };
-  const log = t => {
-    if (!logFile || logBroken) return;
-    if (!logStream) {
-      try {
-        // Non-blocking open (a FIFO with no reader must not stall the run), regular files only, and private or not at
-        // all: a file that cannot be made 0600 (owned by someone else...) is not written.
-        const C = fs.constants;
-        // Where O_NOFOLLOW does not exist (Windows), refuse a symlink up front.
-        if (!C.O_NOFOLLOW) { try { if (fs.lstatSync(logFile).isSymbolicLink()) throw new Error('is a symlink'); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
-        const fd = fs.openSync(logFile, C.O_WRONLY | C.O_APPEND | C.O_CREAT | (C.O_NONBLOCK ?? 0) | (C.O_NOFOLLOW ?? 0), 0o600);
-        try {
-          if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');
-          fs.fchmodSync(fd, 0o600);
-          logStream = fs.createWriteStream(logFile, { fd });
-        } catch (e) { fs.closeSync(fd); throw new Error(`${logFile} cannot be made private (0600): ${e.message}`, { cause: e }); }
-        logStream.on('error', e => disableLog(e.message));
-      } catch (e) { return disableLog(e.message); }
-    }
-    if (logStream.writableLength > MAX_LOG_BACKLOG) {
-      if (!logDropped++) console.error('[e2ebot] log file is falling behind: dropping lines');
-      stats.logLinesDropped++; return;
-    }
-    logStream.write(t + '\n');
-  };
-  // Frame message: [1][u16 len][tabId][jpeg], or in interactive mode [2][u16 len][tabId][u32 seq][jpeg] (the seq an
-  // input names to say which frame the person saw).
-  const header = (tabId, seq) => {
-    const id = Buffer.from(tabId); const n = seq === undefined ? 0 : 4; const h = Buffer.alloc(3 + id.length + n);
-    h[0] = n ? 2 : 1; h.writeUInt16BE(id.length, 1); id.copy(h, 3); if (n) h.writeUInt32BE(seq >>> 0, 3 + id.length); return h;
-  };
+  // Frame sends and the snapshot come from the run state; it reaches the viewers only through these hooks.
+  const st = createRunState({
+    runId, label, logFile, interactive, stats,
+    hooks: {
+      closed: () => closed,
+      send: t => { for (const c of clients) sendText(c, t); },
+      sendFrame: (tabId, msg) => {
+        for (const c of clients) {
+          if (c.readyState !== 1) continue;
+          if (c.bufferedAmount > HIGH) { c.pending.set(tabId, msg); stats.framesSkipped++; continue; }
+          c.pending.delete(tabId); c.send(msg); stats.framesSent++;
+        }
+      },
+      dropPending: tabId => { for (const c of clients) c.pending.delete(tabId); },
+      releaseOwner: tabId => { const o = owners.get(tabId); if (o) release(tabId, o); },
+    },
+  });
+  const { tabs, gone, isBlocked } = st;
   const sendText = (c, t) => {
     if (c.readyState !== 1) return;
     if (c.bufferedAmount > MAX_TEXT_BACKLOG) { stats.viewersDropped++; c.terminate(); return; }
     c.send(t);
   };
-  const bcastText = t => { log(t); for (const c of clients) sendText(c, t); };
-  const bcast = o => bcastText(JSON.stringify(o));
-  // win and opener are ids only (never URLs); opener only when known.
-  const where = t => ({ ...(t.win ? { win: t.win } : {}), ...(t.opener ? { opener: t.opener } : {}) });
-  const tabInfo = t => ({ tabId: t.tabId, url: t.url, title: t.title, status: t.status, ...where(t) });
-  const blockedMsg = t => ({ type: 'blocked', tabId: t.tabId, url: t.url, ...where(t) });
-  const tab = id => { let t = tabs.get(id); if (!t) tabs.set(id, t = { tabId: id, url: '', title: '', status: 'open', frame: null }); return t; };
-  const isBlocked = id => tabs.get(id)?.status === 'blocked';
   function flush(ws) {
     for (const [id, buf] of ws.pending) {
       if (ws.bufferedAmount > HIGH) return;
@@ -185,9 +154,8 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     ws.on('message', (d, bin) => { if (!interactive) return; try { onMessage(ws, d, bin); } catch { try { ws.terminate(); } catch {} } });
     ws.drain = setInterval(() => flush(ws), 100);
     // Events are stored already serialised (see event()): the snapshot is assembled from those strings.
-    const evs = events.filter(e => tabs.has(e.tabId)).map(e => e.t);
-    ws.send(`{"type":"snapshot","runId":${JSON.stringify(runId)},"label":${JSON.stringify(label)},"tabs":${JSON.stringify([...tabs.values()].map(tabInfo))},"events":[${evs.join(',')}]}`);
-    for (const t of tabs.values()) if (t.frame && t.status !== 'blocked') ws.pending.set(t.tabId, t.frame);
+    ws.send(st.snapshot());
+    for (const [id, frame] of st.lastFrames()) ws.pending.set(id, frame);
     flush(ws);
     viewersChanged();
     for (const w of waiters) w();
@@ -200,7 +168,6 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     const now = viewers() > 0; if (now === watched) return; watched = now;
     for (const cb of [...viewerCbs]) { try { cb(now); } catch {} }
   };
-  const str = v => String(v ?? '').slice(0, MAX_FIELD);
 
   const api = {
     runId, label, stats, wss, server, origins: allowed,
@@ -238,93 +205,36 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       })();
     },
     /** New tab id, unique for the life of this server (never reused, so late messages cannot hit a newer tab). */
-    newTabId: () => 'tab' + nextTab++,
+    newTabId: () => st.newTabId(),
     /** New window id ('win1', 'win2'...): one per attached BrowserContext, never reused. */
-    newWinId: () => 'win' + nextWin++,
+    newWinId: () => st.newWinId(),
     /** Creates the tab record with its window and opener (a tab id or null). Call once, before update/event/frame. */
-    open(tabId, { win, opener } = {}) {
-      if (closed || gone.has(tabId)) return;
-      const t = tab(tabId);
-      t.win = typeof win === 'string' && win ? win.slice(0, 64) : undefined;
-      t.opener = typeof opener === 'string' && opener ? opener.slice(0, 64) : undefined;
-    },
+    open: (tabId, o) => st.open(tabId, o),
     /** Tab metadata. Ignored while the tab is blocked. */
-    update(tabId, patch = {}) {
-      if (closed || gone.has(tabId) || isBlocked(tabId)) return;
-      const t = tab(tabId);
-      if (patch.url !== undefined) t.url = str(patch.url);
-      if (patch.title !== undefined) t.title = str(patch.title);
-      bcast({ type: 'tab', tab: tabInfo(t) });
-    },
+    update: (tabId, patch) => st.update(tabId, patch),
     /** A JSON-serialisable event. Events that do not serialise, or exceed 4 KB, are dropped. */
-    event(tabId, ev) {
-      if (closed || gone.has(tabId) || isBlocked(tabId)) return;
-      let t; try { t = JSON.stringify({ type: 'event', tabId, ev }); } catch { return; }
-      if (typeof t !== 'string' || t.length > MAX_EVENT_BYTES) return;
-      tab(tabId); events.push({ tabId, t }); if (events.length > MAX_EVENTS) events.shift();
-      bcastText(t);
-    },
+    event: (tabId, ev) => st.event(tabId, ev),
     /**
      * Blocks or unblocks a tab. `url` replaces the URL shown for it (the blocked one, or the one after); null is the
      * URL from before the block. Without it a block keeps the URL shown and an unblock goes back to the URL from before
      * the block. Blocking a blocked tab again with a new `url` only updates its header.
      */
-    block(tabId, on, url) {
-      if (closed || gone.has(tabId)) return;
-      const t = tab(tabId);
-      if ((t.status === 'blocked') === !!on) {
-        if (on && url === null) url = t.openUrl ?? '';
-        if (on && typeof url === 'string' && str(url) !== t.url) { t.url = str(url); bcast(blockedMsg(t)); }
-        return;
-      }
-      t.status = on ? 'blocked' : 'open'; t.epochStartSeq = ((t.seq ?? 0) + 1) >>> 0 || 1; // frames from before this block or unblock are another epoch
-      if (on) { t.frame = null; t.views?.clear(); t.lastView = null; for (const c of clients) c.pending.delete(tabId); t.openUrl = t.url; const o = owners.get(tabId); if (o) release(tabId, o); }
-      if (typeof url === 'string') t.url = str(url); else if (!on) t.url = t.openUrl ?? t.url;
-      bcast(on ? blockedMsg(t) : { type: 'tab', tab: tabInfo(t) });
-    },
+    block: (tabId, on, url) => st.block(tabId, on, url),
     isBlocked,
     /**
      * A JPEG frame. `view` ({ epoch, w, h }: the attachment's block epoch and the CSS viewport size the frame shows)
      * is what an input naming this frame is mapped with; without it, input on this frame is dropped.
      */
-    frame(tabId, buf, view) {
-      if (closed || gone.has(tabId)) return;
-      const t = tab(tabId); if (t.status === 'blocked') return;
-      let seq;
-      if (interactive) {
-        seq = t.seq = ((t.seq ?? 0) + 1) >>> 0 || 1; (t.views ||= new Map()).set(seq, view || null); if (view) t.lastView = view;
-        if (t.views.size > FRAME_METAS) t.views.delete(t.views.keys().next().value);
-      }
-      const msg = Buffer.concat([header(tabId, seq), buf]); t.frame = msg;
-      for (const c of clients) {
-        if (c.readyState !== 1) continue;
-        if (c.bufferedAmount > HIGH) { c.pending.set(tabId, msg); stats.framesSkipped++; continue; }
-        c.pending.delete(tabId); c.send(msg); stats.framesSent++;
-      }
-    },
+    frame: (tabId, buf, view) => st.frame(tabId, buf, view),
     /** Registers the input handler of a tab (attach.mjs); returns the function that removes it. */
-    onInput(tabId, fn) {
-      handlers.set(tabId, fn);
-      return () => {
-        if (handlers.get(tabId) !== fn) return;
-        const o = owners.get(tabId); if (o) release(tabId, o);
-        handlers.delete(tabId); queues.delete(tabId);
-        // The queue stops with the handler: release held buttons and keys here (idempotent if the queue did it too).
-        Promise.resolve().then(() => fn({ kind: 'release', tabId })).catch(() => {});
-      };
-    },
+    onInput: (tabId, fn) => st.onInput(tabId, fn),
     interactive,
     /** Dashboard URL carrying the single-use control claim (interactive mode), else null. */
     get controlUrl() {
       if (!interactive) return null;
       return this.dashboardUrl + '#control=' + encodeURIComponent(runId + '.' + (claim ?? 'used'));
     },
-    closeTab(tabId) {
-      if (closed || gone.has(tabId)) return;
-      { const o = owners.get(tabId); if (o) release(tabId, o); }
-      gone.add(tabId); tabs.delete(tabId); for (const c of clients) c.pending.delete(tabId);
-      bcast({ type: 'closed', tabId });
-    },
+    closeTab: tabId => st.closeTab(tabId),
     /** Closes every viewer socket first (code 1001: the dashboard goes back to its empty state), then the server. */
     close() { return closing ||= shut(); },
   };
@@ -334,30 +244,11 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
   function release(tabId, ws) {
     if (owners.get(tabId) !== ws) return;
     owners.delete(tabId); sendJson(ws, { type: 'owner', tabId, mine: false });
-    const q = queues.get(tabId); if (q) q.q.length = 0;
-    enqueue(tabId, { kind: 'release', tabId });
+    const q = st.queues.get(tabId); if (q) q.q.length = 0;
+    st.enqueue(tabId, { kind: 'release', tabId });
     if (!gone.has(tabId)) event(tabId, { type: 'node:input', ts: Date.now(), kind: 'release' });
   }
   function event(tabId, ev) { api.event(tabId, ev); }
-  function enqueue(tabId, item) {
-    const fn = handlers.get(tabId); if (!fn) return;
-    let q = queues.get(tabId); if (!q) queues.set(tabId, q = { q: [], busy: false });
-    const last = q.q[q.q.length - 1];
-    if (item.kind === 'mouse' && item.action === 'move' && last?.kind === 'mouse' && last.action === 'move') q.q[q.q.length - 1] = item; // newest move wins
-    else if (q.q.length >= MAX_INPUT_QUEUE) { stats.inputsDropped += q.q.length; q.q.length = 0; q.q.push({ kind: 'release', tabId }); }
-    else q.q.push(item);
-    if (!q.busy) pump(tabId, q);
-  }
-  async function pump(tabId, q) {
-    q.busy = true;
-    try {
-      while (q.q.length) {
-        const item = q.q.shift(); const fn = handlers.get(tabId); if (!fn) { q.q.length = 0; break; }
-        let t; await Promise.race([Promise.resolve().then(() => fn(item)).catch(() => {}), new Promise(r => { t = setTimeout(r, INPUT_TIMEOUT); t.unref?.(); })]);
-        clearTimeout(t); stats.inputs++;
-      }
-    } finally { q.busy = false; }
-  }
   function onMessage(ws, d, bin) {
     if (bin) return void ws.terminate();
     if (!ws.control && d.length > MAX_PRE_HELLO) return void ws.terminate();
@@ -377,7 +268,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
         if (spent && v && crypto.timingSafeEqual(spent, digest(v))) console.error('[e2ebot] the control link was presented again after it was used: if the dashboard you opened shows Take control greyed out (disabled), someone else used the link: stop the run');
         return;
       }
-      log(JSON.stringify({ type: 'control', ts: Date.now() })); // a dashboard took control of this run
+      st.log(JSON.stringify({ type: 'control', ts: Date.now() })); // a dashboard took control of this run
       return;
     }
     if (!ws.control) return;
@@ -385,11 +276,11 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     if (!ev || !tabs.has(ev.tabId) || gone.has(ev.tabId)) { stats.inputsDropped++; return; }
     const { tabId } = ev;
     if (ev.kind === 'take') {
-      if (isBlocked(tabId) || !handlers.has(tabId)) return void sendJson(ws, { type: 'owner', tabId, mine: false });
+      if (isBlocked(tabId) || !st.hasHandler(tabId)) return void sendJson(ws, { type: 'owner', tabId, mine: false });
       const prev = owners.get(tabId); if (prev && prev !== ws) release(tabId, prev);
       owners.set(tabId, ws); sendJson(ws, { type: 'owner', tabId, mine: true });
       event(tabId, { type: 'node:input', ts: Date.now(), kind: 'take' });
-      if (ev.w) enqueue(tabId, { kind: 'view', tabId, w: ev.w, h: ev.h }); // sharper picture while controlled
+      if (ev.w) st.enqueue(tabId, { kind: 'view', tabId, w: ev.w, h: ev.h }); // sharper picture while controlled
       return;
     }
     if (ev.kind === 'release') { if (owners.get(tabId) !== ws) return void sendJson(ws, { type: 'owner', tabId, mine: false }); return void release(tabId, ws); }
@@ -404,7 +295,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
     }
     if ((ev.kind === 'mouse' && ev.action === 'down') || ev.kind === 'text' || ev.kind === 'reload' || (ev.kind === 'key' && ev.action === 'down' && ev.key.length > 1))
       event(tabId, { type: 'node:input', ts: Date.now(), kind: ev.kind === 'mouse' ? 'click' : ev.kind === 'text' ? 'text' : ev.kind === 'reload' ? 'reload' : 'key' }); // kind only: never keys, text or coordinates
-    enqueue(tabId, ev);
+    st.enqueue(tabId, ev);
   }
 
   async function shut() {
@@ -420,8 +311,7 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       });
       await new Promise(r => wss.close(() => r()));
       await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
-      const s = logStream; logStream = null;
-      if (s && !s.destroyed) await new Promise(r => { s.once('error', r); s.end(r); setTimeout(r, 1000).unref(); });
+      await st.closeLog();
   }
   return api;
 }
