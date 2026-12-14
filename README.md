@@ -75,7 +75,7 @@ folder's permissions, so point it at a private folder. Lines are dropped, with a
 
 Several sessions, or several Playwright workers, can each run their own live server. Every run writes a small record
 to `~/.e2ebot/runs/` (`E2EBOT_STATE_DIR` moves it) and removes it when it ends. `npx e2ebot runs` starts a small index
-server on `ws://127.0.0.1:8786/runs` (if none runs yet; `--port <n>` picks another port) and opens
+server on `ws://127.0.0.1:3223/runs` (if none runs yet; `--port <n>` picks another port) and opens
 **https://e2ebot.ai/runs** (the first `E2EBOT_ORIGINS` origin, plus `?port=<n>` for a non-default index port). That page
 lists the runs and connects to each one directly: frames never pass through the index. Run it again to focus the open
 tab. `--no-open` (or `E2EBOT_OPEN=0`, or `CI`) only starts the index and prints the link. The index stops by itself

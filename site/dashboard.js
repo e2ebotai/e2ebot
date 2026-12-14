@@ -1,6 +1,6 @@
 // e2ebot dashboard: connects to the local live server and shows one row per browser window, one live tile per tab.
 const RUNS = /^\/runs(\.html)?\/?$/.test(location.pathname); // /runs: every run of this machine, via the runs index (view only)
-const DEF_PORT = RUNS ? 8786 : 8787; // runs index / live server
+const DEF_PORT = RUNS ? 3223 : 8787; // runs index / live server
 const qp = new URLSearchParams(location.search).get('port');
 const BAD_PORT = qp !== null && !(/^\d{1,5}$/.test(qp) && +qp >= 1 && +qp <= 65535); // shown as an error, never guessed
 const PORT = qp !== null && !BAD_PORT ? +qp : DEF_PORT;

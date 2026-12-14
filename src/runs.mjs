@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { withLegacyEnv } from './legacy-env.mjs';
 
-export const RUNS_PORT = 8786;
+export const RUNS_PORT = 3223;
 const MAX_FILE = 4096;
 const MAX_LABEL = 120;
 const MAX_BACKLOG = 1024 * 1024;

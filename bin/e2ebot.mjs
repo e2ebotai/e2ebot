@@ -19,7 +19,7 @@ Usage:
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
   npx e2ebot runs [--port <n>] [--no-open]  Watch every running e2ebot run on one page (https://e2ebot.ai/runs).
-        Starts a small index server (default port 8786) when none is running; it stops by itself when idle.
+        Starts a small index server (default port 3223) when none is running; it stops by itself when idle.
 
 Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
@@ -27,7 +27,7 @@ Options:
                      Added to E2EBOT_BLOCK.
   --no-open          Do not open the dashboard.                          Env: E2EBOT_OPEN=0 (or CI set)
   --port <n>         Live server port (default: 8787, or any free port when it is taken; 0 = any free port).
-                     Env: E2EBOT_PORT. For "runs": the index port (default 8786).
+                     Env: E2EBOT_PORT. For "runs": the index port (default 3223).
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2EBOT_VALUES=1
   --full-urls        Show query strings and URL fragments.               Env: E2EBOT_FULL_URLS=1
