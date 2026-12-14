@@ -34,7 +34,7 @@ const TOP = window.top === window; // framed by another page: never take control
 const PT = (navigator.languages?.[0] || navigator.language || '').toLowerCase().startsWith('pt');
 const T = PT ? {
   badport: 'Porta inválida', ok: '✓ Conectado',
-  connecting: 'Conectando ao bot', live: 'Bot conectado', running: 'Testes rodando', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
+  connecting: 'Conectando ao bot', live: 'Bot conectado', prompt: 'Aguardando permissão do Chrome', denied: 'Acesso bloqueado pelo Chrome', idle: 'Nenhum bot rodando', unknown: 'Sem conexão com o bot',
   connectingText: 'Conectando ao bot…', liveText: 'Bot conectado. Aguardando a primeira aba…', tab: 'aba', tabs: 'abas', waitingFrame: 'aguardando primeiro frame…', blocked: 'bloqueado',
   st: { open: 'aberta', blocked: 'bloqueada', closed: 'fechada' }, copy: 'Copiar', copied: 'Copiado', copyFail: 'Selecione e copie',
   take: 'Assumir controle', reload: 'Recarregar', tabsLabel: 'Abas', release: 'Devolver ao bot', refused: 'link de controle já usado: só visualização', controlling: 'você está no controle', kb: 'Teclado da aba controlada', noControl: 'Inicie a execução com --interactive para assumir o controle', viewOnly: 'Abra o dashboard próprio desta execução para assumir o controle', none: 'Nenhum teste rodando', run: 'execução', runs: 'execuções',
@@ -53,8 +53,6 @@ const T = PT ? {
     idleText: 'A permissão está OK, mas não há bot de testes rodando neste computador. Inicie uma execução no terminal:',
     idleWait: '<span class="dot"></span>Esperando o bot em 127.0.0.1:<span class="port"></span>. Esta página conecta sozinha quando ele iniciar.',
     homeWait: '<span class="dot"></span>Esperando execuções no índice local em 127.0.0.1:<span class="port"></span>. Um aviso aparece aqui quando uma começar.',
-    runningTitle: 'Há testes rodando',
-    runningText: 'Abra a página de execuções locais para assisti-los.',
     unknownTitle: 'Sem conexão com o bot',
     unknownText: 'Este navegador não informa a permissão de rede local. Use o Chrome, ou confira se o bot está rodando:',
     rIdleTitle: 'Índice de execuções ausente',
@@ -67,7 +65,7 @@ const T = PT ? {
   },
 } : {
   badport: 'Invalid port', ok: '✓ Connected',
-  connecting: 'Connecting to the bot', live: 'Bot connected', running: 'Tests running', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
+  connecting: 'Connecting to the bot', live: 'Bot connected', prompt: 'Waiting for Chrome permission', denied: 'Access blocked by Chrome', idle: 'No bot running', unknown: 'No connection to the bot',
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' }, copy: 'Copy', copied: 'Copied', copyFail: 'Select and copy',
   take: 'Take control', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', refused: 'control link already used: view only', controlling: 'you are in control', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control', viewOnly: "Open this run's own dashboard to take control", none: 'No test runs', run: 'run', runs: 'runs',
@@ -492,7 +490,7 @@ function runList(m) {
 }
 function onRuns(m) {
   const list = runList(m); if (!list) return;
-  if (HOME) { localRuns = list; showLocal(); setState(list.size ? 'running' : 'idle'); return; } // never connects to the runs
+  if (HOME) { localRuns = list; showLocal(); setState('idle'); return; } // never connects to the runs: the start page, plus the banner while runs exist
   for (const [k, c] of [...conns]) if (!list.has(k)) removeConn(k, c);
   for (const [k, r] of list) {
     const label = r.label.slice(0, 200); let c = conns.get(k);

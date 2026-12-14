@@ -552,7 +552,7 @@ const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0
 async function scenarioRuns() {
   // home: the bare / never streams a run (it only says whether runs exist), the banner also counts the page's own run,
   // and every run starts the runs index when none listens.
-  const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(SITE, 'index.html'), 'utf8').includes('es-running') } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
+  const L = fs.existsSync(path.join(SITE, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(SITE, 'index.html'), 'utf8').includes('homeWait') } : fs.existsSync(path.join(SITE, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
   console.log(`\n== i. runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
   if (!L) { console.log('n/a   i runs: this checkout has no local runs page'); return []; }
   const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
@@ -628,10 +628,10 @@ async function scenarioRuns() {
       hp.on('response', r => { if (r.status() >= 400) hnote(`http ${r.status()}: ${r.url()}`); }); hp.on('websocket', ws => sockets.push(ws.url()));
       await hp.goto(`${SITE_ORIGIN}/?index=${free}`);
       const view = () => hp.evaluate(() => { const b = document.getElementById('local'), vis = id => { const e = document.getElementById(id); return !!e && getComputedStyle(e).display !== 'none'; };
-        return { state: document.body.dataset.state, running: vis('es-running'), idle: vis('es-idle'), title: document.querySelector('#es-running h2')?.textContent, banner: !b.hidden && b.offsetParent !== null, text: b.querySelector('.ln').textContent, href: b.querySelector('a').getAttribute('href'), tiles: document.querySelectorAll('.tile, canvas').length,
+        return { state: document.body.dataset.state, idle: vis('es-idle'), title: document.querySelector('#es-idle h2')?.textContent, banner: !b.hidden && b.offsetParent !== null, text: b.querySelector('.ln').textContent, href: b.querySelector('a').getAttribute('href'), tiles: document.querySelectorAll('.tile, canvas').length,
           wait: [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|'), cmd: document.querySelector('#es-idle .run-cmd')?.textContent }; });
-      const hv = await waitFor(async () => { const x = await view(); return x.state === 'running' && x.banner && x; }, 10000) || await view();
-      check('i runs: bare `/` with a run listed: "Tests are running" under the banner (1 run, link to /local)', hv.running && !hv.idle && hv.title === 'Tests are running' && hv.text === 'Tests are running on this computer (1 run).' && hv.href === `/local?port=${free}`, JSON.stringify(hv));
+      const hv = await waitFor(async () => { const x = await view(); return x.state === 'idle' && x.banner && x; }, 10000) || await view();
+      check('i runs: bare `/` with a run listed: the start page (`npx e2ebot demo`) under the banner (1 run, link to /local)', hv.idle && hv.title === 'No bot running' && hv.cmd === 'npx e2ebot demo' && hv.text === 'Tests are running on this computer (1 run).' && hv.href === `/local?port=${free}`, JSON.stringify(hv));
       await sleep(1500);
       check('i runs: bare `/` streams nothing: no tile, only a peek socket to the index', (await view()).tiles === 0 && sockets.length > 0 && sockets.every(u => u === `ws://127.0.0.1:${free}/runs?peek=1`), JSON.stringify(sockets));
       check('i runs: bare `/` is not counted as an index viewer', (await getStatus(free))?.viewers === 1, JSON.stringify(await getStatus(free)));

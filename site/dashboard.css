@@ -11,7 +11,7 @@ main{flex:1;min-height:0;overflow:auto;position:relative;display:flex;flex-direc
 
 /* Empty states: one per body[data-state]; the idle one only while no run is on screen. */
 .empty{display:none;flex:1;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px;max-width:620px;margin:0 auto}
-body[data-state=prompt] #es-prompt,body[data-state=running] #es-running,body[data-state=none] #es-none,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,body[data-state=badport] #es-badport,
+body[data-state=prompt] #es-prompt,body[data-state=none] #es-none,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,body[data-state=badport] #es-badport,
 body[data-state=connecting]:not(.has-cards) #es-connecting,body[data-state=live]:not(.has-cards) #es-connecting,body[data-state=idle]:not(.has-cards) #es-idle{display:flex}
 .empty h2{font-size:22px;margin:16px 0 8px;color:#f2f2f2}
 .empty p{margin:6px 0;color:#c8c8c8}

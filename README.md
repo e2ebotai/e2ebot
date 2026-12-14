@@ -91,7 +91,7 @@ viewer only sees runs that list its origin. The port must be fixed (1-65535). `w
 The single-run page (`https://e2ebot.ai/?port=<n>`) also asks the index on port 3223 (`&index=<n>` for another port)
 which runs exist. While it lists any run (the one shown included), a banner says that tests are running on this
 computer and links to `/local`. The bare `https://e2ebot.ai/` (no `?port=`) never streams a run: it asks the same index
-and says "Tests are running" under that banner, or shows how to start one. Neither page is counted as a viewer: they do
+and always shows how to start one (`npx e2ebot demo`), under that banner while runs exist. Neither page is counted as a viewer: they do
 not keep an idle index alive.
 
 Up to 0.5.0 the command was `npx e2ebot runs` and the page `/runs`; both are gone (`/runs` answers 404).
