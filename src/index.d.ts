@@ -24,7 +24,7 @@ export interface LiveServerOptions {
    */
   logFile?: string;
   runId?: string;
-  /** Name of this run on the local runs page (`npx e2ebot watch`). Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
+  /** Name of this run in the e2ebot UI. Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
   label?: string;
   /** Stream this run to the e2ebot UI through the hub. false keeps only the JSONL log. Order: `register: false`, then this option, then E2EBOT_UI=0/1, then CI (off unless E2EBOT_OPEN=1), else true. */
   ui?: boolean;

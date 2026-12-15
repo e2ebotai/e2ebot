@@ -11,7 +11,8 @@ npx e2ebot [--no-open] [--port <n>]                  # open the UI window (or pr
 npx e2ebot demo [options]                            # built-in demo, ~60 s, then exits
 npx e2ebot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
 npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
-npx e2ebot watch [--port <n>] [--no-open]            # runs index page of 0.7 (https://e2ebot.ai/local)
+npx e2ebot stop                                      # stop the hub and its UI window
+npx e2ebot watch [--port <n>] [--no-open]            # deprecated alias of bare npx e2ebot
 ```
 
 - **Options go before the script.** In `run`, everything after `<script.mjs>` is passed to the script as `args`
@@ -28,6 +29,7 @@ npx e2ebot watch [--port <n>] [--no-open]            # runs index page of 0.7 (h
   the background when none runs. The hub **outlives the run** and exits by itself after 10 minutes with no runs and no
   viewers. A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log.
   `E2EBOT_HUB_PORT` (default 3223, `0` = any free port) is read only by the hub a run starts: set it only in tests.
+- Bare `npx e2ebot`, `stop` and `watch` (deprecated alias) talk to the hub; `--no-ui` keeps a run off it. A run never opens or raises the window.
 - A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects, and
   `e2ebot UI lost; reconnecting (the JSONL log goes on)` when it loses the hub.
 - Pass `--no-ui` (or `E2EBOT_UI=0`, or `register: false` in the library) to stream nothing: the run keeps only its JSONL
@@ -93,11 +95,11 @@ npx e2ebot watch [--port <n>] [--no-open]            # runs index page of 0.7 (h
 
 | Path | What |
 |---|---|
-| `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`/`watch`, internal `__hub-serve`, shutdown) |
-| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `live-server.mjs` (`createLive`; the 0.7 per-run server until phase C), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/local` and the banner of `/`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `bin/e2ebot.mjs` | CLI (argument parsing, bare command, `demo`/`open`/`run`/`stop`/`watch`, internal `__hub-serve`, shutdown) |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `hub.mjs`, `hub-auth.mjs`, `hub-ws.mjs`, `hub-relay.mjs`, `hub-lock.mjs` (the hub: lock, key file, Host/Origin/ticket checks, relay), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
-| `src/ui/` | static dashboard (served by the package, deployed to https://e2ebot.ai): `index.html` (`/`, one run), `local.html` (`/local`, every run of this computer) (English by default, Portuguese when the browser's first preferred language is `pt*`) |
-| `site/` | Cloudflare Pages only: `_headers` (CSP), `404.html` |
+| `src/ui/` | the UI (static files served by the hub, shown in the app window) |
+| `site/` | Cloudflare Pages only: `_headers` (CSP), `404.html` (the landing page comes in 0.8) |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
 
@@ -107,9 +109,8 @@ Commands:
 npm test                 # whole suite, headless; run it after every change
 npm run check            # eslint, tsc (.d.ts), jscpd, knip, shellcheck, shfmt; the pre-commit hook runs it
 npm run demo -- --no-open
-npm run site [-- <port>]  # serves src/ui/ on http://127.0.0.1:8080 like Pages (/local); runs need E2EBOT_ORIGINS=http://127.0.0.1:8080
 npm run e2e             # headless end-to-end run of the CLI, the dashboard and the hub (test/e2e.mjs; section j is the hub)
-npm pack --dry-run       # what would be published (files: bin, src, demo, site, README.md, AGENTS.md, LICENSE)
+npm pack --dry-run       # what would be published (files: bin, src, demo, README.md, AGENTS.md, LICENSE)
 ```
 
 The dev tools (`npm run check`) need Node ^20.19 || ^22.13 || >=24 (ESLint and knip floor). The package itself still runs on Node >= 20.
@@ -125,16 +126,15 @@ Rules:
   docs or commit messages.
 - Keep `README.md`, `bin/e2ebot.mjs` (`--help`), `src/index.d.ts`, `src/test.mjs`, `src/test.d.ts` and this file in
   step when options change.
-- Security-sensitive code (`attach.mjs` blocking and URL cleaning, `hub-client.mjs` published set and frame filter, `run-control.mjs` input checks, `tap.js` masking)
+- Security-sensitive code (`attach.mjs` blocking and URL cleaning, `hub*.mjs` (Host, Origin, ticket, HMAC checks), `hub-client.mjs` published set and frame filter, `run-control.mjs` input checks, `tap.js` masking)
   must fail closed: when something cannot be read or checked, hide the tab, drop the event or mask the value.
   Add a test for each case.
 - `npm test` is not enough to call a change done. Before saying it works, and before any merge or publish, run
-  `npm run e2e` (`node test/e2e.mjs [<repo dir>]`): the real CLI from the working tree (`demo`, `open`, `run`) with the
-  dashboard from `src/ui/` served locally and opened in a headless browser on the live server's port, and the CLI
-  against a real hub (section j). It checks that
+  `npm run e2e` (`node test/e2e.mjs [<repo dir>]`): the real CLI from the working tree (`demo`, `open`, `run`) against a real hub, with the
+  UI from `src/ui/` opened in a headless browser. It checks that
   windows, tabs, frames and events show up, blocked tabs show only the origin and the rule, the exit leaves nothing
-  running, and the dashboard and pages log no console errors. A skipped (n/a) section fails; pass `--allow-na` (or `E2E_ALLOW_NA=1`) for checkouts older than 0.7.0. Run the same on `master` (`node test/e2e.mjs <master
-  checkout>`) and compare, so a regression shows up as a difference. Headless only: never open the person's browser
+  running, and the UI and pages log no console errors. A skipped (n/a) section fails. Run the same on the previous commit
+  (`git worktree add <tmp> HEAD~1`, then `node test/e2e.mjs <tmp>`) and compare, so a regression shows up as a difference. Headless only: never open the person's browser
   (`--no-open`/`E2EBOT_OPEN=0`); any Chrome for Testing it starts needs `--headless=new --use-mock-keychain` (on macOS
   Chrome waits for the Keychain before any network request, so headless it would load no page).
 - Site deploys (`scripts/deploy-site.sh`, needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) and npm publishes

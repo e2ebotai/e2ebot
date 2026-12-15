@@ -14,10 +14,8 @@ npx e2ebot demo
 A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects to the hub. It never opens a
 window. The hub ends by itself after 10 minutes with no runs and no viewers.
 
-Since 0.8.0 runs connect to the hub: `--port`, `E2EBOT_PORT`, `E2EBOT_ORIGINS` and `E2EBOT_INDEX_PORT` are gone
-(`--port` and `E2EBOT_PORT` now exit with code 2 on `demo`, `open` and `run`). `E2EBOT_INDEX_PORT` and `E2EBOT_ORIGINS` still
-apply to the 0.7 runs index only: `watch`, a direct `__runs-serve` and `E2EBOT_LEGACY_LIVE=1`. Hub-mode `open`, `run`,
-`demo`, `liveView()` and the Playwright fixture ignore `E2EBOT_INDEX_PORT`, even when it holds a bad value.
+**Update to 0.8.0 from 0.5 to 0.7.** Version 0.8 has no compatibility mode. A run has no server and no port of its
+own: it connects to the hub. `--port` and `E2EBOT_PORT` exit with code 2 on `demo`, `open` and `run`.
 
 ## Install
 
@@ -37,7 +35,8 @@ npx e2ebot [--no-open] [--port <n>]       Open the e2ebot UI window, or bring th
 npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
 npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
 npx e2ebot run [options] <script.mjs> [script args...]
-npx e2ebot watch [--port <n>] [--no-open] Runs index page of 0.7 (https://e2ebot.ai/local).
+npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log.
+npx e2ebot watch [--port <n>] [--no-open] Deprecated alias of npx e2ebot.
 ```
 
 `npx e2ebot` with no command starts the hub when none runs, then opens the UI window (a Chromium app window with no tabs
@@ -93,7 +92,7 @@ stopped: the runs that were connected to it keep only their JSONL log.
 A run captures frames only while a viewer watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.
 
-`npx e2ebot watch` still starts the runs index of 0.7 and opens https://e2ebot.ai/local. It lists only runs of 0.7.
+`npx e2ebot stop` stops the hub and closes its UI window. `npx e2ebot watch` is a deprecated alias of `npx e2ebot`.
 
 ### Taking control of a tab (`--interactive`)
 
@@ -162,8 +161,7 @@ await browser.close();
 
 `liveView(context, opts)` starts the hub client and attaches the context. `view.attach(otherContext)` streams another
 context to the same run. `ui: false` (or `register: false`, which wins) keeps only the JSONL log. `port` throws a `TypeError`.
-Lower-level pieces (`createLive`, `attachLive`) are exported too; see `src/index.d.ts`. `showDashboard` and the options
-`origins`, `dashboardUrl`, `indexPort`, `waitMs` are deprecated and do nothing.
+Lower-level pieces (`createLive`, `attachLive`) are exported too; see `src/index.d.ts`.
 
 ## Security and privacy
 

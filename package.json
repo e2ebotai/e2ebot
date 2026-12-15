@@ -1,7 +1,7 @@
 {
   "name": "e2ebot",
   "version": "0.7.0",
-  "description": "Watch headless Playwright/Chromium tabs live in your browser at https://e2ebot.ai",
+  "description": "Watch headless Playwright/Chromium tabs live in a local app window",
   "keywords": [
     "playwright",
     "e2e",
