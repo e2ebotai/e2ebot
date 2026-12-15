@@ -81,7 +81,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
     sockets = createSockets({
       key, generation, port: () => bound, test: _test, idle: (idle = idleClock(idleMs)), ...timing, relay, stats,
       rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound), _test),
-      onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'),
+      onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'), fatal: () => close('close'),
     });
     try { fs.unlinkSync(stopFile); } catch (e) { if (e.code !== 'ENOENT') throw e; } // a new generation starts clean
     const reply = (res, code, type, body, extra) => res.writeHead(code, { ...securityHeaders(bound), ...extra, ...(type && { 'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : '') }) }).end(body);

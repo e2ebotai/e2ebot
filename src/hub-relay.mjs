@@ -3,18 +3,18 @@
 // The hub stamps identities and routes. The run stays authoritative for leases, input checks and snapshot content. The hub
 // keeps, per tab, only the last relayed state and privacy epoch `ep`, and never forwards a frame or event of a tab that is
 // blocked, closed or at another `ep` (rule d). Malformed or over-cap run text closes that run (fail closed).
-import { parseUiInput, parseTakeSize, isEp } from './relay-input.mjs';
+import { parseUiInput, parseTakeSize, isEp, TAB_ID } from './relay-input.mjs';
 
 const KIB = 1024, MIB = 1 << 20, U32 = 0xfffffffe, MAX_ID = 999999998; // conn and viewer ids are r<n>/v<n>, n up to 9 digits
 export const RELAY_OPTS = {
   helloMs: 3000, syncMs: 5000, syncSlots: 8, blockDrainMs: 2000, flushMs: 100, frameHigh: 256 * KIB, userMax: MIB, textMax: 8 * MIB + 64 * KIB,
-  runBytes: 16 * MIB, hubBytes: 64 * MIB, inputRate: 1000, uiMsgRate: 2000, uiByteRate: MIB, tombstones: 4096, cleanupMsgs: 64, cleanupBytes: 64 * KIB, retiredBatches: 2,
+  runBytes: 16 * MIB, hubBytes: 64 * MIB, inputRate: 1000, uiMsgRate: 2000, uiByteRate: MIB, tombstones: 4096, cleanupMsgs: 64, cleanupBytes: 64 * KIB, retiredBatches: 2, snapMax: 4 * MIB,
 };
 const STATS = ['framesIn', 'framesOut', 'framesSkipped', 'framesDropped', 'framesBudget', 'pendingBytes', 'privacyDrops', 'staleReplies', 'syncDrops', 'textOut', 'uiDropped', 'drainKills', 'runErrors', 'inputsForwarded', 'inputsDropped', 'inputsThrottled', 'syncs'];
 const CAP = { run: KIB, base: 4 * MIB, tab: 16 * KIB, blocked: 16 * KIB, closed: KIB, event: 16 * KIB, snapshot: 4 * MIB, 'sync-end': 256, took: KIB, released: KIB, lost: KIB, bye: 256 };
 const MAX_TABS = 256, MAX_EVENTS = 300, MAX_JPEG = 4 * MIB, UI_CAP = 16 * KIB, HEADER = 18;
 const WHY = new Set(['end', 'lost', 'error', 'resync', 'stop']);
-const ID = /^[A-Za-z0-9_-]{1,64}$/, VID = /^v[0-9]{1,9}$/;
+const ID = TAB_ID, VID = /^v[0-9]{1,9}$/, RID = /^r[0-9]{1,9}$/;
 
 const isId = s => typeof s === 'string' && ID.test(s);
 const plain = o => !!o && typeof o === 'object' && !Array.isArray(o);
@@ -47,9 +47,18 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   const runs = new Map(), viewers = new Map(), slots = new Map(), queue = [];
   let vSeq = 0, sidSeq = 0, active = 0, down = false, pumping = false, again = false;
 
-  const send = (c, data, cb) => { try { c.ws.send(data, cb); } catch { cb?.(new Error('send')); } };
-  // A send whose callback matters. `holdSend` (tests) keeps the callback from firing.
-  const sendCb = (c, data, cb) => { const held = T.holdSend?.(c.ws, data, c.id); send(c, data, err => { if (!held) cb(err); }); };
+  // The one terminal handler of a failed write (a throw, a callback error): the peer is dead and its relay state goes now. Idempotent.
+  const fail = c => drop(c, 1011, 'lost');
+  const send = (c, data, cb) => { // `failSend` (tests): 'throw' makes send throw, 'cb' makes its callback fail
+    const done = err => { if (err) fail(c); cb?.(err); };
+    try {
+      if (typeof data === 'string') T.trace?.('send ' + c.id + ' ' + data);
+      const f = T.failSend?.(c.ws, data, c.id); if (f === 'throw') throw new Error('send');
+      c.ws.send(data, f ? err => done(err ?? new Error('send')) : done);
+    } catch { done(new Error('send')); }
+  };
+  // A send whose callback matters. `holdSend` (tests) keeps the callback from firing; the test releases it through `held`.
+  const sendCb = (c, data, cb) => { const held = T.holdSend?.(c.ws, data, c.id); send(c, data, err => { if (!held) cb(err); else (T.held ??= []).push(() => cb(err)); }); };
   const bucket = (cap, rate) => ({ cap, rate, tokens: cap, at: now() });
   function spend(b, n) {
     const t = now(); b.tokens = Math.min(b.cap, b.tokens + (t - b.at) * b.rate / 1000); b.at = t;
@@ -59,17 +68,19 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
 
   // ---- to the dashboards ----
   // Text is never skipped: a viewer that cannot take it is ended. `drain`: blocked/closed must be written within blockDrainMs.
-  function uiText(v, s, drain) {
+  // A failed write ends the viewer (send), so a marker is never counted as delivered. `done` runs once the write finished well.
+  function uiText(v, s, drain, done) {
     const c = v.c;
-    if (c.dead) return false;
+    if (c.dead || v.gone) return false;
     if (buffered(c) + Buffer.byteLength(s) > o.textMax) { stats.uiDropped++; drop(c, 4408, 'backlog'); return false; }
     stats.textOut++;
-    if (!drain) { send(c, s); return true; }
-    const t = setTimeout(() => { v.timers.delete(t); stats.drainKills++; drop(c, 4408, 'drain'); }, o.blockDrainMs); t.unref(); v.timers.add(t);
-    sendCb(c, s, () => { clearTimeout(t); v.timers.delete(t); });
+    if (!drain && !done) { send(c, s); return true; }
+    let t; if (drain) { t = setTimeout(() => { v.timers.delete(t); stats.drainKills++; drop(c, 4408, 'drain'); }, o.blockDrainMs); t.unref(); v.timers.add(t); }
+    sendCb(c, s, err => { if (t) { clearTimeout(t); v.timers.delete(t); } if (!err) done?.(); });
     return true;
   }
-  const fan = (r, s, drain) => { for (const l of [...r.links.values()]) if (l.live) uiText(l.v, s, drain); };
+  // A send can end this viewer or the run itself (reentrant): the links are checked again before every send.
+  const fan = (r, s, drain) => { for (const l of [...r.links.values()]) { if (r.gone) return; if (l.live && r.links.get(l.v) === l) uiText(l.v, s, drain); } };
   const info = r => ({ run: r.id, runId: r.runId, label: r.label, interactive: r.interactive });
 
   // ---- pending frames ----
@@ -83,6 +94,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   function offer(l, tabId, e) {
     if (l.v.c.dead) return;
     if (room(l.v.c, e.n)) { pendDel(l, tabId); return out(l, tabId, e); }
+    if (e.n > o.frameHigh) { stats.framesSkipped++; return; } // a big frame waits for nothing: the next one is sent on an empty socket
     const had = l.pend.has(tabId); pendDel(l, tabId); // the older entry never stays stale
     if (l.r.pb + e.n > o.runBytes || stats.pendingBytes + e.n > o.hubBytes) { stats.framesBudget++; return; }
     if (had) stats.framesSkipped++;
@@ -91,13 +103,14 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   function flush() {
     for (const v of [...viewers.values()]) for (const l of [...v.links.values()]) {
       for (const [tabId, e] of [...l.pend]) {
-        if (v.c.dead) break;
+        if (v.c.dead || v.gone || l.r.gone) break;
         const t = l.r.tabs.get(tabId);
         if (!t || t.blocked || t.ep !== e.ep) { pendDel(l, tabId); stats.privacyDrops++; continue; }
         if (e.fid <= (l.sent.get(tabId) ?? 0)) { pendDel(l, tabId); stats.framesDropped++; continue; }
         if (room(v.c, e.n)) { pendDel(l, tabId); out(l, tabId, e); }
       }
     }
+    if (queue.length) pump(); // a dashboard whose last snapshot drained opens its gate
   }
   const flusher = setInterval(flush, o.flushMs); flusher.unref();
   const uiFrame = (r, ep, seq, tabId, jpeg) => {
@@ -108,16 +121,34 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
 
   // ---- to the runs ----
   // kind: 'user' (throttleable input: dropped past userMax), 'cleanup' (release, key up, mouse up: capped per viewer in flight), 'control'.
+  // A viewer's own cap is checked first. The writes of a departed viewer that are still pending stay charged to its session on that run
+  // (`r.det`): while they fill the cap, the same session's new cleanup writes are dropped. Another session is never refused for them.
   function toRun(r, obj, kind, v) {
     const c = r.c; if (c.dead) return false;
-    const s = JSON.stringify(obj), n = Buffer.byteLength(s), b = buffered(c);
+    const s = JSON.stringify(obj), n = Buffer.byteLength(s);
+    if (kind === 'cleanup') {
+      if (v.cm + 1 > o.cleanupMsgs || v.cb + n > o.cleanupBytes) { drop(v.c, 4429, 'cleanup'); return false; }
+      const d = r.det.get(v.key); if (d && (d.m + v.cm + 1 > o.cleanupMsgs || d.b + v.cb + n > o.cleanupBytes)) return false;
+    }
+    const b = buffered(c);
     if (kind === 'user') { if (b + n >= o.userMax) return false; }
     else if (b + n > o.textMax) { stats.runErrors++; drop(c, 4408, 'error'); return false; }
     if (kind !== 'cleanup') { send(c, s); return true; }
-    if (v.cm + 1 > o.cleanupMsgs || v.cb + n > o.cleanupBytes) { drop(v.c, 4429, 'cleanup'); return false; }
-    v.cm++; v.cb += n;
-    sendCb(c, s, () => { v.cm--; v.cb -= n; });
+    const w = { v, r, n, det: false, done: false }; v.cm++; v.cb += n; v.pw.add(w);
+    sendCb(c, s, () => settle(w));
     return true;
+  }
+  function settle(w) {
+    if (w.done) return; w.done = true;
+    if (!w.det) { w.v.cm--; w.v.cb -= w.n; w.v.pw.delete(w); return; }
+    const d = w.r.det.get(w.v.key); if (!d) return;
+    d.m--; d.b -= w.n; if (d.m <= 0) w.r.det.delete(w.v.key);
+  }
+  function detach(v) { // the viewer is gone: its pending cleanup writes move to the run's departed charge
+    for (const w of [...v.pw]) {
+      v.pw.delete(w); if (w.done || w.r.gone) continue;
+      w.det = true; const d = w.r.det.get(v.key) ?? { m: 0, b: 0 }; d.m++; d.b += w.n; w.r.det.set(v.key, d);
+    }
   }
   function sendViewers(r) {
     if (!r.hello || r.nViewers === viewers.size) return;
@@ -125,15 +156,20 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   }
 
   // ---- sync slots: queued -> sent -> receiving -> retired; at most syncSlots sent/receiving hub-wide, one per viewer ----
+  // A viewer takes the next sync only when its last snapshot is written and its socket has room for one maximum snapshot.
+  const snapRoom = Math.min(o.snapMax, o.textMax >> 1); // never more than half of the text room, so a small textMax (tests) still syncs
+  const snapOpen = v => !v.snapBusy && buffered(v.c) + snapRoom <= o.textMax;
+  const alive = s => !s.r.gone && !s.v.gone && !s.r.c.dead && !s.v.c.dead;
   function pump() {
+    if (down) return;
     if (pumping) { again = true; return; }
     pumping = true;
     try {
       do {
         again = false;
         for (const s of [...queue]) {
-          if (active >= o.syncSlots) break;
-          if (s.state === 'queued' && !s.v.syncing) start(s);
+          if (down || active >= o.syncSlots) break;
+          if (s.state === 'queued' && !s.v.syncing && alive(s) && snapOpen(s.v)) start(s);
         }
       } while (again);
     } finally { pumping = false; }
@@ -143,26 +179,27 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     queue.splice(queue.indexOf(s), 1);
     s.sid = ++sidSeq; s.state = 'sent'; active++; s.v.syncing = s; slots.set(s.sid, s); stats.syncs++;
     s.timer = setTimeout(() => { // the run owes snapshot, frames and sync-end in one step
-      if (s.state === 'done') return;
-      if (s.orphan) return retire(s);
+      if (s.state === 'done' || s.r.gone) return; // a dead peer: nothing to do
+      if (s.orphan || s.v.gone) return retire(s);
       stats.runErrors++; drop(s.r.c, 4408, 'error');
     }, o.syncMs); s.timer.unref();
     toRun(s.r, { t: 'sync', sid: s.sid }, 'control');
   }
-  function retire(s) {
+  function retire(s, quiet) { // quiet: a teardown retires several and pumps once, after its state is gone
     if (s.state === 'done') return;
     const was = s.state; s.state = 'done'; clearTimeout(s.timer);
     if (was === 'queued') queue.splice(queue.indexOf(s), 1);
     else { active--; slots.delete(s.sid); if (s.v.syncing === s) s.v.syncing = null; }
     s.r.slots.delete(s); s.r.orphans.delete(s); s.v.slots.delete(s);
     if (s.l.slot === s) s.l.slot = null;
-    pump();
+    if (!quiet) pump();
   }
   function orphan(s) { // its viewer left: still charged until sync-end or deadline, output discarded
     s.orphan = true; s.v.syncing = null; s.r.orphans.add(s);
-    while (s.r.orphans.size > o.retiredBatches) retire(s.r.orphans.values().next().value); // abandoned: its sid is forgotten
+    while (s.r.orphans.size > o.retiredBatches) retire(s.r.orphans.values().next().value, true); // abandoned: its sid is forgotten
   }
   function link(r, v) {
+    if (down || r.gone || v.gone) return;
     const l = { r, v, live: false, pend: new Map(), admit: new Map(), sent: new Map(), slot: null };
     const s = { l, r, v, state: 'queued', sid: 0, k2: new Set(), timer: null, orphan: false };
     l.slot = s; r.links.set(v, l); v.links.set(r, l); r.slots.add(s); v.slots.add(s); queue.push(s);
@@ -171,18 +208,20 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   // ---- run side ----
   function runReady(c) {
     if (down) return;
-    const r = { id: c.conn, c, hello: false, based: false, last: 0, tabs: new Map(), tomb: new Set(), links: new Map(), slots: new Set(), orphans: new Set(), pb: 0, nViewers: -1, gone: false };
+    const r = { id: c.conn, c, hello: false, based: false, last: 0, tabs: new Map(), tomb: new Set(), links: new Map(), slots: new Set(), orphans: new Set(), pb: 0, nViewers: -1, gone: false, det: new Map() };
     c.run = r; c.id = c.conn; runs.set(r.id, r);
     r.timer = setTimeout(() => { if (!r.based) { stats.runErrors++; drop(c, 4408, 'error'); } }, o.helloMs); r.timer.unref(); // no base in time
   }
   function endRun(r, why) {
     if (r.gone) return; r.gone = true; clearTimeout(r.timer); runs.delete(r.id);
-    for (const s of [...r.slots]) retire(s);
+    for (const s of [...r.slots]) retire(s, true);
     for (const [v, l] of [...r.links]) { for (const t of [...l.pend.keys()]) pendDel(l, t); v.links.delete(r); }
-    r.links.clear();
-    if (!r.based) return;
-    const msg = JSON.stringify({ t: 'run-removed', run: r.id, why: WHY.has(why) ? why : 'lost' });
-    for (const v of [...viewers.values()]) if (v.seen.delete(r)) uiText(v, msg);
+    r.links.clear(); r.det.clear();
+    if (r.based) {
+      const msg = JSON.stringify({ t: 'run-removed', run: r.id, why: WHY.has(why) ? why : 'lost' });
+      for (const v of [...viewers.values()]) if (v.seen.delete(r)) uiText(v, msg);
+    }
+    pump(); // after the state is gone: the freed slots go to the others
   }
   function runMessage(c, data, isBinary) {
     const r = c.run; if (!r || r.gone) return;
@@ -190,18 +229,18 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
       if (isBinary) return runFrame(r, data);
       if (data.length > CAP.base) bad(4413);
       let m; try { m = JSON.parse(data.toString('utf8')); } catch { bad(); }
-      if (!plain(m) || !Object.hasOwn(CAP, m.t)) bad();
-      if (data.length > CAP[m.t]) bad(4413);
+      if (!plain(m) || typeof m.t !== 'string' || !Object.hasOwn(CAP, m.t)) bad();
+      if (data.length > (m.t === 'snapshot' ? o.snapMax : CAP[m.t])) bad(4413);
       if (m.t === 'bye') { if (!keysOk(m, ['t', 'reason']) || m.reason !== 'end') bad(); return drop(c, 1000, 'end'); }
       if (m.t === 'run') return runHello(r, m);
       if (!r.hello) bad();
       if (m.t === 'base') return runBase(r, m);
-      if (!r.based) bad();
+      if (!r.based || !Object.hasOwn(runText, m.t)) bad();
       runText[m.t](r, m);
     } catch (e) {
       if (!(e instanceof Proto)) throw e;
       if (e.code !== 4010) stats.runErrors++;
-      drop(c, e.code, 'error');
+      drop(c, e.code, e.code === 4010 ? 'resync' : 'error'); // 4010: B3 reconnects with a fresh base
     }
   }
   function runHello(r, m) {
@@ -215,10 +254,11 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     for (const t of m.tabs) r.tabs.set(t.tabId, { blocked: t.status === 'blocked', ep: t.ep });
     r.based = true; clearTimeout(r.timer);
     const msg = JSON.stringify({ t: 'run-added', ...info(r) });
-    for (const v of [...viewers.values()]) {
+    for (const v of [...viewers.values()]) { // a send can end the viewer or this run: both are checked again each time
+      if (r.gone) break;
       if (v.gone) continue;
       v.seen.add(r); uiText(v, msg);
-      if (!v.gone) link(r, v);
+      if (!v.gone && !r.gone) link(r, v);
     }
     pump();
   }
@@ -263,8 +303,9 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
       if (!s || s.r !== r || s.state !== 'sent') { stats.syncDrops++; return; }
       if (m.n !== r.last) bad();
       s.state = 'receiving';
-      if (s.orphan) return;
-      s.l.live = true; uiText(s.v, JSON.stringify({ t: 'snapshot', run: r.id, n: m.n, tabs: m.tabs, events: m.events }));
+      if (s.orphan || s.v.gone) return;
+      s.l.live = true; s.v.snapBusy = true; // the gate opens when this write is done
+      uiText(s.v, JSON.stringify({ t: 'snapshot', run: r.id, n: m.n, tabs: m.tabs, events: m.events }), false, () => { s.v.snapBusy = false; pump(); });
     },
     'sync-end'(r, m) {
       if (!keysOk(m, ['t', 'sid']) || !isEp(m.sid)) bad();
@@ -301,7 +342,11 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     else {
       const s = slots.get(sid);
       if (!s || s.r !== r || s.state !== 'receiving' || s.k2.has(tabId)) { stats.syncDrops++; return; }
-      s.k2.add(tabId); targets = s.orphan ? [] : [s.l];
+      if (s.orphan || s.v.gone) return; // output nobody waits for: nothing is recorded
+      const t2 = r.tabs.get(tabId); // only a tab of the table at this ep is recorded, and at most one id per tab of a batch
+      if (!t2 || t2.blocked || t2.ep !== ep) { stats.privacyDrops++; return; }
+      if (s.k2.size >= MAX_TABS) { stats.syncDrops++; return; }
+      s.k2.add(tabId); targets = [s.l];
     }
     const t = r.tabs.get(tabId);
     if (!t || t.blocked || t.ep !== ep) { stats.privacyDrops++; return; }
@@ -319,25 +364,25 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   function uiReady(c) {
     if (down) return;
     if (vSeq >= MAX_ID) return fatal();
-    const v = { id: 'v' + (++vSeq), c, links: new Map(), seen: new Set(), slots: new Set(), timers: new Set(), rq: 0, syncing: null, cm: 0, cb: 0, gone: false,
+    const v = { id: 'v' + (++vSeq), c, links: new Map(), seen: new Set(), slots: new Set(), timers: new Set(), rq: 0, syncing: null, cm: 0, cb: 0, pw: new Set(), key: c.sess ?? c, snapBusy: false, gone: false,
       msgB: bucket(o.uiMsgRate, o.uiMsgRate), byteB: bucket(o.uiByteRate, o.uiByteRate), inB: bucket(o.inputRate, o.inputRate) };
     c.viewer = v; c.id = v.id; viewers.set(v.id, v);
     const list = [...runs.values()].filter(r => r.based);
     uiText(v, JSON.stringify({ t: 'runs', list: list.map(info) }));
-    for (const r of list) { if (v.gone) break; v.seen.add(r); link(r, v); }
+    for (const r of list) { if (v.gone) break; if (r.gone) continue; v.seen.add(r); link(r, v); }
     for (const r of [...runs.values()]) sendViewers(r);
     pump();
   }
   function endViewer(v) {
     if (v.gone) return; v.gone = true; viewers.delete(v.id);
     for (const t of v.timers) clearTimeout(t);
-    for (const s of [...v.slots]) { if (s.state === 'queued') retire(s); else orphan(s); }
-    for (const [r, l] of [...v.links]) {
-      for (const t of [...l.pend.keys()]) pendDel(l, t);
-      r.links.delete(v); v.links.delete(r);
-      T.trace?.('leave ' + v.id);
-      toRun(r, { t: 'leave', viewer: v.id }, 'control');
-    }
+    v.timers.clear();
+    for (const s of [...v.slots]) { if (s.state === 'queued') retire(s, true); else orphan(s); }
+    detach(v);
+    const ls = [...v.links];
+    for (const [r, l] of ls) { for (const t of [...l.pend.keys()]) pendDel(l, t); r.links.delete(v); v.links.delete(r); }
+    pump(); // its state is gone: the others may use what it held
+    for (const [r] of ls) if (!r.gone) toRun(r, { t: 'leave', viewer: v.id }, 'control'); // may end that run: checked each time
     for (const r of [...runs.values()]) sendViewers(r);
   }
   function uiMessage(c, data, isBinary) {
@@ -346,7 +391,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     if (!spend(v.msgB, 1) || !spend(v.byteB, data.length)) return drop(c, 4429, 'rate');
     if (data.length > UI_CAP) return drop(c, 4413, 'cap');
     let m; try { m = JSON.parse(data.toString('utf8')); } catch { return drop(c, 4400, 'json'); }
-    const f = plain(m) && uiText_[m.t];
+    const f = plain(m) && typeof m.t === 'string' && Object.hasOwn(uiText_, m.t) ? uiText_[m.t] : null; // own keys only
     if (!f || !f(v, m)) stats.inputsDropped++;
   }
   // Each handler returns true when it handled the message (forwarded, answered, or dropped on purpose and counted elsewhere).
@@ -354,7 +399,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   const refuse = (v, l, t, m, why, extra) => uiText(v, JSON.stringify({ t, run: l.r.id, rq: m.rq, tabId: m.tabId, ...extra, ok: false, why }));
   const uiText_ = {
     take(v, m) {
-      if (!keysOk(m, ['t', 'run', 'rq', 'tabId', 'ep'], ['w', 'h']) || !rqOk(m.rq) || m.rq <= v.rq || !isId(m.tabId) || !isEp(m.ep)) return false;
+      if (!keysOk(m, ['t', 'run', 'rq', 'tabId', 'ep'], ['w', 'h']) || typeof m.run !== 'string' || !RID.test(m.run) || !rqOk(m.rq) || m.rq <= v.rq || !isId(m.tabId) || !isEp(m.ep)) return false;
       const size = parseTakeSize(m); if (!size) return false;
       v.rq = m.rq;
       const l = target(v, m); if (!l) return false;
@@ -364,7 +409,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
       stats.inputsForwarded++; return true;
     },
     release(v, m) {
-      if (!keysOk(m, ['t', 'run', 'rq', 'tabId', 'lease']) || !rqOk(m.rq) || m.rq <= v.rq || !isId(m.tabId) || !isEp(m.lease)) return false;
+      if (!keysOk(m, ['t', 'run', 'rq', 'tabId', 'lease']) || typeof m.run !== 'string' || !RID.test(m.run) || !rqOk(m.rq) || m.rq <= v.rq || !isId(m.tabId) || !isEp(m.lease)) return false;
       v.rq = m.rq;
       const l = target(v, m); if (!l || !l.r.interactive) return false;
       if (!l.live) return refuse(v, l, 'release-reply', m, 'sync', { lease: m.lease }), true;
@@ -389,11 +434,14 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     end(c, why) { if (c.role === 'run') { if (c.run) endRun(c.run, why); } else if (c.viewer) endViewer(c.viewer); },
     trace: s => T.trace?.(s),
     /** The hub is stopping: every run ends with "stop" (run-removed goes to the viewers), nothing is relayed afterwards. */
-    stop() { for (const r of [...runs.values()]) endRun(r, 'stop'); down = true; clearInterval(flusher); },
+    stop() { down = true; clearInterval(flusher); for (const r of [...runs.values()]) endRun(r, 'stop'); }, // down first: no sync starts while the runs end
     // Test hooks, filled in on the `_test` object the test passed.
     _hooks() {
       if (!opts._test) return;
       opts._test.seedN = (conn, n) => { runs.get(conn).last = n; };
+      opts._test.seedSid = n => { sidSeq = n; };
+      opts._test.seedViewer = n => { vSeq = n; };
+      opts._test.slots = () => ({ active, slots: slots.size, queue: queue.length, k2: Math.max(0, ...[...slots.values()].map(s => s.k2.size)) });
       opts._test.inject = (viewer, run, tabId, f) => {
         const l = runs.get(run).links.get(viewers.get(viewer)), buf = uiFrame(runs.get(run), f.ep, f.seq ?? 0, tabId, f.jpeg);
         pendDel(l, tabId); l.pend.set(tabId, { buf, n: buf.length, ep: f.ep, fid: f.fid }); l.r.pb += buf.length; stats.pendingBytes += buf.length;

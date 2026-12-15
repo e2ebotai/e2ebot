@@ -8,6 +8,7 @@ import { serverHello, checkAuth, serverProof, selectProto, HUB_RANGE, canon, exa
 
 const PATHS = { '/run': { role: 'run', max: 8 << 20 }, '/ctl': { role: 'ctl', max: 4096 }, '/ui': { role: 'ui', max: 65536 } };
 const CAP = { run: 64, ctl: 4 }; // reserved sockets per role; ui is bound by the session cap
+const MAX_CONN = 999999998; // conn ids are r<n>/k<n>, n up to 9 digits
 const MAX_PRE = 16, MAX_SESSIONS = 8, MAX_RETIRING = 8, MAX_TICKETS = 16, MAX_SPENT = 64, SPENT_MS = 600000;
 const PRE_MSG = 1024, PRE_BYTES = 4096; // before auth: one message at most, and this many raw bytes in all
 export const MAX_CONNECTIONS = 128;
@@ -19,7 +20,7 @@ const parse = d => { try { return JSON.parse(d.toString('utf8')); } catch { retu
 const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
 
 /** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), `test` (hooks) and timing options. */
-export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {}, test }) {
+export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, fatal = stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {}, test }) {
   const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
   const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
   const retiring = new Set(), tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
@@ -30,12 +31,14 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
   const drop = (c, code, why = '') => {
     if (c.dead) return; c.dead = true;
     relay.end(c, why); // synchronously, before the close frame: a revoked viewer leaves the runs first
+    test?.trace?.('close ' + c.id + ' ' + code);
     try { c.ws.close(code, why); } catch {}
     const t = setTimeout(() => c.ws.terminate(), closeGraceMs); t.unref(); c.ws.once('close', () => clearTimeout(t));
   };
   const kill = c => { c.dead = true; relay.end(c, 'lost'); c.ws.terminate(); }; // dead first: nothing already buffered in ws may act after this
-  relay = createRelay({ stats, opts: relayOpts, drop, fatal: () => stop() });
+  relay = createRelay({ stats, opts: relayOpts, drop, fatal: () => fatal() });
   relay._hooks();
+  if (test) test.seedConn = (role, n) => { seq[role === 'run' ? 'r' : 'k'] = n; };
   // A socket that was replaced or evicted waits for its close reply; at most MAX_RETIRING wait, the oldest is cut first.
   const retire = (c, code) => {
     retiring.add(c); c.ws.once('close', () => retiring.delete(c));
@@ -70,7 +73,9 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (!f) return deny(c);
     const sel = selectProto(f.cp, HUB_RANGE);
     if (!sel) { send(c, serverProof(key, f, 0)); return drop(c, 4426); }
-    c.conn = (c.role === 'run' ? 'r' : 'k') + (++seq[c.role === 'run' ? 'r' : 'k']);
+    const k = c.role === 'run' ? 'r' : 'k';
+    if (seq[k] >= MAX_CONN) return drop(c, 1013, 'full'); // the next id would not fit r<9 digits>: refused before the ok
+    c.conn = k + (++seq[k]);
     send(c, serverProof(key, f, sel, c.conn));
     authenticated(c);
     if (c.role === 'run') relay.runReady(c);
@@ -168,10 +173,10 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     c.gone = new Promise(r => ws.once('close', r));
     all.add(c);
     c.stopBudget = () => sock.off('data', budget);
-    ws.on('error', () => {});
+    ws.on('error', () => { test?.trace?.('error ' + c.id); drop(c, 1011, 'lost'); }); // ends the relay state now; ws keeps a protocol close it already started
     ws.on('pong', d => { if (c.ping && d.equals(c.ping)) c.ping = null; }); // only the outstanding payload counts
     ws.on('close', () => {
-      relay.end(c, 'lost'); all.delete(c); clearTimeout(c.authTimer); clearTimeout(c.life); c.stopBudget();
+      c.dead = true; relay.end(c, 'lost'); all.delete(c); clearTimeout(c.authTimer); clearTimeout(c.life); c.stopBudget();
       reserved[role]--;
       if (c.authed) { authed[role]--; idle.touch(); } else pre--;
       if (c.sess?.c === c) c.sess.c = null;
@@ -189,13 +194,10 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
   /** Starts the shutdown: refuses new upgrades, says goodbye, waits closeGraceMs for the peers, then terminates the rest. */
   async function shutdown(reason) {
     down = true; clearInterval(hb);
-    relay.stop(); // every run ends with "stop" (viewers hear run-removed) before the byes and the 4000 closes
-    for (const c of all) {
-      try {
-        if (c.role === 'run' && c.authed) send(c, { t: 'bye', reason });
-        c.ws.close(c.role === 'ui' ? 4000 : 1001, c.role === 'ui' ? 'stopped' : '');
-      } catch {}
-    }
+    relay.stop(); // no sync starts; every run ends with "stop" (viewers hear run-removed) before any byes and closes
+    const list = [...all], runs = list.filter(c => c.role === 'run'), rest = list.filter(c => c.role !== 'run');
+    for (const c of runs) if (c.authed) { test?.trace?.('bye ' + c.id); try { send(c, { t: 'bye', reason }); } catch {} } // every bye, then the runs close, then the rest
+    for (const c of [...runs, ...rest]) { test?.trace?.('shut ' + c.id); try { c.ws.close(c.role === 'ui' ? 4000 : 1001, c.role === 'ui' ? 'stopped' : ''); } catch {} }
     await Promise.race([Promise.all([...all].map(c => c.gone)), sleep(closeGraceMs)]);
     for (const c of all) c.ws.terminate();
   }

@@ -3056,8 +3056,8 @@ test('relay 7: sync frames: only for a known sid in the receiving state, once pe
   await until(() => u.frames.length === 2, 3000, 'two frames'); await sleep(100);
   assert.deepEqual(u.frames.map(f => f.tab).sort(), ['t1', 't2']); assert.equal(hub.stats.syncDrops, 3, 'a second frame of a tab in one sync');
   assert.equal(live.frames.length, 0, 'sync frames never reach another viewer');
-  const other = await fakeRun(hub, dir, { tabs: [tabRec('t1')] });
-  other.bin(wireFrame(2, 0, 1, 0, sid, 't1')); await sleep(100); assert.equal(u.frames.length, 2, 'a run cannot use the sid of another run');
+  r.tab('t3'); const other = await fakeRun(hub, dir, { tabs: [tabRec('t1'), tabRec('t3')] }); const drops = hub.stats.syncDrops;
+  other.bin(wireFrame(2, 0, 50, 50, sid, 't3')); await until(() => hub.stats.syncDrops === drops + 1, 3000, 'foreign sid dropped'); await sleep(100); assert.equal(u.frames.length, 2, 'a run cannot use the sid of another run (fresh tab in both runs, fresh fid)');
   stop(u, live);
 }));
 
@@ -3139,8 +3139,8 @@ test('relay 12: table rules: n, ep, duplicates, tombstones, 256 tabs and the 32-
 const seedT = {};
 
 test('relay 13: tombstones past the limit end the run with 4010 (resync)', () => relayHub(async (hub, dir) => {
-  const r = await fakeRun(hub, dir); for (let i = 0; i < 4; i++) { r.tab('t' + i); r.delta({ t: 'closed', tabId: 't' + i }); }
-  assert.equal(await within(r.closed, 3000, 'close'), 4010); assert.equal(hub.stats.runErrors, 0, 'not an error: a reconnect with a fresh base follows');
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('keep')] }); const u = await liveUi(hub, dir, r); for (let i = 0; i < 4; i++) { r.tab('t' + i); r.delta({ t: 'closed', tabId: 't' + i }); }
+  assert.equal(await within(r.closed, 3000, 'close'), 4010); await u.wait(m => m.t === 'run-removed'); assert.equal(u.of('run-removed')[0].why, 'resync'); stop(u); assert.equal(hub.stats.runErrors, 0, 'not an error: a reconnect with a fresh base follows');
 }, { tombstones: 3 }));
 
 test('relay 14: blocked and closed purge frames that wait for room; the flush sends only what is still current', () => relayHub(async (hub, dir) => {
@@ -3151,8 +3151,13 @@ test('relay 14: blocked and closed purge frames that wait for room; the flush se
   r.delta({ t: 'closed', tabId: 't2' }); await u.wait(m => m.t === 'closed'); assert.equal(hub.stats.pendingBytes, 0);
   full = false; await sleep(300); assert.equal(u.frames.length, 0, 'nothing of a blocked or closed tab is flushed');
   r.tab('t3'); await u.wait(m => m.t === 'tab' && m.tab.tabId === 't3'); full = true; r.bin(wireFrame(1, 0, 1, 9, 0, 't3')); await until(() => hub.stats.pendingBytes > 0, 2000, 'pending t3'); full = false;
-  await until(() => u.frames.length === 1, 3000, 'flush'); assert.equal(u.frames[0].tab, 't3'); stop(u);
-}, { flushMs: 50, _test: { buffered: () => (full ? 1 << 20 : 0) } }));
+  await until(() => u.frames.length === 1, 3000, 'flush'); assert.equal(u.frames[0].tab, 't3');
+  // independent of the purge: a stale entry (ep 0) put straight into the queue of a tab that is now blocked (ep 1) is never flushed
+  r.tab('t4'); await u.wait(m => m.t === 'tab' && m.tab.tabId === 't4'); full = true; r.delta({ t: 'blocked', tabId: 't4', url: 'u', ep: 1 }); await u.wait(m => m.t === 'blocked' && m.tabId === 't4');
+  seed14.inject('v1', r.conn, 't4', { ep: 0, fid: 77, seq: 77, jpeg: Buffer.alloc(60) }); assert.ok(hub.stats.pendingBytes > 0, 'stale entry is queued'); full = false;
+  await until(() => hub.stats.pendingBytes === 0, 3000, 'the flush drops the stale entry'); await sleep(150); assert.equal(u.frames.length, 1, 'the stale frame never reached the viewer'); stop(u);
+}, { flushMs: 50, _test: Object.assign(seed14 = {}, { buffered: () => (full ? 1 << 20 : 0) }) }));
+let seed14;
 let full = false;
 
 test('relay 15: malformed run input closes the run: bad JSON, unknown type, extra or wrong-typed fields, bad frames; caps give 4413', () => relayHub(async (hub, dir) => {
@@ -3220,12 +3225,21 @@ test('relay 18: dashboard input is bounded: binary, bad JSON, over 16 KiB and ra
   stop(u, ni);
 }, { uiMsgRate: 10 }));
 
+let clk18 = 0;
+test('relay 18b: the byte bucket ends a viewer that sends too many bytes; the clock refills it', () => relayHub(async (hub, dir) => {
+  const pad = { t: 'nope', pad: 'x'.repeat(120) }; // about 140 bytes
+  const a = await fakeUi(hub, dir); a.send(pad); a.send(pad); await sleep(150); assert.equal(a.ws.readyState, WebSocket.OPEN, 'under the byte cap');
+  a.send(pad); assert.equal(await within(a.closed, 3000, 'byte bucket'), 4429);
+  const b = await fakeUi(hub, dir); b.send(pad); b.send(pad); await sleep(100); clk18 += 1000; b.send(pad); b.send(pad); await sleep(150);
+  assert.equal(b.ws.readyState, WebSocket.OPEN, 'a second of clock refilled the bucket'); stop(b);
+}, { uiByteRate: 400, uiMsgRate: 100, _test: { now: () => clk18 } }));
+
 test('relay 19: a revoked viewer leaves the runs before its close goes out (replacement 4409, eviction 4401, protocol error)', () => relayHub(async (hub, dir) => {
   const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const a = await liveUi(hub, dir, r); const seen = [];
-  tr = s => seen.push([s, a.ws.readyState]);
+  tr = s => seen.push(s);
   const a2 = await fakeUi(hub, dir, { session: a.session }); assert.equal(await within(a.closed, 3000, 'replaced'), 4409);
   await until(() => r.of('leave').length === 1, 3000, 'leave');
-  assert.deepEqual(seen.map(x => x[0]), ['leave v1']); assert.equal(seen[0][1], WebSocket.OPEN, 'the leave happened before the close frame reached the client');
+  const at = re => seen.findIndex(x => re.test(x)); assert.ok(at(/^send r1 \{"t":"leave","viewer":"v1"\}/) >= 0 && at(/^close v1 4409/) > at(/^send r1 \{"t":"leave","viewer":"v1"\}/), 'hub-side: leave sent before the close call: ' + seen.join());
   a2.send({ t: 'nope' }); a2.ws.send('{x'); await a2.closed; await until(() => r.of('leave').length === 2, 3000, 'leave 2'); stop(a2);
 }, { _test: { trace: s => tr?.(s) } }));
 let tr;
@@ -3236,6 +3250,17 @@ test('relay 20: one terminal op: however a peer ends, its relay state goes once'
   r.ws.send('{x'); r.ws.terminate(); await r.closed; await w.wait(m => m.t === 'run-removed'); await sleep(200);
   assert.equal(w.of('run-removed').length, 1); assert.equal(hub.stats.pendingBytes, 0); stop(w);
 }));
+
+let tr20, full20 = false;
+test('relay 20b: terminal op: a server-side ws error with pending bytes ends the relay state once and frees every byte', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r); full20 = true;
+  r.bin(wireFrame(1, 0, 1, 1, 0, 't1', 100)); await until(() => hub.stats.pendingBytes > 0, 2000, 'pending bytes charged'); const pend = hub.stats.pendingBytes; assert.ok(pend > 0);
+  u.ws._socket.write(Buffer.from([0x81, 0x00])); // unmasked frame: the server side ws raises an error
+  await until(() => tr20.some(x => /^error v1/.test(x)), 3000, 'server-side error observed'); await until(() => r.of('leave').length === 1, 3000, 'leave');
+  assert.equal(hub.stats.pendingBytes, 0, 'pending bytes charged before the teardown (' + pend + ') are freed'); await u.closed; await sleep(200);
+  assert.equal(r.of('leave').length, 1, 'once'); assert.equal(tr20.filter(x => /^close v1/.test(x)).length, 1); full20 = false; stop(r);
+}, { flushMs: 50, _test: { trace: x => tr20?.push(x), buffered: (ws, id) => (full20 && /^v/.test(id) ? 1 << 20 : 0) } }));
+tr20 = [];
 
 test('relay 21: stop: every run ends with "stop" (viewers hear it), the run gets bye stop, the viewer closes 4000', () => relayHub(async (hub, dir) => {
   const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r);
@@ -3258,13 +3283,22 @@ test('relay 23: coalescing keeps one frame per tab; text is never skipped, a vie
 }, { flushMs: 50, textMax: 4096, _test: { buffered: () => (full ? 1 << 20 : jam ? 5000 : 0) } }));
 let jam = false;
 
+test('relay 23b: a real reader that stops reading never stalls a healthy viewer; frames skip, nothing is ended', { timeout: 60000 }, () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const slow = await liveUi(hub, dir, r), ok = await liveUi(hub, dir, r); slow.ws._socket.pause();
+  for (let i = 1; i <= 60; i++) { r.bin(wireFrame(1, 0, i, i, 0, 't1', 200 * 1024)); await sleep(20); }
+  await until(() => ok.frames.at(-1)?.seq === 60, 8000, 'the healthy viewer got the last frame'); assert.equal(ok.ws.readyState, WebSocket.OPEN);
+  assert.ok(hub.stats.framesSkipped > 0, 'frames were skipped for the stalled reader'); assert.equal(slow.ws.readyState, WebSocket.OPEN, 'a frame backlog never ends a viewer');
+  r.bin(wireFrame(1, 0, 61, 61, 0, 't1', 100)); await until(() => ok.frames.at(-1)?.seq === 61, 3000, 'healthy still receives'); assert.equal(hub.stats.runErrors, 0); assert.equal(hub.stats.uiDropped, 0);
+  slow.ws._socket.resume(); await until(() => slow.frames.at(-1)?.seq === 61, 8000, 'the reader that resumed catches up on the latest frame'); stop(slow, ok, r);
+}));
+
 test('relay 24: memory caps: runBytes and hubBytes bound what waits for room', () => relayHub(async (hub, dir) => {
   const r = await fakeRun(hub, dir, { tabs: [tabRec('a'), tabRec('b'), tabRec('c')] }), r2 = await fakeRun(hub, dir, { tabs: [tabRec('a')] }); const u = await liveUi(hub, dir, r); await r2.sync(); full = true;
   for (const t of ['a', 'b', 'c']) r.bin(wireFrame(1, 0, 1, 0, 0, t, 400));
   await until(() => hub.stats.framesBudget === 1, 3000, 'run budget'); assert.ok(hub.stats.pendingBytes <= 1000);
   r2.bin(wireFrame(1, 0, 1, 0, 0, 'a', 400)); await until(() => hub.stats.framesBudget === 2, 3000, 'hub budget'); assert.ok(hub.stats.pendingBytes <= 1200);
   u.ws.terminate(); await u.closed; await until(() => hub.stats.pendingBytes === 0, 2000, 'pending freed with its viewer'); full = false; stop(r, r2);
-}, { runBytes: 1000, hubBytes: 1200, frameHigh: 200, _test: { buffered: () => (full ? 150 : 0) } }));
+}, { runBytes: 1000, hubBytes: 1200, frameHigh: 500, _test: { buffered: () => (full ? 150 : 0) } }));
 
 test('relay 25: blocked and closed must drain within blockDrainMs, or the viewer is cut; a drained send arms nothing', () => relayHub(async (hub, dir) => {
   const r = await fakeRun(hub, dir, { tabs: [tabRec('t1'), tabRec('t2')] }); const ok = await liveUi(hub, dir, r); hold = false;
@@ -3277,8 +3311,9 @@ test('relay 26: large frames and snapshots: a big JPEG goes out on an empty sock
   const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir); const big = { tabId: 't1', ep: 0, ev: { pad: 'x'.repeat(15000) } };
   await r.sync({ tabs: [tabRec('t1')], events: Array.from({ length: 200 }, () => big) }); await u.wait(m => m.t === 'snapshot'); assert.equal(u.of('snapshot')[0].events.length, 200);
   r.bin(wireFrame(1, 0, 1, 0, 0, 't1', 1 << 20)); await until(() => u.frames.length === 1, 4000, 'big frame'); assert.equal(u.frames[0].n, 1 << 20);
-  bufNow = 10; r.bin(wireFrame(1, 0, 2, 0, 0, 't1', 1 << 20)); await sleep(300); assert.equal(u.frames.length, 1, 'a big frame waits for an empty socket'); bufNow = 0;
-  await until(() => u.frames.length === 2, 3000, 'then goes out'); stop(u);
+  const sk = hub.stats.framesSkipped; bufNow = 10; r.bin(wireFrame(1, 0, 2, 0, 0, 't1', 1 << 20)); await until(() => hub.stats.framesSkipped === sk + 1, 3000, 'skipped on arrival'); await sleep(200); assert.equal(u.frames.length, 1, 'a big frame is not sent on a busy socket'); bufNow = 0;
+  await sleep(300); assert.equal(u.frames.length, 1, 'the skipped frame is never queued: it never arrives'); assert.equal(hub.stats.pendingBytes, 0);
+  r.bin(wireFrame(1, 0, 3, 3, 0, 't1', 1 << 20)); await until(() => u.frames.length === 2, 3000, 'a new frame after the drain arrives'); assert.equal(u.frames[1].seq, 3); stop(u);
 }, { flushMs: 50, _test: { buffered: () => bufNow } }));
 let bufNow = 0;
 
@@ -3297,8 +3332,131 @@ test('relay 28: workload report: 3 runs x 4 tabs x 10 fps x 50 KiB for 5 s to 2 
   await sleep(5000); clearInterval(timer); await sleep(400);
   const s = hub.stats; console.log(`# relay workload ${((Date.now() - t0) / 1000).toFixed(1)} s: in ${s.framesIn}, out ${s.framesOut}, skipped ${s.framesSkipped}, dropped ${s.framesDropped}, budget ${s.framesBudget}, rss ${(process.memoryUsage().rss / 1e6) | 0} MB`);
   assert.ok(s.framesIn >= 3 * 4 * 40); assert.ok(s.framesOut >= 3 * 4 * 20); assert.equal(s.runErrors, 0); assert.equal(s.uiDropped, 0);
+  for (const [i, u] of us.entries()) { // per viewer: the last frame of every tab of every run arrived, and a delivery floor
+    const last = new Map(); for (const f of u.frames) last.set(f.run + '/' + f.tab, f.seq);
+    for (const r of runs) for (const t of ['a', 'b', 'c', 'd']) assert.ok(last.get(r.conn + '/' + t) >= fid - 1, `viewer ${i} run ${r.conn} tab ${t}: last seq ${last.get(r.conn + '/' + t)} of ${fid}`);
+    assert.ok(u.frames.length >= 3 * 4 * 20, `viewer ${i} delivery floor: ${u.frames.length}`); console.log(`# relay workload viewer ${i}: ${u.frames.length} frames of ${fid * 12} sent`);
+  }
   for (const r of runs) assert.equal(r.ws.readyState, WebSocket.OPEN); for (const u of us) assert.equal(u.ws.readyState, WebSocket.OPEN); stop(...runs, ...us);
 }, { syncSlots: 8 }));
+
+// ---- B2b fixes (review of fa7d2b9) ------------------------------------------------------------------------------------
+test('relay fix 1a: a dashboard message type that is not an own key of the table is dropped and counted; the hub stays up', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r); const types = ['__proto__', 'toString', 'constructor', 'hasOwnProperty', 5, ['take'], { x: 1 }, null, true];
+  const n = hub.stats.inputsDropped; for (const t of types) u.send({ t, run: r.conn, rq: 1, tabId: 't1', ep: 0 });
+  await until(() => hub.stats.inputsDropped >= n + types.length, 3000, 'every odd type counted'); await sleep(100);
+  assert.equal(hub.stats.inputsDropped, n + types.length); assert.equal(u.ws.readyState, WebSocket.OPEN); assert.equal(r.of('take').length, 0);
+  const u2 = await fakeUi(hub, dir); assert.ok(u2.of('runs')[0], 'the hub still takes a new dashboard'); stop(u, u2);
+}));
+
+test('relay fix 1b: a run message type that is not a string key of the table closes that run with 4400 and no other', () => relayHub(async (hub, dir) => {
+  const other = await fakeRun(hub, dir, { tabs: [tabRec('t1')] });
+  const cases = [['array of a type', { t: ['tab'], n: 1, tab: tabRec('x') }], ['array of bye', { t: ['bye'], reason: 'end' }], ['array of run', { t: ['run'], runId: 'x', label: 'l', interactive: true }], ['object', { t: {} }], ['number', { t: 5 }],
+    ['null', { t: null }], ['__proto__', { t: '__proto__' }], ['toString', { t: 'toString' }], ['constructor', { t: 'constructor' }]];
+  for (const [what, m] of cases) { const r = await fakeRun(hub, dir); r.send(m); assert.equal(await within(r.closed, 3000, what), 4400, what); }
+  await sleep(100); assert.equal(other.ws.readyState, WebSocket.OPEN); stop(other);
+}));
+
+let jam2 = { v1: false, run: false };
+test('relay fix 2: a send that tears down the viewer and then the run stops the fan-out: nothing follows run-removed, no slot is left', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const a = await liveUi(hub, dir, r), b = await liveUi(hub, dir, r);
+  jam2 = { v1: true, run: true }; r.delta({ t: 'event', tabId: 't1', ep: 0, ev: { type: 'x' } });
+  assert.equal(await within(a.closed, 3000, 'viewer 1'), 4408); assert.equal(await within(r.closed, 3000, 'run'), 4408); await b.wait(m => m.t === 'run-removed'); await sleep(200);
+  const i = b.msgs.findIndex(m => m.t === 'run-removed'); assert.deepEqual(b.msgs.slice(i + 1).filter(m => m.t === 'event'), [], 'no event after run-removed');
+  assert.deepEqual(seed2.slots(), { active: 0, slots: 0, queue: 0, k2: 0 }); jam2 = { v1: false, run: false }; stop(b);
+}, { textMax: 4096, _test: Object.assign(seed2 = {}, { buffered: (ws, id) => ((id === 'v1' && jam2.v1) || (/^r/.test(id) && jam2.run) ? 5000 : 0) }) }));
+var seed2;
+
+let heldB = 0;
+test('relay fix 3: a replaced viewer\'s pending cleanup writes stay charged: churn on a stalled run never starves another viewer', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const a = await liveUi(hub, dir, r), b = await liveUi(hub, dir, r); const rel = (u, k) => u.send({ t: 'release', run: r.conn, rq: k, tabId: 't1', lease: 1 });
+  for (const k of [1, 2, 3]) rel(a, k); await until(() => r.of('release').length === 3, 3000, 'three held releases'); let cur = a;
+  for (let i = 0; i < 4; i++) { assert.equal(r.ws.readyState, WebSocket.OPEN, 'churn closed the run: ' + r.code); const next = await liveUi(hub, dir, r, { session: a.session }); await within(cur.closed, 3000, 'replaced'); for (const k of [1, 2, 3]) rel(next, k); cur = next; await sleep(100); }
+  assert.equal(r.ws.readyState, WebSocket.OPEN, 'churn did not close the run'); rel(b, 1); await until(() => r.of('release').some(x => x.viewer === 'v2'), 3000, 'the second viewer\'s release reaches the run');
+  assert.equal(r.ws.readyState, WebSocket.OPEN); assert.ok(heldB < 400, 'pending cleanup on the run stays bounded: ' + heldB); stop(cur, b, r);
+}, { textMax: 500, cleanupMsgs: 3, _test: Object.assign({}, { holdSend: (ws, d, id) => /^r/.test(id) && /"release"/.test(d) && ((heldB += d.length), true), buffered: (ws, id) => (/^r/.test(id) ? heldB : 0) }) }));
+
+let vbuf = 0, seed4;
+test('relay fix 4: one snapshot at a time per dashboard: the next sync waits for the write of the last and for room for a maximum snapshot', () => relayHub(async (hub, dir) => {
+  const r1 = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }), r2 = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }), r3 = await fakeRun(hub, dir, { tabs: [tabRec('t1')] });
+  const u = await fakeUi(hub, dir); const ev = n => [{ tabId: 't1', ep: 0, ev: { pad: 'x'.repeat(n) } }];
+  await r1.sync({ events: ev(1500) }); await until(() => u.of('snapshot').length === 1, 3000, 'first snapshot'); await sleep(300);
+  assert.equal(r2.sids.length, 0, 'the next sync waits for the write of the last snapshot'); assert.equal(u.ws.readyState, WebSocket.OPEN);
+  seed4.held.splice(0).forEach(f => f()); await until(() => r2.sids.length === 1, 3000, 'the write finished: the next sync starts');
+  await r2.sync({ events: ev(1500) }); await until(() => u.of('snapshot').length === 2, 3000, 'second snapshot'); vbuf = 2500; seed4.hold = false; seed4.held.splice(0).forEach(f => f()); await sleep(300);
+  assert.equal(r3.sids.length, 0, 'no room for a maximum snapshot'); vbuf = 0; await until(() => r3.sids.length === 1, 3000, 'room again'); assert.equal(u.ws.readyState, WebSocket.OPEN); stop(u, r1, r2, r3);
+}, { textMax: 3000, snapMax: 2000, _test: Object.assign(seed4 = { hold: true }, { holdSend: (ws, d, id) => seed4.hold && /^v/.test(id) && /"snapshot"/.test(d), buffered: (ws, id) => (/^v/.test(id) ? vbuf : 0) }) }));
+
+let fail5 = null;
+test('relay fix 5a: a failed write of a blocked marker ends the viewer; the drain timer never counts it as delivered', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r); fail5 = 'cb';
+  r.delta({ t: 'blocked', tabId: 't1', url: 'u', ep: 1 }); assert.ok(await within(u.closed, 2000, 'viewer ended at once')); assert.equal(hub.stats.drainKills, 0, 'not the drain timer'); fail5 = null;
+  await until(() => r.of('leave').length === 1, 3000, 'leave'); stop(r);
+}, { blockDrainMs: 5000, _test: { failSend: (ws, d, id) => fail5 && /^v/.test(id) && /"blocked"/.test(d) && fail5 } }));
+
+test('relay fix 5b: a synchronous throw from send ends that peer and its relay state', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r), w = await liveUi(hub, dir, r); fail5 = 'throw';
+  r.delta({ t: 'event', tabId: 't1', ep: 0, ev: { type: 'boom' } }); assert.ok(await within(u.closed, 2000, 'viewer ended')); await until(() => r.of('leave').length >= 1, 3000, 'leave'); fail5 = null;
+  await w.wait(m => m.t === 'event'); stop(w, r);
+}, { _test: { failSend: (ws, d, id) => fail5 && /^v1$/.test(id) && /"boom"/.test(d) && fail5 } }));
+
+let tr5c;
+test('relay fix 5c: a ws error ends the relay state at once, before close, and keeps the protocol close code', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r); u.ws._socket.pause(); u.ws._socket.write(Buffer.from([0x81, 0x00])); // an unmasked frame: a protocol error
+  await within(until(() => r.of('leave').length === 1, 3000, 'leave'), 3500, 'relay state ended before the close handshake'); assert.ok(tr5c.some(s => /^error v/.test(s)));
+  u.ws._socket.resume(); assert.equal(await within(u.closed, 3000, 'close'), 1002, 'ws kept its own code'); stop(r);
+}, { closeGraceMs: 30000, _test: { trace: s => tr5c?.push(s) } }));
+tr5c = [];
+
+let tr6, stall6 = null;
+test('relay fix 6: stop: no sync starts, every run gets bye stop before any dashboard close starts, and no run is removed with "error"', () => relayHub(async (hub, dir) => {
+  const u = await fakeUi(hub, dir); const r1 = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }), r2 = await fakeRun(hub, dir, { tabs: [tabRec('t1')] });
+  await until(() => r1.sids.length === 1, 3000, 'first sync'); assert.equal(r2.sids.length, 0, 'queued'); await until(() => u.of('run-added').length === 2, 3000, 'both runs announced'); stall6 = r2.conn; tr6 = [];
+  await hub.close('stop'); stall6 = null;
+  const shut = tr6.findIndex(s => /^shut v/.test(s)), byes = tr6.map((s, i) => /^bye r/.test(s) ? i : -1).filter(i => i >= 0);
+  assert.equal(byes.length, 2, tr6.join()); assert.ok(shut > Math.max(...byes), 'byes first: ' + tr6.join()); assert.deepEqual(u.of('run-removed').map(m => m.why), ['stop', 'stop'], tr6.join());
+  assert.deepEqual(r2.of('sync'), [], 'no sync was started during the stop');
+}, { textMax: 10000, _test: { trace: s => tr6?.push(s), buffered: (ws, id) => (id === stall6 ? 20000 : 0) } }));
+
+let seed7;
+test('relay fix 7: kind-2 frames of unknown tabs, orphans or stale ep never grow the per-batch set', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir); await until(() => r.sids.length === 1, 3000, 'sync'); const sid = r.sids[0];
+  r.send({ t: 'snapshot', sid, n: r.n, tabs: [tabRec('t1')], events: [] }); await u.wait(m => m.t === 'snapshot');
+  for (let i = 0; i < 300; i++) r.bin(wireFrame(2, 0, 1, 0, sid, 'x' + i)); r.bin(wireFrame(2, 2, 1, 0, sid, 't1')); await until(() => hub.stats.framesIn >= 301, 5000, 'frames in'); await sleep(100);
+  assert.equal(seed7.slots().k2, 0, 'nothing was recorded for unknown tabs or a stale ep'); r.bin(wireFrame(2, 0, 1, 0, sid, 't1')); await until(() => u.frames.length === 1, 3000, 'the real frame'); assert.equal(seed7.slots().k2, 1);
+  stop(u, r);
+}, { _test: (seed7 = {}) }));
+
+test('relay fix 10a: a malformed take or release (run not a string) never moves rq; the next valid one still goes through', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r); const n = hub.stats.inputsDropped;
+  u.send({ t: 'take', run: 42, rq: 7, tabId: 't1', ep: 0 }); u.send({ t: 'release', run: { a: 1 }, rq: 8, tabId: 't1', lease: 1 }); u.send({ t: 'take', run: r.conn, rq: 2, tabId: 'a b', ep: 0 });
+  await until(() => hub.stats.inputsDropped >= n + 3, 3000, 'dropped'); u.send({ t: 'take', run: r.conn, rq: 2, tabId: 't1', ep: 0 }); await until(() => r.of('take').length === 1, 3000, 'valid take'); assert.equal(r.of('take')[0].rq, 2); stop(u, r);
+}));
+
+let seed8 = {};
+test('relay fix 8a: the run connection counter is guarded before the ok: exhaustion refuses the connection cleanly', () => relayHub(async (hub, dir) => {
+  seed8.seedConn('run', 999999996); const last = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); assert.equal(last.conn, 'r999999997'); assert.match(last.conn, /^r[0-9]{1,9}$/);
+  const r2 = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); assert.equal(r2.conn, 'r999999998');
+  await assert.rejects(within(fakeRun(hub, dir), 3000, 'refused'), 'no ok with an id that does not fit'); assert.equal(hub.stats.runErrors, 0); stop(last, r2);
+}, { _test: seed8 }));
+
+test('relay fix 8b: sid exhaustion ends the hub with bye close, no stop marker; the run is not told to stay log-only', () => relayHub(async (hub, dir) => {
+  seed8.seedSid(0xfffffffe); const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir);
+  await r.wait(m => m.t === 'bye'); assert.equal(r.of('bye')[0].reason, 'close'); await r.closed; await u.closed; assert.equal(readStopMarker(dir), null, 'no stop marker'); assert.equal(r.of('sync').length, 0);
+}, { _test: (seed8 = {}) }));
+
+test('relay fix 8c: viewer id exhaustion ends the hub with bye close, no stop marker', () => relayHub(async (hub, dir) => {
+  seed8.seedViewer(999999998); const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir).catch(() => null);
+  await r.wait(m => m.t === 'bye'); assert.equal(r.of('bye')[0].reason, 'close'); await r.closed; assert.equal(readStopMarker(dir), null, 'no stop marker'); u?.ws.terminate();
+}, { _test: (seed8 = {}) }));
+
+test('relay input: both parsers refuse a tab id outside the B2b ASCII rule', () => {
+  for (const id of ['a b', 'é', 'a/b', '', 'x'.repeat(65), 'a\u0000b']) {
+    assert.equal(parseUiInput({ type: 'reload', tabId: id }, 0), null, JSON.stringify(id)); assert.equal(checkRelayInput({ kind: 'reload', tabId: id }), false, JSON.stringify(id));
+  }
+  assert.ok(parseUiInput({ type: 'reload', tabId: 'a-B_9' }, 0)); assert.equal(checkRelayInput({ kind: 'reload', tabId: 'a-B_9' }), true);
+});
+
 
 test('relay input: parseUiInput output is exactly what checkRelayInput accepts; anything else is refused', () => {
   const ok = [['mouse', { type: 'mouse', tabId: 't', action: 'down', x: 0.5, y: 1, seq: 1, button: 'left', clicks: 1 }, 0], ['wheel', { type: 'wheel', tabId: 't', x: 0, y: 0, seq: 0, dx: 9999, dy: 1 }, 4], ['key', { type: 'key', tabId: 't', action: 'up', key: 'a' }], ['text', { type: 'text', tabId: 't', text: 'x' }], ['view', { type: 'view', tabId: 't', w: 1, h: 99999 }], ['reload', { type: 'reload', tabId: 't' }]];
