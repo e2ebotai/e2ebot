@@ -6,13 +6,14 @@
   if (document.__e2eTapInstalled) return false;
   document.__e2eTapInstalled = true;
   const late = !!(opts && opts.late);
+  const nowMs = Date.now.bind(Date); // saved at install: a page that replaces Date.now later cannot change `at`
   const q = []; let seq = 0, retry = null;
   const docId = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
   const flush = () => {
     while (q.length && typeof window.__e2eTap === 'function') { try { window.__e2eTap(q[0]); } catch { break; } q.shift(); }
     if (q.length && !retry) retry = setTimeout(() => { retry = null; flush(); }, 20);
   };
-  const emit = (type, d = {}) => { try { q.push({ type, docId, seq: seq++, ts: performance.timeOrigin + performance.now(), ...d }); if (q.length > 500) q.shift(); flush(); } catch {} };
+  const emit = (type, d = {}) => { try { q.push({ type, docId, seq: seq++, ts: performance.timeOrigin + performance.now(), ...d, href: location.href, at: nowMs() }); if (q.length > 500) q.shift(); flush(); } catch {} };
   const SECRET_NAME = /pass|pwd|secret|token|otp|one-?time|2fa|mfa|totp|cvv|cvc|card|ccnum|iban|pin(?![a-z])|pin(?=code|_|-)|ssn|api.?key/i;
   const secrets = new WeakSet();
   // Texts of the field's <label>s and of the elements its aria-labelledby points to, each checked on its own.

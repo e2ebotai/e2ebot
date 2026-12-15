@@ -1,8 +1,8 @@
 // The canonical shape of a remote input on the hub wire. The hub turns what a dashboard sends (parseUiInput) into the
 // object `i` of `input {viewer, lease, i}`; the run checks `i` again, exactly (checkRelayInput). The rules are the ones of
-// live-server.mjs `parseInput`, which stays as it is until the legacy path goes away.
+// run-control.mjs `parseInput` (live-server.mjs re-exports it until the legacy path goes away).
 import { isDeepStrictEqual } from 'node:util';
-import { parseInput } from './live-server.mjs';
+import { parseInput } from './run-control.mjs';
 
 const KINDS = new Set(['view', 'mouse', 'wheel', 'key', 'text', 'reload']);
 const WITH_EP = new Set(['mouse', 'wheel']); // pointer input names the privacy epoch of the frame it was aimed at

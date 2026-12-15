@@ -73,7 +73,8 @@ function checkServerProof(key, f, m) {
 }
 
 export class HubProtoError extends Error {
-  constructor() { super('e2ebot: the hub does not speak a protocol version this client supports'); this.name = 'HubProtoError'; }
+  /** `serverRange`: the [lo, hi] the hub signed in its hello (the reject is verified against it). */
+  constructor(serverRange) { super('e2ebot: the hub does not speak a protocol version this client supports'); this.name = 'HubProtoError'; this.serverRange = serverRange; }
 }
 
 /**
@@ -81,8 +82,9 @@ export class HubProtoError extends Error {
  * { ws, conn, proto, info }. Rejects with HubProtoError only after the hub's signed reject; any other failure
  * (no hub, bad proof, other generation, timeout) is Error('hub absent'). One deadline covers upgrade, hello and ok.
  * `onMessage(data, isBinary)` gets every message after `ok`, in order, and is installed before the socket opens.
+ * `signal`: an abort before `ok` terminates the socket and rejects (Error('hub absent')); nothing it receives afterwards counts.
  */
-export function connectHub({ dir, role, path: p, onMessage, timeoutMs = 5000, proto = HUB_RANGE }) {
+export function connectHub({ dir, role, path: p, onMessage, timeoutMs = 5000, proto = HUB_RANGE, signal }) {
   if (!Object.hasOwn(ROLE_OF, p) || ROLE_OF[p] !== role) throw new TypeError('e2ebot: connectHub needs role run with /run or ctl with /ctl');
   return new Promise((resolve, reject) => {
     const info = readHubInfo(dir);
@@ -93,6 +95,7 @@ export function connectHub({ dir, role, path: p, onMessage, timeoutMs = 5000, pr
     const fail = e => { if (done) return; done = true; clearTimeout(timer); ws.terminate(); reject(e); };
     const absent = () => fail(new Error('hub absent'));
     timer = setTimeout(absent, timeoutMs);
+    if (signal) { if (signal.aborted) return absent(); signal.addEventListener('abort', absent, { once: true }); }
     ws.on('error', absent); ws.on('close', absent);
     ws.on('message', (data, isBinary) => {
       if (stage === 2) return onMessage?.(data, isBinary);
@@ -106,8 +109,8 @@ export function connectHub({ dir, role, path: p, onMessage, timeoutMs = 5000, pr
       } else {
         const r = checkServerProof(key, f, m);
         if (!r) return absent();
-        if (r.reject) return fail(new HubProtoError());
-        stage = 2; done = true; clearTimeout(timer);
+        if (r.reject) return fail(new HubProtoError(f.sp));
+        stage = 2; done = true; clearTimeout(timer); signal?.removeEventListener('abort', absent);
         resolve({ ws, conn: r.conn, proto: r.proto, info });
       }
     });

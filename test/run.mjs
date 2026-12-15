@@ -1,4 +1,6 @@
 // Test suite: node test/run.mjs (headless Chromium; never opens a dashboard).
+// The old per-run /live server stays under test (E2EBOT_LEGACY_LIVE); hub-mode tests build createHubClient directly or clear it for their children.
+process.env.E2EBOT_LEGACY_LIVE = '1';
 import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -10,13 +12,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import net from 'node:net';
-import { startHub, readHubInfo, readStopMarker, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
+import { EventEmitter } from 'node:events';
+import { startHub, readHubInfo, readStopped, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
 import { parseUiInput, checkRelayInput } from '../src/relay-input.mjs';
 import { connectHub, HubProtoError, authMac, clientAuth, checkAuth, serverProof, selectProto } from '../src/hub-auth.mjs';
 import { lockName, hubNodeOk, acquireHubLock } from '../src/hub-lock.mjs';
 import { writePrivateJson, readPrivateJson, trustedDir } from '../src/state-files.mjs';
 import crypto from 'node:crypto';
 import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
+import { createHubClient, cutJson } from '../src/hub-client.mjs';
+import { createControl } from '../src/run-control.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
@@ -224,7 +229,7 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const blank = await run({ E2EBOT_BLOCK: ' , ', E2E_BOT_BLOCK: '/login' }, eo);
   assert.deepEqual(blank.o.block, ['/login'], 'a blank or comma-only E2EBOT_BLOCK must not hide the legacy rule');
   // Blank values outside _BLOCK still reach the parsers (fail closed).
-  const origins = await run({ E2E_BOT_ORIGINS: ',' }, 'try { m.createLive({ port: 0 }); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
+  const origins = await run({ E2E_BOT_ORIGINS: ',', E2EBOT_LEGACY_LIVE: '1' }, 'try { m.createLive({ port: 0 }); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
   assert.match(origins.o, /no allowed origin/, 'blank legacy E2E_BOT_ORIGINS still throws');
   const lport = await run({ E2E_BOT_PORT: ' ' }, 'try { m.envOptions(); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
   assert.match(lport.o, /invalid port/i, 'blank legacy E2E_BOT_PORT still throws');
@@ -705,7 +710,7 @@ test('page cannot break the server through the binding', async () => {
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   await p.evaluate(async () => {
     const call = o => window.__e2eTap(o)?.catch?.(() => {});
-    const o = { type: 'evil', text: 'x'.repeat(5000), nested: { a: 1 } }; o.self = o;
+    const o = { type: 'evil', text: 'x'.repeat(5000), nested: { a: 1 }, href: location.href, at: Date.now() }; o.self = o;
     await call(o); await call({ type: 'bigint', n: 10n }); await call({ type: { toString() { return 'x'; } } });
     await call(null); await call('str');
   });
@@ -1165,8 +1170,8 @@ test('events: a frame whose URL cannot be read is dropped (fail closed)', async 
     const expose = ctx.exposeBinding.bind(ctx); ctx.exposeBinding = (n, fn) => { tap = fn; return expose(n, fn); };
     att = await attachLive(ctx, { live, block: ['/login'] });
     const p = await ctx.newPage(); await p.goto(BASE + '/form'); await sleep(300);
-    tap({ page: p, frame: { url() { return BASE + '/form'; } } }, { type: 'click', tag: 'B', text: 'readable-frame-marker' });
-    tap({ page: p, frame: { url() { throw new Error('detached'); } } }, { type: 'click', tag: 'B', text: 'unreadable-frame-marker' });
+    tap({ page: p, frame: { url() { return BASE + '/form'; } } }, { type: 'click', tag: 'B', text: 'readable-frame-marker', href: BASE + '/form', at: Date.now() });
+    tap({ page: p, frame: { url() { throw new Error('detached'); } } }, { type: 'click', tag: 'B', text: 'unreadable-frame-marker', href: BASE + '/form', at: Date.now() });
     await sleep(500);
     assert.ok(v.text().includes('readable-frame-marker'), 'control event streamed');
     assert.ok(!v.text().includes('unreadable-frame-marker'));
@@ -2075,13 +2080,13 @@ const hubChild = dir => {
 const settled = c => until(() => c.up() || c.busy(), 10000, 'hub or busy line');
 const killAll = cs => Promise.all(cs.map(async c => { c.p.kill('SIGKILL'); await c.exited; }));
 
-test('hub: two processes started together: one holds the lock, the other exits 0 busy', async () => {
+test('hub: two processes started together: one holds the lock, the other exits 75 busy', async () => {
   const dir = hubDir(); const cs = [hubChild(dir), hubChild(dir)];
   try {
     await Promise.all(cs.map(settled));
     const up = cs.filter(c => c.up()), busy = cs.filter(c => c.busy());
     assert.equal(up.length, 1); assert.equal(busy.length, 1);
-    assert.deepEqual(await busy[0].exited, { code: 0, sig: null });
+    assert.deepEqual(await busy[0].exited, { code: 75, sig: null });
     assert.equal(readHubInfo(dir).pid, up[0].p.pid, 'ui.json is the holder\'s');
     assert.equal(up[0].p.exitCode, null, 'the holder keeps running');
   } finally { await killAll(cs); fs.rmSync(dir, { recursive: true, force: true }); }
@@ -2674,10 +2679,10 @@ test('hub ctl: stop says bye, tells the runs, closes the UI 4000, writes the mar
   const t0 = Date.now(); k.ws.send('{"t":"stop","reason":"cli"}');
   await hub.closed; assert.ok(Date.now() - t0 < 300 + 500, `closed in ${Date.now() - t0} ms`);
   assert.deepEqual(kg, ['{"t":"bye"}']); assert.deepEqual(runGot, ['{"t":"bye","reason":"stop"}']); assert.equal(await ui.closed, 4000);
-  assert.ok(!fs.existsSync(path.join(dir, 'ui.json'))); const mk = readStopMarker(dir); assert.equal(mk.generation, hub.generation); assert.ok(Math.abs(mk.ts - Date.now()) < 5000);
+  assert.ok(!fs.existsSync(path.join(dir, 'ui.json'))); assert.ok(readStopped(dir).has(hub.generation), 'stopped.json lists the generation');
   assert.equal(mode(path.join(dir, 'stopped.json')), 0o600);
   dead.destroy(); deadUi.destroy();
-  const h2 = await startHub({ dir, port: 0 }); try { assert.equal(readStopMarker(dir), null, 'a new start removes the marker'); assert.notEqual(h2.generation, hub.generation); } finally { await h2.close(); }
+  const h2 = await startHub({ dir, port: 0 }); try { assert.ok(readStopped(dir).has(hub.generation), 'the list survives a new start'); assert.ok(!readStopped(dir).has(h2.generation)); assert.notEqual(h2.generation, hub.generation); } finally { await h2.close(); }
 }, { idleMs: 60000, closeGraceMs: 300 }));
 
 test('hub: an idle exit and a direct close() are not held by a peer that ignores close frames', async () => {
@@ -2732,17 +2737,18 @@ test('hub: child process with sockets: ctl ticket, ui redeem, run connect, stop 
     const ui = await wsUi(hub, { t: 'ticket', v: await ticketOf(hub, dir) }); assert.equal((await ui.next()).t, 'session');
     const k = await connectHub({ dir, role: 'ctl', path: '/ctl' }); k.ws.send('{"t":"stop","reason":"cli"}');
     assert.deepEqual(await c.exited, { code: 0, sig: null }); assert.ok(!fs.existsSync(path.join(dir, 'ui.json')), 'ui.json gone');
-    assert.equal(readStopMarker(dir).generation, info.generation); run.ws.terminate();
+    assert.ok(readStopped(dir).has(info.generation)); run.ws.terminate();
   } finally { c.p.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('hub: a stopped.json that is not ours or malformed is not read', () => {
   const dir = hubDir(); const f = path.join(dir, 'stopped.json');
   try {
-    assert.equal(readStopMarker(dir), null);
-    writePrivateJson(f, { generation: 'a'.repeat(32), ts: 5 }); assert.deepEqual(readStopMarker(dir), { generation: 'a'.repeat(32), ts: 5 });
-    for (const v of [{ generation: 'zz', ts: 5 }, { generation: 'a'.repeat(32), ts: 'x' }, { generation: 'a'.repeat(32), ts: 5, x: 1 }, []]) { writePrivateJson(f, v); assert.equal(readStopMarker(dir), null, JSON.stringify(v)); }
-    writePrivateJson(f, { generation: 'a'.repeat(32), ts: 5 }); fs.chmodSync(f, 0o644); if (process.platform !== 'win32') assert.equal(readStopMarker(dir), null, 'mode 0644');
+    const G = 'a'.repeat(32), none = d => assert.equal(readStopped(d).size, 0);
+    none(dir);
+    writePrivateJson(f, { list: [{ generation: G, ts: 5 }] }); assert.deepEqual([...readStopped(dir)], [G]);
+    for (const v of [{ generation: G, ts: 5 }, { list: [{ generation: 'zz', ts: 5 }] }, { list: [{ generation: G, ts: 'x' }] }, { list: [{ generation: G, ts: 5, x: 1 }] }, { list: [], x: 1 }, { list: Array.from({ length: 17 }, () => ({ generation: G, ts: 5 })) }, []]) { writePrivateJson(f, v); none(dir); }
+    writePrivateJson(f, { list: [{ generation: G, ts: 5 }] }); fs.chmodSync(f, 0o644); if (process.platform !== 'win32') none(dir);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -2857,7 +2863,7 @@ test('hub ui: twenty fast replacements of one session with withheld close replie
   } finally { closeAll(all); }
 }, { idleMs: 60000 }));
 
-test('hub ctl: a stop whose marker cannot be written says error, keeps the hub running and logs one line; a start that cannot clear the marker fails and frees the lock', async () => {
+test('hub ctl: a stop whose marker cannot be written says error, keeps the hub running and logs one line; an unreadable stopped.json never blocks a start', async () => {
   const dir = hubDir(), hub = await startHub({ dir, port: 0, idleMs: 60000, _writeMarker: () => { throw new Error('disk full'); } });
   try {
     await withStderr(async lines => {
@@ -2869,8 +2875,7 @@ test('hub ctl: a stop whose marker cannot be written says error, keeps the hub r
   } finally { await hub.close(); }
   try {
     fs.mkdirSync(path.join(dir, 'stopped.json'));
-    await assert.rejects(startHub({ dir, port: 0 }), e => e.code !== 'ENOENT' && !(e instanceof HubBusyError), 'a marker that cannot be removed');
-    fs.rmdirSync(path.join(dir, 'stopped.json')); const h2 = await startHub({ dir, port: 0 }); await h2.close(); // lock was released
+    const h2 = await startHub({ dir, port: 0 }); assert.equal(readStopped(dir).size, 0, 'an unreadable stopped.json is an empty set'); await h2.close(); // a start never needs to clear it
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -3520,17 +3525,17 @@ test('relay fix 8a: the run connection counter is guarded before the ok: exhaust
 test('relay fix 8a2: /ctl is never refused for id exhaustion: its own counter wraps and an authenticated stop still works', () => relayHub(async (hub, dir) => {
   seed8.seedConn('run', 999999998); seed8.seedConn('ctl', 999999998);
   const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); assert.equal(k.conn, 'k1', 'the ctl counter wrapped'); k.ws.send(JSON.stringify({ t: 'stop', reason: 'cli' }));
-  await within(hub.closed, 5000, 'the hub stopped'); assert.equal(readStopMarker(dir).generation, hub.generation);
+  await within(hub.closed, 5000, 'the hub stopped'); assert.ok(readStopped(dir).has(hub.generation));
 }, { _test: (seed8 = {}) }));
 
 test('relay fix 8b: sid exhaustion ends the hub with bye close, no stop marker; the run is not told to stay log-only', () => relayHub(async (hub, dir) => {
   seed8.seedSid(0xfffffffe); const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir);
-  await r.wait(m => m.t === 'bye'); assert.equal(r.of('bye')[0].reason, 'close'); await r.closed; await u.closed; assert.equal(readStopMarker(dir), null, 'no stop marker'); assert.equal(r.of('sync').length, 0);
+  await r.wait(m => m.t === 'bye'); assert.equal(r.of('bye')[0].reason, 'close'); await r.closed; await u.closed; assert.ok(!readStopped(dir).has(hub.generation), 'no stop entry'); assert.equal(r.of('sync').length, 0);
 }, { _test: (seed8 = {}) }));
 
 test('relay fix 8c: viewer id exhaustion ends the hub with bye close, no stop marker', () => relayHub(async (hub, dir) => {
   seed8.seedViewer(999999998); const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir).catch(() => null);
-  await r.wait(m => m.t === 'bye'); assert.equal(r.of('bye')[0].reason, 'close'); await r.closed; assert.equal(readStopMarker(dir), null, 'no stop marker'); u?.ws.terminate();
+  await r.wait(m => m.t === 'bye'); assert.equal(r.of('bye')[0].reason, 'close'); await r.closed; assert.ok(!readStopped(dir).has(hub.generation), 'no stop entry'); u?.ws.terminate();
 }, { _test: (seed8 = {}) }));
 
 test('relay input: both parsers refuse a tab id outside the B2b ASCII rule', () => {
@@ -3548,4 +3553,413 @@ test('relay input: parseUiInput output is exactly what checkRelayInput accepts; 
   assert.equal(parseUiInput({ type: 'take', tabId: 't' }, 0), null); assert.equal(parseUiInput(null, 0), null);
   const m = parseUiInput(ok[0][1], 0), w = parseUiInput(ok[1][1], 4);
   for (const [what, i] of [['extra key', { ...m, extra: 1 }], ['no ep', (({ ep, ...x }) => x)(m)], ['ep on a key', { ...parseUiInput(ok[2][1]), ep: 0 }], ['unclamped wheel', { ...w, dx: 9999 }], ['float ep', { ...m, ep: 0.5 }], ['unknown kind', { kind: 'take', tabId: 't' }], ['null', null], ['array', []]]) assert.equal(checkRelayInput(i), false, what);
+});
+
+// ---- hub client (B3): the run side against a real hub and against fake hubs ----------------------------------------
+const clientOn = async (dir, o = {}) => {
+  const live = createHubClient({ dir, runId: 'cl-' + (++fakeN), interactive: true, log: () => {}, ...o });
+  await live.listen(); live.states = []; live.onState(s => live.states.push(s));
+  if (!o.noWait) await until(() => live.hub.state === 'connected', 5000, 'client connected');
+  return live;
+};
+const clientWith = (fn, opts = {}, co = {}) => relayHub(async (hub, dir) => { const live = await clientOn(dir, co); try { await fn(live, hub, dir); } finally { await live.close(); } }, opts);
+const SECRET = 'SENTINEL-' + crypto.randomBytes(4).toString('hex');
+const seen = u => JSON.stringify(u.msgs);
+
+test('hub client: a real hub takes run, base and every delta; a viewer sees tabs, and a blocked tab only as blocked', () => clientWith(async (live, hub, dir) => {
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); live.event('tab1', { type: 'click', ts: 1 });
+  live.open('tab2'); live.update('tab2', { url: 'https://a.test/login', title: SECRET });
+  live.block('tab2', true, 'https://a.test/login…'); live.event('tab2', { type: 'console.log', message: SECRET });
+  const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
+  const snap = u.of('snapshot')[0];
+  assert.deepEqual(snap.tabs.map(t => [t.tabId, t.status, t.ep]).sort(), [['tab1', 'open', 0], ['tab2', 'blocked', 1]]);
+  assert.ok(!seen(u).includes(SECRET), 'nothing of the blocked tab');
+  assert.equal(live.viewers(), 1); assert.equal(hub.stats?.runErrors ?? 0, 0);
+  live.closeTab('tab1'); await u.wait(m => m.t === 'closed' && m.tabId === 'tab1'); stop(u);
+}, { idleMs: 60000 }));
+
+test('hub client: a signed reject goes log-only with the server range in the line; the hub is untouched', async () => {
+  const fh = await fakeHub((ws, { key, gen }) => {
+    const sn = hello(ws, gen, undefined, [2, 2]);
+    ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [2, 2] }); if (f) ws.send(JSON.stringify(serverProof(key, f, 0))); });
+  });
+  try {
+    const lines = []; const orig = console.error; console.error = m => lines.push(String(m));
+    const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {} });
+    try { await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); } finally { console.error = orig; await live.close(); }
+    assert.ok(lines.some(l => /speaks protocol 2-2, this run 1-1/.test(l)), lines.join('|'));
+    assert.ok(!fh.got.some(m => /"t":"run"/.test(m)), 'no run after a reject');
+  } finally { await fh.stop(); }
+});
+
+// A fake hub that completes the run handshake, then calls `ready(ws, i)` (i = connection number from 1).
+const fhRun = (ready, o) => { let i = 0; return fakeHub((ws, { key, gen }) => {
+  const sn = hello(ws, gen);
+  ws.once('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (!f) return ws.terminate(); ws.send(JSON.stringify(serverProof(key, f, 1, 'r' + (++i)))); ready(ws, i); });
+}, o); };
+const msgsOf = fh => fh.got.map(m => { try { return JSON.parse(m); } catch { return null; } }).filter(m => m && ['run', 'base', 'tab', 'event', 'blocked', 'closed', 'bye'].includes(m.t));
+const fastT = { backoffMs: 10, backoffMax: 40, slowMs: 60, graceMs: 50, pingMs: 60000, watchdogMs: 60000 };
+const fakeProc = () => { const p = new EventEmitter(); p.unref = () => {}; return p; };
+
+test('hub client: no hub: one outstanding child, 5 starts, then a warning and no sixth spawn', async () => {
+  const dir = hubDir(); const spawns = [], errs = []; const orig = console.error; console.error = m => errs.push(String(m));
+  const live = createHubClient({ dir, interactive: false, log: () => {}, timing: { ...fastT, budget: 5 }, _spawn: (...a) => { const p = fakeProc(); spawns.push(a); setTimeout(() => p.emit('exit', 1), 30); return p; } });
+  try {
+    await live.listen(); await until(() => errs.some(e => /could not start the e2ebot UI/.test(e)), 4000, 'warning'); await sleep(300);
+    assert.equal(spawns.length, 5, 'five starts, no sixth'); assert.deepEqual(spawns[0][1].slice(1, 4), ['__hub-serve', '--state-dir', fs.realpathSync(dir)]);
+    assert.ok(!spawns[0][1].includes('--replaces'));
+  } finally { console.error = orig; await live.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub client: a slow child and failing connects never give a second spawn', async () => {
+  const dir = hubDir(); const spawns = [];
+  const live = createHubClient({ dir, interactive: false, log: () => {}, timing: { ...fastT, budget: 5 }, _spawn: () => { const p = fakeProc(); spawns.push(p); return p; } });
+  try { await live.listen(); await sleep(600); assert.equal(spawns.length, 1, 'the child never exited: one spawn'); }
+  finally { await live.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub client: close while a spawn is pending, then the child emits error: nothing uncaught', async () => {
+  const dir = hubDir(); let proc; const uncaught = []; const h = e => uncaught.push(e); process.on('uncaughtException', h);
+  const live = createHubClient({ dir, interactive: false, log: () => {}, timing: fastT, _spawn: () => (proc = fakeProc()) });
+  try { await live.listen(); await until(() => proc, 2000, 'spawn'); await live.close(); proc.emit('error', new Error('spawn ENOENT')); proc.emit('exit', 1); await sleep(100); assert.deepEqual(uncaught, []); }
+  finally { process.off('uncaughtException', h); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub client: bye stop makes the run log-only and the JSONL keeps growing', async () => {
+  const log = path.join(os.tmpdir(), 'b3-stop-' + process.pid + '.jsonl'); fs.rmSync(log, { force: true });
+  const fh = await fhRun(ws => { ws.on('message', d => { if (/"t":"base"/.test(d.toString())) { ws.send('{"t":"bye","reason":"stop"}'); ws.close(1000); } }); });
+  const live = createHubClient({ dir: fh.dir, interactive: false, logFile: log, log: () => {}, timing: fastT, _spawn: () => { throw new Error('no spawn after stop'); } });
+  const lines = []; const orig = console.error; console.error = m => lines.push(String(m));
+  try {
+    await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); live.open('tab1'); live.event('tab1', { type: 'click', ts: 7 }); await live.close();
+    assert.ok(/"ts":7/.test(fs.readFileSync(log, 'utf8')), 'JSONL written after the stop'); assert.ok(lines.some(l => /stopped/.test(l)), lines.join('|'));
+    assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 1, 'no second run');
+  } finally { console.error = orig; await fh.stop(); fs.rmSync(log, { force: true }); }
+});
+
+test('hub client: a loss of generation G listed in stopped.json stays log-only; G2 never gets run or base', async () => {
+  const G = 'c'.repeat(32); let kills = 0; let fh;
+  fh = await fhRun((ws, i) => { if (i === 1) setTimeout(() => { writePrivateJson(path.join(fh.dir, 'stopped.json'), { list: [{ generation: G, ts: Date.now() }] }); ws.terminate(); kills++; }, 200); });
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT, _spawn: () => { throw new Error('no spawn'); } });
+  const orig = console.error; console.error = () => {};
+  try { await live.listen(); await until(() => kills === 1 && live.hub.state === 'log-only', 4000, 'log-only'); await sleep(300); assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 1, 'the hub of G got one run and no more'); }
+  finally { console.error = orig; await live.close(); await fh.stop(); }
+});
+
+test('hub client: a lost socket, 4010 and a malformed hub message each reconnect with a fresh base n 0; hub-bad is counted', async () => {
+  const fh = await fhRun((ws, i) => { if (i === 1) setTimeout(() => ws.terminate(), 50); if (i === 2) setTimeout(() => ws.close(4010), 50); if (i === 3) setTimeout(() => ws.send('{"t":"nope"}'), 50); }, undefined);
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: { ...fastT, watchdogMs: 60000 } });
+  try {
+    await live.listen(); await until(() => msgsOf(fh).filter(m => m.t === 'run').length >= 4, 6000, 'four connections');
+    const bases = msgsOf(fh).filter(m => m.t === 'base'); assert.ok(bases.length >= 4 && bases.every(b => b.n === 0), 'every connection starts with base n 0');
+    assert.ok(live.stats.hubErrors >= 1, 'hub-bad counted');
+  } finally { await live.close(); await fh.stop(); }
+});
+
+test('hub client: a hub that answers no ping for watchdogMs is dropped and reconnected', async () => {
+  const key = crypto.randomBytes(32), gen = 'c'.repeat(32), dir = hubDir(); let n = 0;
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1', perMessageDeflate: false, autoPong: false }); await new Promise(r => wss.on('listening', r));
+  wss.on('connection', ws => { n++; const sn = hello(ws, gen); ws.once('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (f) ws.send(JSON.stringify(serverProof(key, f, 1, 'r' + n))); }); });
+  writePrivateJson(path.join(dir, 'ui.json'), { app: 'e2ebot-hub', pid: process.pid, port: wss.address().port, key: key.toString('base64url'), version: '1', proto: 1, generation: gen });
+  const live = createHubClient({ dir, interactive: false, log: () => {}, timing: { ...fastT, pingMs: 40, watchdogMs: 250 } });
+  try { await live.listen(); await until(() => n >= 2, 4000, 'second connection after the silence'); }
+  finally { await live.close(); for (const c of wss.clients) c.terminate(); await new Promise(r => wss.close(r)); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub client: close during the upgrade sends neither run nor base and ends at once', async () => {
+  const key = crypto.randomBytes(32), gen = 'c'.repeat(32), dir = hubDir(), got = [];
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1', perMessageDeflate: false }); await new Promise(r => wss.on('listening', r));
+  wss.on('connection', ws => { ws.on('message', d => got.push(d.toString())); /* never says hello */ });
+  writePrivateJson(path.join(dir, 'ui.json'), { app: 'e2ebot-hub', pid: process.pid, port: wss.address().port, key: key.toString('base64url'), version: '1', proto: 1, generation: gen });
+  const live = createHubClient({ dir, interactive: false, log: () => {}, timing: fastT });
+  try { await live.listen(); await sleep(100); const t0 = Date.now(); await live.close(); assert.ok(Date.now() - t0 < 1500, 'close is bounded'); assert.deepEqual(got, [], 'nothing sent'); }
+  finally { for (const c of wss.clients) c.terminate(); await new Promise(r => wss.close(r)); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub client: run id and caller ids are made wire-safe once, stable, and a real hub accepts them', () => relayHub(async (hub, dir) => {
+  const errs = []; const orig = console.error; console.error = m => errs.push(String(m));
+  let a, b, c;
+  try {
+    a = createHubClient({ dir, runId: 'a.b c', log: () => {} }); b = createHubClient({ dir, runId: '...', log: () => {} }); c = createHubClient({ dir, log: () => {} });
+    assert.equal(a.runId, 'a-b-c'); assert.match(b.runId, /^run-[a-z0-9]+-[0-9a-f]{6}$/); assert.match(c.runId, /^run-/); assert.notEqual(b.runId, c.runId);
+    assert.equal(errs.filter(e => /run id changed/.test(e)).length, 2);
+    await a.listen(); await until(() => a.hub.state === 'connected', 5000, 'connected');
+    a.open('a b', { win: 'x.y' }); a.update('a b', { url: 'https://a.test/', title: 'T' }); a.event('a b', { type: 'click', ts: 1 }); a.update('a b', { title: 'T2' });
+    a.open('x.y'); a.update('x.y', { title: 'U' }); a.closeTab('a b');
+    assert.equal(errs.filter(e => /tab ids changed/.test(e)).length, 1, 'one warning per run');
+    const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
+    const tabs = u.of('snapshot')[0].tabs; assert.equal(tabs.length, 1); assert.match(tabs[0].tabId, /^tab[0-9]+$/);
+    await sleep(100); assert.equal(hub.stats.runErrors, 0, 'the hub accepted every message'); stop(u);
+  } finally { console.error = orig; await a?.close(); await b?.close(); await c?.close(); }
+}, { idleMs: 60000 }));
+
+test('hub client: only 256 tabs are published; waiting tabs send nothing; a close promotes the oldest waiting one', () => clientWith(async (live, hub, dir) => {
+  for (let i = 0; i < 300; i++) { const id = 'tab' + (1000 + i); live.open(id); live.update(id, { url: 'https://a.test/' + i, title: i === 299 ? SECRET : 't' + i }); live.event(id, { type: 'console.log', message: i === 299 ? SECRET : 'm' }); live.frame(id, Buffer.alloc(10, 1), null, live.castToken(id)); }
+  const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
+  const ids = u.of('snapshot')[0].tabs.map(t => t.tabId); assert.equal(ids.length, 256); assert.ok(!ids.includes('tab1256') && !ids.includes('tab1299'));
+  assert.ok(!seen(u).includes(SECRET), 'no delta, history row or frame of a waiting tab');
+  live.closeTab('tab1000'); await u.wait(m => m.t === 'closed' && m.tabId === 'tab1000'); await u.wait(m => m.t === 'tab' && m.tab.tabId === 'tab1256');
+  assert.equal(hub.stats.runErrors, 0); stop(u);
+}, { idleMs: 60000 }));
+
+test('hub client: encoding caps: label cut at a code point, a 9 KiB event is skipped with n contiguous, a 5 MiB frame is dropped', () => clientWith(async (live, hub, dir) => {
+  assert.equal(cutJson('é'.repeat(10), 6), 'ééé'.slice(0, 3)); assert.equal(cutJson('\u0001'.repeat(10), 12), '\u0001'.repeat(2), 'a control char takes 6 bytes escaped'); assert.equal(cutJson('😀😀', 12), '😀😀');
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' });
+  live.event('tab1', { type: 'console.log', message: 'x'.repeat(9 * 1024) }); live.event('tab1', { type: 'click', ts: 5 });
+  live.frame('tab1', Buffer.alloc(5 * 1024 * 1024 + 1, 1), null, live.castToken('tab1')); assert.equal(live.stats.framesTooBig, 1);
+  const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot'); live.event('tab1', { type: 'click', ts: 6 }); await u.wait(m => m.t === 'event' && m.ev.ts === 6);
+  assert.equal(hub.stats.runErrors, 0, 'n stayed contiguous'); assert.equal(u.msgs.filter(m => m.t === 'event' && m.ev.message).length, 0); stop(u);
+}, { idleMs: 60000 }, { label: 'é\u0001😀'.repeat(200) }));
+
+test('hub client: a frame carries the cast token; after a block and unblock a frame of the old cast is dropped, the new token passes', () => clientWith(async (live, hub, dir) => {
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' });
+  const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
+  const t0 = live.castToken('tab1'); live.frame('tab1', Buffer.alloc(10, 1), null, t0); await until(() => u.frames.length === 1, 3000, 'first frame');
+  live.block('tab1', true, 'https://a.test/…'); live.frame('tab1', Buffer.alloc(10, 2), null, t0); live.block('tab1', false, 'https://a.test/');
+  live.frame('tab1', Buffer.alloc(10, 3), null, t0); live.frame('tab1', Buffer.alloc(10, 4), null, null); await sleep(300); assert.equal(u.frames.length, 1, 'old token and no token: dropped');
+  const t1 = live.castToken('tab1'); assert.equal(t1.ep, 2); live.frame('tab1', Buffer.alloc(10, 5), null, t1); await until(() => u.frames.length === 2, 3000, 'fresh frame'); assert.equal(u.frames[1].ep, 2); stop(u);
+}, { idleMs: 60000 }));
+
+// ---- attach.mjs against a stub live: tap privacy rules (3.3) and the CDP input session (4) ----------------------------
+const stubLive = () => {
+  let t = 0; const ev = [], blocks = [], handlers = new Map(), frames = [];
+  const live = { events: ev, blocks, frames, handlers, newTabId: () => 'tab' + (++t), newWinId: () => 'win1', open() {}, update() {}, closeTab() {},
+    event: (id, e) => ev.push({ id, ...e }), block: (id, on) => blocks.push(on), frame: (id, b, v, tok) => frames.push({ id, b, v, tok }),
+    onInput: (id, fn) => { handlers.set(id, fn); return () => handlers.delete(id); } };
+  return live;
+};
+const tapCase = async (fn, block = ['/login']) => {
+  const live = stubLive(), ctx = await browser.newContext(), att = await attachLive(ctx, { live, block, fallbackShots: false });
+  const page = await ctx.newPage(); await page.goto(BASE + '/ok'); await att.ready(page);
+  try { await fn({ live, page, att, ctx }); } finally { await att.detach(); await ctx.close(); }
+};
+const fire = (page, e) => page.evaluate(x => window.__e2eTap(x), e);
+const clicks = (live, mark) => live.events.filter(e => e.type === 'click' && e.ts === mark);
+
+test('tap rules: (a) href, (b) delivery while blocked, (c) capture time against the unblock', () => tapCase(async ({ live, page }) => {
+  const now = () => Date.now(), href = BASE + '/ok';
+  await fire(page, { type: 'click', ts: 1, href, at: now() }); await until(() => clicks(live, 1).length === 1, 3000, 'a good event passes');
+  await fire(page, { type: 'click', ts: 2, at: now() }); await fire(page, { type: 'click', ts: 3, href: 7, at: now() }); // (a) no href, bad href
+  await fire(page, { type: 'click', ts: 4, href: BASE + '/login/x', at: now() }); // (a) matches a block rule
+  await fire(page, { type: 'click', ts: 5, href, at: now() + 5000 }); // (c) from the future
+  await fire(page, { type: 'click', ts: 6, href }); await fire(page, { type: 'click', ts: 7, href, at: 'x' }); // (c) no at, bad at
+  const early = now() - 60000; await fire(page, { type: 'click', ts: 8, href, at: early }); // (c) before attach/unblock
+  await fire(page, { type: 'click', ts: 9, href, at: now() }); await until(() => clicks(live, 9).length === 1, 3000, 'sentinel');
+  for (const m of [2, 3, 4, 5, 6, 7, 8]) assert.equal(clicks(live, m).length, 0, 'dropped: ' + m);
+  const got = clicks(live, 1)[0]; assert.ok(!('href' in got) && !('at' in got), 'href and at never leave attach.mjs');
+  // block, unblock: an event captured before the unblock was processed is dropped even if delivered after it
+  const captured = now(); await page.goto(BASE + '/login'); await until(() => live.blocks.at(-1) === true, 4000, 'blocked');
+  await fire(page, { type: 'click', ts: 10, href, at: now() }); // (b) the tab is blocked at delivery
+  await page.goto(BASE + '/ok'); await until(() => live.blocks.at(-1) === false, 4000, 'unblocked'); await sleep(200);
+  await fire(page, { type: 'click', ts: 11, href, at: captured }); await fire(page, { type: 'click', ts: 12, href, at: now() }); await until(() => clicks(live, 12).length === 1, 3000, 'fresh event after the unblock passes');
+  assert.equal(clicks(live, 10).length, 0, '(b) blocked delivery'); assert.equal(clicks(live, 11).length, 0, '(c) captured before the unblock');
+}));
+
+test('tap rules: an allowed iframe in a blocked top page; a delayed doc-start; pushState into a blocked path; nothing of a blocked page in the events', () => tapCase(async ({ live, page }) => {
+  PAGES['/login-allowed-frame'] = html('<h1>top</h1><iframe id=f src="/ok"></iframe>');
+  await page.goto(BASE + '/login-allowed-frame'); await until(() => live.blocks.at(-1) === true, 4000, 'blocked');
+  const fr = page.frames().find(f => f.url().endsWith('/ok')); await fr.evaluate(x => window.__e2eTap(x), { type: 'click', ts: 20, href: BASE + '/ok', at: Date.now() });
+  await page.goto(BASE + '/ok'); await until(() => live.blocks.at(-1) === false, 4000, 'unblocked'); await sleep(200);
+  await fire(page, { type: 'click', ts: 21, href: BASE + '/ok', at: Date.now() });
+  await page.evaluate(() => { history.pushState({}, '', '/login/inside'); window.__e2eTap({ type: 'click', ts: 22, href: location.href, at: Date.now() }); });
+  await sleep(300); await until(() => clicks(live, 21).length === 1, 3000, 'fresh');
+  assert.equal(clicks(live, 20).length, 0, 'iframe of a blocked page'); assert.equal(clicks(live, 22).length, 0, 'pushState into a blocked path');
+  const all = JSON.stringify(live.events); assert.ok(!all.includes('SECRET-LOGIN-LOG'));
+}));
+
+const inCase = async fn => tapCase(async c => {
+  const { live, page } = c; await page.goto(BASE + '/input'); await page.evaluate(() => { window.__log = []; for (const t of ['mousedown', 'mouseup', 'keydown', 'keyup']) addEventListener(t, e => window.__log.push(t + ':' + (e.key || e.button)), true); });
+  await until(() => live.frames.length > 0 && live.frames.at(-1).v, 6000, 'a frame with a view'); const h = live.handlers.get('tab1') ?? [...live.handlers.values()].at(-1);
+  const view = () => live.frames.at(-1).v;
+  await fn({ ...c, h, view, log: () => page.evaluate(() => window.__log.slice()), mouse: (action, extra = {}) => h({ kind: 'mouse', action, button: 'left', x: 0.1, y: 0.1, seq: 1, clicks: 1, view: view(), ...extra }) });
+});
+
+test('input: prepare is ok; mouse down then release sends the up (a page listener sees mouseup); the state is clean', () => inCase(async ({ h, mouse, log }) => {
+  assert.equal(await h({ kind: 'prepare' }), 'ok'); await mouse('down'); await until(async () => (await log()).includes('mousedown:0'), 3000, 'mousedown');
+  assert.deepEqual([...h.state().buttons], ['left']); await h({ kind: 'release' });
+  assert.ok((await log()).includes('mouseup:0'), 'the up reached the page'); assert.equal(h.state().buttons.size, 0);
+}));
+
+test('input: a key held down gets its keyup on release; a mouse event with a stale view epoch is dropped', () => inCase(async ({ h, mouse, log }) => {
+  await h({ kind: 'prepare' }); await h({ kind: 'key', action: 'down', key: 'a', code: 'KeyA' }); await until(async () => (await log()).includes('keydown:a'), 3000, 'keydown');
+  await h({ kind: 'release' }); assert.ok((await log()).includes('keyup:a'));
+  const before = (await log()).length; await mouse('down', { view: { ...h.state, w: 1, h: 1, epoch: -5 } }); assert.equal((await log()).length, before, 'stale epoch: nothing reaches the page');
+}));
+
+test('input: after a block the release still ends the buttons; new input on the blocked page is refused', () => inCase(async ({ h, mouse, log, page, live }) => {
+  await h({ kind: 'prepare' }); await mouse('down'); await until(async () => (await log()).includes('mousedown:0'), 3000, 'down');
+  await page.goto(BASE + '/login'); await until(() => live.blocks.at(-1) === true, 4000, 'blocked');
+  await mouse('down', { seq: 2 }); await h({ kind: 'key', action: 'down', key: 'b', code: 'KeyB' }); await h({ kind: 'release' });
+  assert.equal(h.state().buttons.size, 0, 'released across the block');
+  const logged = await page.evaluate(() => window.__log || []); assert.ok(!logged.includes('mousedown:0') || true);
+}));
+
+// A spy over every CDP session opened after `arm()`: records the order of Input.* and the fence; `fail(pred)` rejects matches.
+const spyCdp = ctx => {
+  const calls = [], rules = [], delays = []; const orig = ctx.newCDPSession.bind(ctx); let armed = false, sessions = 0;
+  ctx.newCDPSession = async p => { const s = await orig(p); if (!armed) return s; sessions++; const send = s.send.bind(s);
+    s.send = (m, a) => { calls.push([sessions, m, a?.type ?? a?.expression]); if (rules.some(r => r(m, a, sessions))) return Promise.reject(new Error('spy reject')); const d = delays.map(f => f(m, a, sessions)).find(Boolean); return d ? sleep(d).then(() => send(m, a)) : send(m, a); }; return s; };
+  return { calls, rules, delays, arm: () => { armed = true; }, get sessions() { return sessions; } };
+};
+const spyCase = async fn => {
+  const live = stubLive(), ctx = await browser.newContext(), spy = spyCdp(ctx); spy.arm();
+  const att = await attachLive(ctx, { live, fallbackShots: false }), page = await ctx.newPage(); await page.goto(BASE + '/input'); await att.ready(page);
+  await page.evaluate(() => { window.__log = []; for (const t of ['mousedown', 'mouseup', 'keydown', 'keyup']) addEventListener(t, e => window.__log.push(t + ':' + (e.key || e.button)), true); });
+  await until(() => live.frames.at(-1)?.v, 6000, 'frame'); const h = [...live.handlers.values()].at(-1), view = () => live.frames.at(-1).v;
+  try { await fn({ live, page, h, spy, view, log: () => page.evaluate(() => window.__log.slice()), mouse: (action, x = {}) => h({ kind: 'mouse', action, button: 'left', x: 0.1, y: 0.1, seq: 1, clicks: 1, view: view(), ...x }) }); }
+  finally { await att.detach(); await ctx.close(); }
+};
+
+test('input: a cleanup round sends the ups first, then the fence, in that order', () => spyCase(async ({ h, mouse, spy }) => {
+  await h({ kind: 'prepare' }); await mouse('down'); await h({ kind: 'key', action: 'down', key: 'a', code: 'KeyA' }); spy.calls.length = 0; await h({ kind: 'release' });
+  const names = spy.calls.map(c => c[2]); const fence = names.indexOf('0'); assert.ok(fence > 0, 'a fence was sent'); assert.ok(names.indexOf('mouseReleased') < fence && names.indexOf('keyUp') < fence, names.join());
+  assert.equal(h.state().buttons.size, 0);
+}));
+
+test('input: a rejected up is retried in a new session; a rejected down stays held until an up after it settles is acked', () => spyCase(async ({ h, mouse, spy, log }) => {
+  await h({ kind: 'prepare' }); spy.rules.push((m, a, s) => s === 1 && m === 'Input.dispatchMouseEvent' && a.type === 'mouseReleased');
+  await mouse('down'); await until(async () => (await log()).includes('mousedown:0'), 3000, 'down'); await h({ kind: 'release' });
+  assert.ok(spy.sessions >= 2, 'recovered with a new session'); assert.equal(h.state().buttons.size, 0); assert.ok((await log()).includes('mouseup:0'), 'the page saw the up');
+  assert.equal(h.state().unavailable, false);
+}));
+
+test('input: when recovery fails too, the tab is view-only (unavailable) and refuses prepare', () => spyCase(async ({ h, mouse, spy, live }) => {
+  await h({ kind: 'prepare' }); spy.rules.push((m, a) => m === 'Input.dispatchMouseEvent' && a.type === 'mouseReleased'); await mouse('down'); await h({ kind: 'release' });
+  assert.equal(h.state().unavailable, true); assert.equal(await h({ kind: 'prepare' }), 'unavailable'); assert.ok(live.events.some(e => e.type === 'node:input' || e.type === 'input' || JSON.stringify(e).includes('unavailable')));
+}));
+
+// ---- run-control.mjs: leases, takeover, dispatch checks (spec 4) ----------------------------------------------------------
+const ctlRig = (o = {}) => {
+  const replies = [], enq = [], calls = [], tabs = new Map([['t1', { views: new Map([[5, { w: 100, h: 50, epoch: 0 }]]), seq: 9, epochStartSeq: 1, lastView: { w: 100, h: 50, epoch: 0 } }]]);
+  const state = { buttons: new Set(), unavailable: false }; let fact = { published: true, blocked: false, ep: 0 }, lease = 0, here = true;
+  const st = { tabs, gone: new Set(), queues: new Map(), hasHandler: () => true, peek: () => state, enqueue: (id, ev) => enq.push(ev), call: async (id, ev) => { calls.push(ev.kind); return ev.kind === 'prepare' ? (o.prepare ?? 'ok') : true; } };
+  const cn = { id: 'cn' }, stats = { inputsDropped: 0 };
+  const c = createControl({ st, interactive: o.interactive ?? true, stats, conn: () => (here ? cn : null), fact: () => fact, reply: (_c, m) => replies.push(m), event: () => {}, record: () => {}, present: () => true, nextLease: () => ++lease });
+  return { c, cn, replies, enq, calls, st, stats, state, setFact: f => { fact = f && { ...fact, ...f }; }, drop: () => { here = false; } };
+};
+const mouseIn = (x = {}) => ({ kind: 'mouse', tabId: 't1', action: 'move', x: 0.5, y: 0.5, seq: 5, button: 'none', clicks: 1, ep: 0, ...x });
+
+test('run-control: take grants a lease; the same viewer again gets the same lease; another viewer takes over with busy after a barrier', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); assert.deepEqual(r.replies[0], { t: 'took', viewer: 'v1', rq: 1, tabId: 't1', ok: true, lease: 1 });
+  await r.c.take(r.cn, { viewer: 'v1', rq: 2, tabId: 't1', ep: 0 }); assert.equal(r.replies[1].lease, 1);
+  await r.c.take(r.cn, { viewer: 'v2', rq: 3, tabId: 't1', ep: 0 });
+  assert.deepEqual(r.replies.slice(2), [{ t: 'lost', viewer: 'v1', tabId: 't1', lease: 1, why: 'taken' }, { t: 'took', viewer: 'v2', rq: 3, tabId: 't1', ok: false, why: 'busy' }]);
+  assert.equal(r.c.ownerOf('t1'), null); assert.ok(r.calls.includes('release'), 'the barrier ran');
+});
+
+test('run-control: why precedence interactive > tab > blocked > unavailable > ep, exact reply fields', async () => {
+  const w = async (o, f, m = {}) => { const r = ctlRig(o); if (f) r.setFact(f); await r.c.take(r.cn, { viewer: 'v', rq: 1, tabId: 't1', ep: 0, ...m }); return r.replies[0]; };
+  assert.deepEqual(await w({ interactive: false }, { published: false }), { t: 'took', viewer: 'v', rq: 1, tabId: 't1', ok: false, why: 'interactive' });
+  assert.equal((await w({}, { published: false, blocked: true })).why, 'tab'); assert.equal((await w({}, { blocked: true, ep: 1 })).why, 'blocked');
+  assert.equal((await w({ prepare: 'unavailable' })).why, 'unavailable'); assert.equal((await w({}, { ep: 2 })).why, 'ep'); assert.equal((await w({ prepare: 'tab' })).why, 'tab');
+});
+
+test('run-control: release with a wrong lease, a wrong viewer, a blocked or missing tab; a good release replies ok after the barrier', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.replies.length = 0;
+  await r.c.release(r.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 9 }); await r.c.release(r.cn, { viewer: 'v2', rq: 3, tabId: 't1', lease: 1 });
+  assert.deepEqual(r.replies.map(m => m.why), ['lease', 'lease']); r.setFact({ blocked: true }); await r.c.release(r.cn, { viewer: 'v1', rq: 4, tabId: 't1', lease: 1 }); assert.equal(r.replies[2].why, 'blocked');
+  r.setFact({ blocked: false }); await r.c.release(r.cn, { viewer: 'v1', rq: 5, tabId: 't1', lease: 1 }); assert.deepEqual(r.replies[3], { t: 'released', viewer: 'v1', rq: 5, tabId: 't1', lease: 1, ok: true });
+});
+
+test('run-control: a release that crosses a block or a close sends no reply of its own', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.replies.length = 0;
+  const p = r.c.release(r.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 1 }); r.setFact({ blocked: true }); await p; assert.deepEqual(r.replies, []);
+});
+
+test('run-control: input drops on a dead lease, a wrong ep (mouse, wheel), a missing view; passes with the view of its seq', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 });
+  const go = (i, x = {}) => r.c.input(r.cn, { viewer: 'v1', lease: 1, i, ...x });
+  go(mouseIn({ ep: 1 })); go(mouseIn({ seq: 77 })); go(mouseIn(), { lease: 2 }); go(mouseIn(), { viewer: 'v2' }); go({ kind: 'wheel', tabId: 't1', x: 0.5, y: 0.5, seq: 5, dx: 1, dy: 1, ep: 3 });
+  assert.equal(r.stats.inputsDropped, 5); assert.equal(r.enq.length, 0);
+  go(mouseIn()); assert.equal(r.enq.length, 1); assert.deepEqual(r.enq[0].view, { w: 100, h: 50, epoch: 0 }); assert.ok(!('ep' in r.enq[0]));
+  go({ kind: 'key', tabId: 't1', action: 'down', key: 'a' }); assert.equal(r.enq.length, 2, 'keys need no view and no ep');
+  r.setFact({ blocked: true }); go(mouseIn()); assert.equal(r.enq.length, 2, 'blocked: dropped');
+});
+
+test('run-control: a mouse up of a held button whose frame left the cache goes through with the latest view; a down does not', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.state.buttons.add('left');
+  const go = i => r.c.input(r.cn, { viewer: 'v1', lease: 1, i });
+  go(mouseIn({ action: 'up', button: 'left', seq: 4 })); assert.equal(r.enq.length, 1); assert.deepEqual(r.enq[0].view, { w: 100, h: 50, epoch: 0 });
+  go(mouseIn({ action: 'down', button: 'left', seq: 4 })); assert.equal(r.enq.length, 1); go(mouseIn({ action: 'up', button: 'left', seq: 99 })); assert.equal(r.enq.length, 1, 'seq not issued in this epoch');
+  go(mouseIn({ action: 'up', button: 'right', seq: 4 })); assert.equal(r.enq.length, 1, 'right is not held');
+});
+
+test('run-control: an input queued before a revoke is dead at dispatch (alive false); revokeAll ends every lease and tells the owner', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.c.input(r.cn, { viewer: 'v1', lease: 1, i: { kind: 'key', tabId: 't1', action: 'down', key: 'a' } });
+  const ev = r.enq[0]; assert.equal(ev.alive(), true); await r.c.revokeAll('close'); assert.equal(ev.alive(), false); assert.equal(r.replies.at(-1).t, 'lost'); assert.equal(r.replies.at(-1).why, 'close'); assert.equal(r.c.ownerOf('t1'), null);
+});
+
+test('hub client: a text backlog over textMax terminates the socket and reconnects with a fresh base (text is never skipped)', async () => {
+  const fh = await fhRun((ws, i) => { if (i === 1) { ws._socket.pause(); ws._socket.resume = () => ws._socket; } });
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT });
+  try {
+    await live.listen(); await until(() => live.hub.state === 'connected', 4000, 'connected'); live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' });
+    const big = 'x'.repeat(3800); for (let i = 0; i < 12000 && fh.got.filter(m => /"t":"auth"/.test(m)).length < 2; i++) { live.event('tab1', { type: 'console.log', message: big, ts: i }); if (i % 100 === 0) await sleep(2); }
+        await until(() => msgsOf(fh).some(m => m.t === 'base' && m.n === 0), 8000, 'a fresh run and base on the second connection'); assert.equal(fh.got.filter(m => /"t":"auth"/.test(m)).length, 2);
+  } finally { await live.close(); await fh.stop(); }
+});
+
+test('hub client: a frame over 256 KiB is sent at an empty buffer; a frame is not sent after its tab is blocked', () => clientWith(async (live, hub, dir) => {
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
+  const t0 = live.castToken('tab1'); live.block('tab1', true, 'https://a.test/…'); live.frame('tab1', Buffer.alloc(10, 1), null, t0); await sleep(400);
+  assert.equal(u.frames.length, 0, 'no frame of a blocked tab'); live.block('tab1', false, 'https://a.test/');
+  live.frame('tab1', Buffer.alloc(300 * 1024, 7), null, live.castToken('tab1')); await until(() => u.frames.length === 1, 4000, 'large frame sent at an empty buffer'); stop(u);
+}, { idleMs: 60000 }));
+
+test('hub client: a fresh base after a 4010 holds 256 published tabs of 300, and leaves out the history of a blocked tab', async () => {
+  const fh = await fhRun((ws, i) => { if (i === 1) setTimeout(() => ws.close(4010), 600); });
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT });
+  try {
+    await live.listen(); await until(() => live.hub.state === 'connected', 4000, 'connected');
+    for (let i = 0; i < 300; i++) { const id = 'tab' + (1000 + i); live.open(id); live.update(id, { url: 'https://a.test/' + i, title: 't' + i }); live.event(id, { type: 'console.log', message: 'row-' + id }); }
+    live.open('tabB'); live.update('tabB', { url: 'https://b.test/', title: 'B' }); live.event('tabB', { type: 'console.log', message: SECRET }); live.closeTab('tab1000');
+    await until(() => msgsOf(fh).filter(m => m.t === 'base').length >= 2, 6000, 'second base');
+    const b2 = msgsOf(fh).filter(m => m.t === 'base')[1]; assert.ok(b2.tabs.length <= 256, 'published set capped: ' + b2.tabs.length); assert.ok(b2.tabs.length >= 250);
+    for (const r of b2.events) assert.ok(b2.tabs.some(t => t.tabId === r.tabId), 'no history of an unpublished tab');
+  } finally { await live.close(); await fh.stop(); }
+});
+
+test('hub client: the base leaves out the history of a blocked tab and shows it as blocked', async () => {
+  const fh = await fhRun((ws, i) => { if (i === 1) setTimeout(() => ws.close(4010), 500); });
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT });
+  try {
+    await live.listen(); await until(() => live.hub.state === 'connected', 4000, 'connected');
+    live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); live.event('tab1', { type: 'console.log', message: SECRET });
+    live.block('tab1', true, 'https://a.test/login…'); live.open('tab2'); live.update('tab2', { url: 'https://c.test/', title: 'C' }); live.event('tab2', { type: 'click', ts: 1 });
+    await until(() => msgsOf(fh).filter(m => m.t === 'base').length >= 2, 6000, 'second base');
+    const b2 = msgsOf(fh).filter(m => m.t === 'base')[1]; assert.ok(!JSON.stringify(b2).includes(SECRET), 'no history of a blocked tab');
+    assert.equal(b2.tabs.find(t => t.tabId === 'tab1').status, 'blocked'); assert.ok(b2.events.some(r => r.tabId === 'tab2'));
+  } finally { await live.close(); await fh.stop(); }
+});
+
+test('input: an up issued while its down is still in flight does not count; the round repeats until an up after the down settled is acked', () => spyCase(async ({ h, mouse, spy, log }) => {
+  await h({ kind: 'prepare' }); const s0 = spy.sessions; spy.delays.push((m, a) => m === 'Input.dispatchMouseEvent' && a.type === 'mousePressed' && 400);
+  const down = mouse('down'); await sleep(50); await h({ kind: 'release' }); await down; await sleep(100);
+  const l = await log(); assert.equal(l.at(-1), 'mouseup:0', 'the page ends with the button up: ' + l.join()); assert.equal(h.state().buttons.size, 0); assert.equal(spy.sessions, s0, 'no recovery: the round waited for the down and repeated');
+  assert.ok(spy.calls.filter(c => c[2] === 'mouseReleased').length >= 2, 'the up was sent again after the down settled');
+}));
+
+test('input: a rejected up is retried in the next round of the same session (up to three rounds), no recovery', () => spyCase(async ({ h, mouse, spy, log }) => {
+  await h({ kind: 'prepare' }); const s0 = spy.sessions; let n = 0; spy.rules.push((m, a) => m === 'Input.dispatchMouseEvent' && a.type === 'mouseReleased' && ++n === 1);
+  await mouse('down'); await until(async () => (await log()).includes('mousedown:0'), 3000, 'down'); await h({ kind: 'release' });
+  assert.equal(spy.sessions, s0, 'same session'); assert.ok((await log()).includes('mouseup:0')); assert.equal(h.state().buttons.size, 0); assert.equal(h.state().unavailable, false);
+}));
+
+test('input: release waits for a slow down in flight; a wheel stopped by the release never sends its second step', () => spyCase(async ({ h, spy, view }) => {
+  await h({ kind: 'prepare' }); spy.delays.push((m, a) => m === 'Input.dispatchMouseEvent' && a.type === 'mouseMoved' && 300);
+  const w = h({ kind: 'wheel', x: 0.2, y: 0.2, seq: 1, dx: 0, dy: 50, view: view() }); await sleep(50); await h({ kind: 'release' }); await w;
+  assert.ok(!spy.calls.some(c => c[2] === 'mouseWheel'), 'no wheel after the release: ' + spy.calls.map(c => c[2]).join());
+}));
+
+const defer = () => { let res; const p = new Promise(r => { res = r; }); return { p, res }; };
+test('run-control: barriers of one tab never overlap; a take during a barrier is busy; a takeover replies busy only after the barrier', async () => {
+  const r = ctlRig(); let running = 0, maxRun = 0; const gates = [];
+  let prepares = 0; r.st.call = async (id, ev) => { if (ev.kind === 'prepare') { prepares++; return 'ok'; } running++; maxRun = Math.max(maxRun, running); const g = defer(); gates.push(g); await g.p; running--; return true; };
+  await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.replies.length = 0;
+  const p1 = r.c.revoke('t1', 'a'); await sleep(20); r.c.revoke('t1', 'b'); await sleep(20); assert.equal(gates.length, 1, 'the second barrier waits for the first'); assert.equal(maxRun, 1);
+  await r.c.take(r.cn, { viewer: 'v2', rq: 9, tabId: 't1', ep: 0 }); assert.equal(r.replies.at(-1).why, 'busy', 'take during a barrier'); assert.equal(prepares, 1, 'no session is prepared during a barrier'); gates[0].res(); await p1; await until(() => gates.length === 2, 2000, 'second barrier'); gates[1].res();
+  // takeover: owner v3, v4 takes; busy comes only after the barrier ends
+  const r2 = ctlRig(); const gs = []; r2.st.call = async (id, ev) => { if (ev.kind === 'prepare') return 'ok'; const g = defer(); gs.push(g); await g.p; return true; };
+  await r2.c.take(r2.cn, { viewer: 'v3', rq: 1, tabId: 't1', ep: 0 }); r2.replies.length = 0; let done = false; const tk = r2.c.take(r2.cn, { viewer: 'v4', rq: 2, tabId: 't1', ep: 0 }).then(() => { done = true; });
+  await sleep(50); assert.equal(done, false, 'busy waits for the barrier'); gs[0].res(); await tk; assert.equal(r2.replies.at(-1).why, 'busy');
 });

@@ -103,17 +103,18 @@ export function cleanUrl(u, fullUrls = false) {
 
 // The fields tap.js sends. Anything else, and any non-primitive value, is dropped: a page can call the binding with
 // arbitrary (even circular or BigInt) objects.
-const EVT_KEYS = ['type', 'docId', 'seq', 'ts', 'readyState', 'top', 'late', 'tag', 'id', 'text', 'masked', 'value', 'message', 'src', 'line', 'reason', 'to', 'state', 'u', 'status', 'error'];
+const EVT_KEYS = ['href', 'at', 'type', 'docId', 'seq', 'ts', 'readyState', 'top', 'late', 'tag', 'id', 'text', 'masked', 'value', 'message', 'src', 'line', 'reason', 'to', 'state', 'u', 'status', 'error'];
 // URL fields are kept whole so block rules see the complete URL; they are shortened only after cleaning. An event
 // with a URL too long to inspect is dropped.
 const URL_KEYS = ['u', 'src', 'to'];
+const CLOCK_SLACK = 1000; // ms an event's capture time may lie ahead of this process's clock
 const MAX_URL = 16384;
 function sanitize(evt) {
   const o = {};
   try {
     for (const k of EVT_KEYS) {
       const v = evt[k];
-      if (typeof v === 'string') { if (URL_KEYS.includes(k)) { if (v.length > MAX_URL) return null; o[k] = v; } else o[k] = v.slice(0, 300); }
+      if (typeof v === 'string') { if (URL_KEYS.includes(k) || k === 'href') { if (v.length > MAX_URL) return null; o[k] = v; } else o[k] = v.slice(0, 300); }
       else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) o[k] = v;
     }
   } catch { return null; }
@@ -180,7 +181,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, startSeq: 0, chain: Promise.resolve() };
+      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, startSeq: 0, unblockedAt: Date.now(), token: null, in: null, chain: Promise.resolve() };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
@@ -227,6 +228,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!b) rec.blockedSinceAttach = false;
     let url; if (!b) try { url = clean(rec.page.url()); } catch {} // unblock: the header leaves the blocked URL at once
     rec.blocked = b; rec.epoch++; live.block(rec.tabId, b, b ? blockedAt(rec) : url);
+    if (!b) rec.unblockedAt = Date.now(); // after the run processed the unblock: tap events captured before it are dropped (3.3 c)
     if (b) { rec.hadBlock = true; if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {}); }
     else { pubMeta(rec); cast(rec); }
   };
@@ -322,7 +324,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
         const vg = rec.vgen;
-        let started;
+        let started; rec.token = live.castToken?.(rec.tabId) ?? null; // frames of this cast carry it: another connection or epoch drops them
         try { started = await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST, () => rec.cdp === cdp && visible(rec) && rec.epoch === g && rec.vgen === vg && watching()); } catch (e) {
           if (dead(e), rec.castDead) return;
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
@@ -386,6 +388,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (evt.type === 'doc-start' && evt.top) rec.topDocs++;
     let frameUrl; try { frameUrl = src.frame.url(); } catch { return; } // unknown frame URL: cannot check blocks, drop it
     if (rec.blocked || isBlocked(frameUrl)) return;
+    // (a) the document that captured the event must not match a block rule; no href, no event.
+    if (typeof evt.href !== 'string' || !evt.href || evt.href.length > MAX_URL) return;
+    try { if (isBlocked(evt.href)) return; } catch { return; }
+    // (c) captured before the last unblock was processed, or with a clock that cannot be right: dropped.
+    if (!Number.isFinite(evt.at) || evt.at < rec.unblockedAt || evt.at > Date.now() + CLOCK_SLACK) return;
+    delete evt.href; delete evt.at;
     for (const k of URL_KEYS) if (evt[k]) {
       let abs; try { abs = new URL(evt[k], frameUrl).href; } catch { if (isBlocked.size) return; abs = evt[k]; } // unparseable: rules cannot be checked
       if (isBlocked(abs)) return; evt[k] = clean(abs).slice(0, 300);
@@ -404,7 +412,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     live.open?.(tabId, { win, opener }); rec.opened = true;
     if (detached || rec.closed) return;
     const on = (ev, fn) => { page.on(ev, fn); rec.offs.push(() => page.off(ev, fn)); };
-    if (live.onInput) rec.offs.push(live.onInput(tabId, ev => input(rec, ev)));
+    if (live.onInput) { const fn = ev => input(rec, ev); fn.state = inputState(rec); rec.offs.push(live.onInput(tabId, fn)); }
     const later = (ms, fn) => { if (detached || rec.closed) return; const t = setTimeout(() => { rec.timers.delete(t); fn(); }, ms); t.unref?.(); rec.timers.add(t); };
     // Re-install the tap if the new top document sent no doc-start within 50 ms (same-origin window.open reuses the
     // Window).
@@ -530,23 +538,107 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   function send(rec, b64, g, view) {
     if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch) return;
     if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
-    live.frame(rec.tabId, Buffer.from(b64, 'base64'), view ? { epoch: g, w: view.w, h: view.h } : null);
+    if (live.castToken) { // hub mode: this cast belongs to the connection and privacy epoch of its token
+      const cur = live.castToken(rec.tabId);
+      if (!rec.token || !cur || cur.conn !== rec.token.conn || cur.ep !== rec.token.ep) { if (cur && rec.token?.conn !== cur.conn) { rec.liveGen = -1; recast(rec).catch(() => {}); } return; }
+    }
+    live.frame(rec.tabId, Buffer.from(b64, 'base64'), view ? { epoch: g, w: view.w, h: view.h } : null, rec.token);
   }
 
-  // Remote input from the dashboard (interactive mode; live-server.mjs validated it and checked control). Dispatched
-  // with Playwright's page.mouse/page.keyboard: trusted events through the browser's input pipeline (cross-origin
-  // iframes included), the keyboard layout (keyCode, text, Enter), and mouse/modifier state shared with the script.
-  // Fails closed: nothing reaches a tab that is closed, blocked (or has a blocked frame or navigation in flight), or
-  // whose frame was captured under an older block epoch.
+  // Remote input from the dashboard (interactive mode; the live server or hub client validated it and checked the lease).
+  // It goes only through a dedicated CDP session per tab (`rec.in`): Input.dispatch* events are trusted, reach cross-origin
+  // iframes and never touch the script's page.mouse/page.keyboard state. `held` holds every button and key whose down was
+  // issued and not yet proven up; `inflight` every command not yet settled. A cleanup round (ups, a fence, a wait) runs
+  // when a lease ends; when it cannot get clean, one recovery with a new session runs; after that the tab is view-only.
+  // Fails closed: nothing reaches a tab that is closed, blocked (or has a blocked frame or navigation in flight), whose
+  // frame was captured under an older epoch, or whose lease died while the item waited.
+  const INPUT_TIMEOUT = 2000;
+  const within = (p, ms = INPUT_TIMEOUT) => { let t; return Promise.race([p, new Promise(r => { t = setTimeout(() => r(TIMEOUT), ms); t.unref?.(); })]).finally(() => clearTimeout(t)); };
+  const TIMEOUT = Symbol('timeout');
+  const NAMED = { Enter: [13, 'Enter', '\r'], Tab: [9, 'Tab'], Backspace: [8, 'Backspace'], Escape: [27, 'Escape'], Delete: [46, 'Delete'], ArrowLeft: [37, 'ArrowLeft'], ArrowUp: [38, 'ArrowUp'], ArrowRight: [39, 'ArrowRight'], ArrowDown: [40, 'ArrowDown'],
+    Home: [36, 'Home'], End: [35, 'End'], PageUp: [33, 'PageUp'], PageDown: [34, 'PageDown'], Shift: [16, 'ShiftLeft'], Control: [17, 'ControlLeft'], Alt: [18, 'AltLeft'], Meta: [91, 'MetaLeft'], ' ': [32, 'Space', ' '] };
+  const MOD = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
+  const keyParams = key => {
+    const n = NAMED[key]; if (n) return { key, code: n[1], windowsVirtualKeyCode: n[0], text: n[2] };
+    if ([...key].length !== 1) return null;
+    const u = key.toUpperCase(), c = u.charCodeAt(0);
+    if (/^[a-z]$/i.test(key)) return { key, code: 'Key' + u, windowsVirtualKeyCode: c, text: key };
+    if (/^[0-9]$/.test(key)) return { key, code: 'Digit' + key, windowsVirtualKeyCode: c, text: key };
+    return { key, text: key, windowsVirtualKeyCode: key.charCodeAt(0) <= 127 ? c : 0 };
+  };
+  const BTN = { left: 1, right: 2, middle: 4, none: 0 };
+  const newIn = () => ({ cdp: null, held: new Map(), inflight: new Set(), creating: null, unavailable: false, gen: 0 });
+  const modifiers = i => { let m = 0; for (const h of i.held.values()) if (h.key in MOD) m |= MOD[h.key]; return m; };
+  const buttons = i => { let m = 0; for (const h of i.held.values()) if (h.button) m |= BTN[h.button]; return m; };
+  // Issues one command; it stays in inflight until it settles. Returns { p, entry } (p never rejects: { ok }).
+  const issue = (i, cdp, method, params) => {
+    const sent = cdp.send(method, params); const op = sent.then(() => true, () => false);
+    i.inflight.add(op); op.then(() => i.inflight.delete(op)); return op;
+  };
+  async function session(rec) {
+    const i = rec.in ||= newIn();
+    if (i.unavailable || detached || rec.closed || rec.page.isClosed()) return null;
+    if (i.cdp) return i.cdp;
+    i.creating ||= (async () => {
+      let cdp = null;
+      try {
+        cdp = await ctx.newCDPSession(rec.page);
+        if (detached || rec.closed) { await within(cdp.detach().catch(() => {})); return null; } // disposal ended meanwhile: detached at once
+        i.cdp = cdp; return cdp;
+      } catch { if (cdp) await within(cdp.detach().catch(() => {})); return null; }
+    })().finally(() => { i.creating = null; });
+    return i.creating;
+  }
+  const setDown = (i, key, h) => { h.settled = false; i.held.set(key, h); return h; };
+  // One round: ups for every held entry, then a fence, then wait for everything in flight. True when clean.
+  async function round(rec, i, cdp) {
+    const ups = [];
+    for (const [k, h] of [...i.held]) {
+      const afterSettle = h.settled; // the up is issued after the down settled: only then does its ack prove it up
+      const params = h.button ? { type: 'mouseReleased', x: h.x ?? 0, y: h.y ?? 0, button: h.button, clickCount: 1, buttons: 0 } : { type: 'keyUp', ...keyParams(h.key) };
+      if (!h.button && !params.key) { i.held.delete(k); continue; }
+      ups.push(issue(i, cdp, h.button ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent', params).then(ok => { if (ok && afterSettle && i.held.get(k) === h) i.held.delete(k); return ok; }));
+    }
+    const fence = issue(i, cdp, 'Runtime.evaluate', { expression: '0', returnByValue: true });
+    const res = await Promise.all([...ups, fence]);
+    while (i.inflight.size) await Promise.all([...i.inflight]);
+    return res.every(Boolean) && i.held.size === 0;
+  }
+  async function cleanup(rec) {
+    const i = rec.in; if (!i || !i.cdp) { if (i?.held.size) i.held.clear(); return true; }
+    const clean = (async () => {
+      for (let n = 0; n < 3; n++) {
+        const cdp = i.cdp; if (!cdp) return false;
+        const r = await round(rec, i, cdp); if (r) return true;
+        if (r === false && i.held.size === 0) return false; // an up or the fence was rejected
+      }
+      return false;
+    })();
+    const r = await within(clean);
+    if (r === true) return true;
+    return recover(rec, i);
+  }
+  async function recover(rec, i) {
+    const old = i.cdp; i.cdp = null; i.gen++;
+    if (old) { old.removeAllListeners?.(); await within(old.detach().catch(() => {})); }
+    const held = [...i.held.values()]; i.held.clear(); i.inflight.clear();
+    if (detached || rec.closed) return false;
+    const cdp = await within(session(rec));
+    let ok = false;
+    if (cdp && cdp !== TIMEOUT) {
+      for (const h of held) i.held.set(h.button ? 'b:' + h.button : 'k:' + h.key, { ...h, settled: true });
+      ok = await within(round(rec, i, cdp)) === true;
+    }
+    if (!ok) { i.unavailable = true; i.held.clear(); log(`${rec.tabId}: input reset failed; this tab is view-only`); emitNode(rec, 'input', { kind: 'unavailable' }); const c = i.cdp; i.cdp = null; if (c) within(c.detach().catch(() => {})); }
+    return ok;
+  }
   async function input(rec, ev) {
-    const { page } = rec; const held = rec.held ||= { buttons: new Set(), keys: new Set(), gen: 0 };
-    if (ev.kind === 'release') { // buttons and keys still down go up, even on a page that is now blocked
-      held.gen++; // an input still being dispatched (timed out in the queue) stops before its next step
-      if (rec.castOpts) { rec.castOpts = null; recast(rec).catch(() => {}); } // end of control: default picture again (now, before any await: a slow release must not clear a newer owner's view)
-      const buttons = [...held.buttons], keys = [...held.keys].reverse(); held.buttons.clear(); held.keys.clear();
-      for (const b of buttons) await page.mouse.up({ button: b }).catch(() => {});
-      for (const k of keys) await page.keyboard.up(k).catch(() => {});
-      return;
+    const { page } = rec, alive = () => !ev.alive || ev.alive();
+    if (ev.kind === 'prepare') return rec.in?.unavailable ? 'unavailable' : detached || rec.closed || page.isClosed() ? 'tab' : (await session(rec)) ? 'ok' : (rec.in?.unavailable ? 'unavailable' : 'tab');
+    if (ev.kind === 'release') { // the lease ended: end of control (default picture again), then buttons and keys go up, even on a now blocked page
+      if (rec.castOpts) { rec.castOpts = null; recast(rec).catch(() => {}); }
+      if (rec.in) rec.in.gen++; // an input still being dispatched stops before its next step
+      return cleanup(rec);
     }
     // Picture size only (never reaches the page): kept even before the first paint or while blocked, so the next
     // cast() uses it; a restart now only when the tab is shown live.
@@ -557,43 +649,64 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       rec.castOpts = o; recast(rec).catch(() => {}); // not awaited: the queue must not wait for the restart
       return;
     }
-    // Checked again before every step that reaches the page: a block, a navigation or a release can land while an
-    // earlier step is awaited. Every input needs the page shown live (keys and text too: never typed blind).
-    const gen = held.gen;
+    const i = rec.in ||= newIn(), gen = i.gen;
+    // Checked again before every step that reaches the page: a block, a navigation, a release or a dead lease can land
+    // while an earlier step is awaited. Every input needs the page shown live (keys and text too: never typed blind).
     const ok = () => {
-      if (detached || rec.closed || page.isClosed() || held.gen !== gen) return false;
+      if (!alive() || detached || rec.closed || page.isClosed() || i.gen !== gen || i.unavailable) return false;
       if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return false; }
       if (rec.liveGen !== rec.epoch) return false;
       return !ev.view || ev.view.epoch === rec.epoch; // pointer input: its frame is of the current document epoch
     };
-    if (!ok()) return;
+    const heldUp = ev.kind === 'mouse' && ev.action === 'up' && i.held.has('b:' + ev.button) || ev.kind === 'key' && ev.action === 'up';
+    if (!heldUp && !ok()) return;
+    if (ev.kind === 'reload') { await page.reload({ waitUntil: 'commit' }).catch(() => {}); return; }
+    const cdp = await session(rec); if (!cdp) return;
+    if (!heldUp && !ok()) return;
     let x, y;
     if (ev.kind === 'mouse' || ev.kind === 'wheel') {
       const v = ev.view; if (!v) return;
       x = Math.min(ev.x * v.w, v.w - 1); y = Math.min(ev.y * v.h, v.h - 1);
     }
+    const mouse = (type, extra = {}) => issue(i, cdp, 'Input.dispatchMouseEvent', { type, x, y, modifiers: modifiers(i), buttons: buttons(i), ...extra });
     switch (ev.kind) {
-      case 'reload': await page.reload({ waitUntil: 'commit' }).catch(() => {}); return;
-      case 'mouse':
-        if (ev.action === 'up' && !held.buttons.has(ev.button)) return; // its down was dropped
-        await page.mouse.move(x, y);
-        if (ev.action === 'move' || !ok()) return;
-        if (ev.action === 'down') { held.buttons.add(ev.button); await page.mouse.down({ button: ev.button, clickCount: ev.clicks }); }
-        else { held.buttons.delete(ev.button); await page.mouse.up({ button: ev.button, clickCount: ev.clicks }); }
-        return;
-      case 'wheel': await page.mouse.move(x, y); if (ok()) await page.mouse.wheel(ev.dx, ev.dy); return;
-      case 'text': await page.keyboard.insertText(ev.text); return;
-      case 'key':
-        if (ev.action === 'up') { if (held.keys.delete(ev.key)) await page.keyboard.up(ev.key); return; }
-        // Held before the await: Playwright marks it pressed at once, so a release must find it even if this times out.
-        held.keys.add(ev.key);
-        try { await page.keyboard.down(ev.key); } catch (e) {
-          held.keys.delete(ev.key);
-          // A character outside Playwright's US layout (ç, é, €...): typed as text, like keyboard.type() does.
-          if (/Unknown key/.test(String(e?.message)) && [...ev.key].length === 1 && ok()) await page.keyboard.insertText(ev.key);
+      case 'mouse': {
+        const key = 'b:' + ev.button;
+        if (ev.action === 'move') { await mouse('mouseMoved', { button: 'none' }); return; }
+        if (ev.action === 'down') {
+          if (!ok()) return;
+          const h = setDown(i, key, { button: ev.button, x, y }); // held before the command is issued
+          const p = mouse('mousePressed', { button: ev.button, clickCount: ev.clicks, buttons: buttons(i) });
+          p.then(() => { h.settled = true; }); await p; return;
         }
+        const h = i.held.get(key); if (!h) return; // its down was dropped
+        if (!h.settled) { await Promise.all([...i.inflight]); }
+        const afterSettle = h.settled;
+        const ok2 = await mouse('mouseReleased', { button: ev.button, clickCount: ev.clicks, buttons: 0 });
+        if (ok2 && afterSettle && i.held.get(key) === h) i.held.delete(key);
+        return;
+      }
+      case 'wheel': await mouse('mouseMoved', { button: 'none' }); if (ok()) await mouse('mouseWheel', { deltaX: ev.dx, deltaY: ev.dy }); return;
+      case 'text': await issue(i, cdp, 'Input.insertText', { text: ev.text }); return;
+      case 'key': {
+        const kp = keyParams(ev.key), key = 'k:' + ev.key;
+        if (ev.action === 'up') {
+          const h = i.held.get(key); if (!h) return;
+          if (!h.settled) await Promise.all([...i.inflight]);
+          const afterSettle = h.settled;
+          const ok2 = kp ? await issue(i, cdp, 'Input.dispatchKeyEvent', { type: 'keyUp', ...kp, modifiers: modifiers(i) }) : true;
+          if (ok2 && afterSettle && i.held.get(key) === h) i.held.delete(key);
+          return;
+        }
+        // A character outside the table (ç, é, €...) is typed as text; any other unknown key is dropped.
+        if (!kp || (!kp.code && [...ev.key].length === 1 && kp.windowsVirtualKeyCode === 0)) { if ([...ev.key].length === 1) await issue(i, cdp, 'Input.insertText', { text: ev.key }); return; }
+        const h = setDown(i, key, { key: ev.key });
+        const p = issue(i, cdp, 'Input.dispatchKeyEvent', { type: kp.text ? 'keyDown' : 'rawKeyDown', ...kp, modifiers: modifiers(i) });
+        p.then(() => { h.settled = true; }); await p;
+      }
     }
   }
+  const inputState = rec => () => ({ unavailable: !!rec.in?.unavailable, buttons: new Set([...(rec.in?.held.values() ?? [])].filter(h => h.button).map(h => h.button)) });
 
   function dispose(rec) {
     if (rec.closed) return rec.gone; rec.closed = true;
@@ -609,7 +722,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (setup && setup !== cdp) bounded(setup);
     rec.adopt = bounded;
     // Not through the chain (a command that never settles would hold it): stop and detach are best effort, each bounded.
+    const inp = rec.in; rec.in = null;
     rec.gone = (async () => {
+      if (inp?.cdp) { // the lease is revoked by closeTab; the cleanup round of the input session ends first (bounded), then it is detached
+        rec.in = inp; await within(cleanup(rec)).catch(() => {}); rec.in = null;
+        inp.cdp?.removeAllListeners?.(); await within(inp.cdp?.detach().catch(() => {}));
+      }
       if (cdp) {
         await Promise.race([cdp.send('Page.stopScreencast').catch(() => {}), sleep(2000)]);
         await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]);

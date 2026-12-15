@@ -27,12 +27,35 @@ const FILES = {
 };
 const HEX32 = /^[0-9a-f]{32}$/;
 
-/** The marker a stopping hub leaves, { generation, ts }, or null. B3 rule: a run that was connected to generation G and lost the socket stays log-only when the marker names G; a run that never connected ignores it. */
-export function readStopMarker(dir) {
-  let real; try { real = trustedDir(dir, { create: false }); } catch { return null; }
-  const r = readPrivateJson(path.join(real, 'stopped.json'), 1024, { private: true });
-  return r && typeof r === 'object' && Object.keys(r).length === 2 && typeof r.generation === 'string' && HEX32.test(r.generation) && Number.isInteger(r.ts) ? r : null;
+const STOPPED_KEEP = 16, STOPPED_MAX = 4096;
+let warnedStopped = false;
+/**
+ * The generations that stopped on purpose: `stopped.json` is { list: [{ generation, ts }] }, the last 16. A run that was
+ * connected to generation G and lost the socket stays log-only when G is listed. An unreadable, malformed or over-cap
+ * file gives an empty set and one warning (an explicit start must still work).
+ */
+export function readStopped(dir) {
+  const none = new Set();
+  let real; try { real = trustedDir(dir, { create: false }); } catch { return none; }
+  const file = path.join(real, 'stopped.json');
+  const r = readPrivateJson(file, STOPPED_MAX, { private: true });
+  const ok = r && typeof r === 'object' && Object.keys(r).length === 1 && Array.isArray(r.list) && r.list.length <= STOPPED_KEEP
+    && r.list.every(e => e && typeof e === 'object' && Object.keys(e).length === 2 && typeof e.generation === 'string' && HEX32.test(e.generation) && Number.isInteger(e.ts));
+  if (ok) return new Set(r.list.map(e => e.generation));
+  if (!warnedStopped && fs.existsSync(file)) { warnedStopped = true; console.error('[e2ebot] stopped.json is unreadable: ignored'); }
+  return none;
 }
+// Appended under the hub lock; keeps the last 16 entries. A file that cannot be read starts a new list.
+function appendStopped(dir, generation, write) {
+  let list = [];
+  const r = readPrivateJson(path.join(dir, 'stopped.json'), STOPPED_MAX, { private: true });
+  if (r && Array.isArray(r.list)) list = r.list.filter(e => e && typeof e.generation === 'string' && HEX32.test(e.generation) && Number.isInteger(e.ts));
+  list.push({ generation, ts: Date.now() });
+  write(path.join(dir, 'stopped.json'), { list: list.slice(-STOPPED_KEEP) });
+}
+
+/** Thrown by startHub when `replaces` names a generation that was stopped on purpose (exit code 76 of `__hub-serve`). */
+export class HubRefusedError extends Error { constructor() { super('e2ebot: the hub this start would replace was stopped on purpose'); this.name = 'HubRefusedError'; } }
 
 const securityHeaders = port => ({
   'Content-Security-Policy': `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws://127.0.0.1:${port}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
@@ -61,7 +84,7 @@ function rawCheck(req, port) {
 const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
 
 /** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_genKey`, `_afterLock`, `_afterSockets`, `_inCleanup` and `_test` are test hooks. */
-export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _genKey, _afterLock, _afterSockets, _inCleanup, _test, ...rest } = {}) {
+export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _genKey, _afterLock, _afterSockets, _inCleanup, _test, ...rest } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));
   const relay = Object.fromEntries(Object.keys(RELAY_OPTS).filter(k => rest[k] !== undefined).map(k => [k, posInt(k, rest[k])]));
@@ -74,18 +97,17 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
   const info = path.join(real, 'ui.json');
   // Held until close(): only the holder writes or removes ui.json, so one found now is stale and is overwritten.
   const lock = await acquireHubLock(real);
-  const stopFile = path.join(real, 'stopped.json');
   let server, bound, close, sockets, idle;
   const conns = new Set(); // every accepted TCP socket, upgraded or rejected ones included
   try {
     _afterLock?.();
+    if (replaces !== undefined && readStopped(real).has(replaces)) throw new HubRefusedError(); // checked under the lock
     sockets = createSockets({
       key, generation, port: () => bound, test: _test, idle: (idle = idleClock(idleMs)), ...timing, relay, stats,
       rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound), _test),
-      onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'), fatal: () => close('close'),
+      onStop: () => appendStopped(real, generation, _writeMarker ?? writePrivateJson), stop: () => close('stop'), fatal: () => close('close'),
     });
     _afterSockets?.();
-    try { fs.unlinkSync(stopFile); } catch (e) { if (e.code !== 'ENOENT') throw e; } // a new generation starts clean
     const reply = (res, code, type, body, extra) => res.writeHead(code, { ...securityHeaders(bound), ...extra, ...(type && { 'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : '') }) }).end(body);
     const handler = (req, res) => {
       const bad = rawCheck(req, bound);

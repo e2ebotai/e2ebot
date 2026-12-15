@@ -7,6 +7,8 @@ import { withLegacyEnv } from './legacy-env.mjs';
 import { createRunState } from './run-state.mjs';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { parseInput, issuedInEpoch } from './run-control.mjs';
+import { createHubClient, resolveUi } from './hub-client.mjs';
 import { registerRun, defaultLabel, cleanLabel } from './runs.mjs';
 
 export const DEFAULT_PORT = 0; // any free port
@@ -15,55 +17,10 @@ const HIGH = 256 * 1024; // per-socket backlog above which frames are coalesced 
 const MAX_TEXT_BACKLOG = 4 * 1024 * 1024; // a viewer this far behind is dropped (it reconnects and gets a snapshot)
 // Remote input (interactive mode only). See docs/remote-input.md.
 const MAX_PRE_HELLO = 1024; // bytes a socket may send before it holds control
-/**
- * Was `seq` issued in the current block epoch? `last` is the newest seq sent, `start` the first of the epoch (u32 arithmetic,
- * as the seq counter itself wraps). 0 is never issued (the counter skips it).
- * Accepted limit: an epoch longer than 2^31 frames (about 2 years at 30 fps) is not handled.
- */
-export const issuedInEpoch = (seq, last, start) => seq >= 1 && ((last - start) >>> 0) < 0x80000000 && ((last - seq) >>> 0) <= ((last - start) >>> 0);
-const MIN_VIEW = [320, 240], MAX_VIEW = [2560, 1600]; // device pixels of the controlled card's picture
-const MOUSE_ACTIONS = new Set(['move', 'down', 'up']);
-const BUTTONS = new Set(['left', 'middle', 'right', 'none']);
+export { parseInput, issuedInEpoch };
 const digest = s => crypto.createHash('sha256').update(String(s)).digest();
 const sameSecret = (a, b) => typeof a === 'string' && typeof b === 'string' && crypto.timingSafeEqual(digest(a), digest(b));
 const token = () => crypto.randomBytes(16).toString('base64url');
-const frac = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
-const short = (v, n) => typeof v === 'string' && v.length > 0 && v.length <= n;
-// Size of the dashboard's picture area: both w and h integers (clamped), or neither (undefined); null = invalid.
-const viewSize = (m, required) => {
-  if (m.w === undefined && m.h === undefined) return required ? null : undefined;
-  if (!Number.isInteger(m.w) || !Number.isInteger(m.h)) return null;
-  return { w: Math.max(MIN_VIEW[0], Math.min(MAX_VIEW[0], m.w)), h: Math.max(MIN_VIEW[1], Math.min(MAX_VIEW[1], m.h)) };
-};
-/** Validates one input message; returns a normalised copy, or null (dropped). */
-export function parseInput(m) {
-  if (!m || typeof m !== 'object' || Array.isArray(m) || !short(m.tabId, 64)) return null;
-  const seq = m.seq;
-  const at = () => frac(m.x) && frac(m.y) && Number.isInteger(seq) && seq >= 0 && seq <= 0xffffffff;
-  switch (m.type) {
-    case 'release': case 'reload': return { kind: m.type, tabId: m.tabId };
-    case 'take': { const v = viewSize(m, false); return v === null ? null : v ? { kind: 'take', tabId: m.tabId, ...v } : { kind: 'take', tabId: m.tabId }; }
-    case 'view': { const v = viewSize(m, true); return v ? { kind: 'view', tabId: m.tabId, ...v } : null; }
-    case 'mouse':
-      if (!at() || !MOUSE_ACTIONS.has(m.action)) return null;
-      if (m.action !== 'move' && (!BUTTONS.has(m.button) || m.button === 'none')) return null;
-      if (m.action !== 'move' && !(Number.isInteger(m.clicks) && m.clicks >= 1 && m.clicks <= 3)) return null;
-      return { kind: 'mouse', tabId: m.tabId, action: m.action, x: m.x, y: m.y, seq, button: m.action === 'move' ? 'none' : m.button, clicks: m.action === 'move' ? 1 : m.clicks };
-    case 'wheel': {
-      const d = v => typeof v === 'number' && Number.isFinite(v);
-      if (!at() || !d(m.dx) || !d(m.dy)) return null;
-      const c = v => Math.max(-2000, Math.min(2000, v));
-      return { kind: 'wheel', tabId: m.tabId, x: m.x, y: m.y, seq, dx: c(m.dx), dy: c(m.dy) };
-    }
-    case 'key':
-      if ((m.action !== 'down' && m.action !== 'up') || !short(m.key, 32)) return null;
-      return { kind: 'key', tabId: m.tabId, action: m.action, key: m.key };
-    case 'text':
-      if (!short(m.text, 4096)) return null;
-      return { kind: 'text', tabId: m.tabId, text: m.text };
-  }
-  return null;
-}
 
 export function parseOrigins(v) {
   const list = (Array.isArray(v) ? v : String(v || '').split(',')).map(s => String(s).trim()).filter(Boolean);
@@ -86,7 +43,7 @@ export function parsePort(v, fallback = DEFAULT_PORT) {
 /**
  * @param {{ port?: number, origins?: string|string[], dashboardUrl?: string, logFile?: string, runId?: string, interactive?: boolean, label?: string, register?: boolean }} [opts]
  */
-export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'), interactive = false, label, register = true } = {}) {
+function createLegacyLive({ port, origins, dashboardUrl, logFile, runId = 'run-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'), interactive = false, label, register = true } = {}) {
   port = parsePort(port);
   label = cleanLabel(label ?? (process.env.E2EBOT_LABEL || defaultLabel()));
   let registration = null;
@@ -314,4 +271,15 @@ export function createLive({ port, origins, dashboardUrl, logFile, runId = 'run-
       await st.closeLog();
   }
   return api;
+}
+
+/**
+ * The live view of one run. Hub mode (default): a client of the e2ebot hub of the state dir (hub-client.mjs).
+ * `ui: false` (or `register: false`) gives a log-only run. E2EBOT_LEGACY_LIVE=1 keeps the old per-run /live server for the
+ * e2e sections that still test it (internal switch, undocumented, removed with that server).
+ */
+export function createLive(o = {}) {
+  if (process.env.E2EBOT_LEGACY_LIVE === '1') return createLegacyLive(o);
+  if (o.port !== undefined && o.port !== null) throw new Error('e2ebot: the port option was removed in 0.8: runs connect to the e2ebot hub');
+  return createHubClient({ runId: o.runId, label: o.label, interactive: o.interactive, logFile: o.logFile, dir: o.stateDir, ui: resolveUi(o), _spawn: o._spawn, timing: o.timing });
 }

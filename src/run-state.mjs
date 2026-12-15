@@ -53,7 +53,7 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
     const id = Buffer.from(tabId); const n = seq === undefined ? 0 : 4; const h = Buffer.alloc(3 + id.length + n);
     h[0] = n ? 2 : 1; h.writeUInt16BE(id.length, 1); id.copy(h, 3); if (n) h.writeUInt32BE(seq >>> 0, 3 + id.length); return h;
   };
-  const bcastText = t => { log(t); hooks.send(t); };
+  const bcastText = (t, meta) => { log(t); hooks.send(t, meta); };
   const bcast = o => bcastText(JSON.stringify(o));
   // win and opener are ids only (never URLs); opener only when known.
   const where = t => ({ ...(t.win ? { win: t.win } : {}), ...(t.opener ? { opener: t.opener } : {}) });
@@ -68,7 +68,10 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
     let q = queues.get(tabId); if (!q) queues.set(tabId, q = { q: [], busy: false });
     const last = q.q[q.q.length - 1];
     if (item.kind === 'mouse' && item.action === 'move' && last?.kind === 'mouse' && last.action === 'move') q.q[q.q.length - 1] = item; // newest move wins
-    else if (q.q.length >= MAX_INPUT_QUEUE) { stats.inputsDropped += q.q.length; q.q.length = 0; q.q.push({ kind: 'release', tabId }); }
+    else if (q.q.length >= MAX_INPUT_QUEUE) {
+      stats.inputsDropped += q.q.length; q.q.length = 0;
+      if (hooks.overflow) hooks.overflow(tabId); else q.q.push({ kind: 'release', tabId }); // hub mode: a revoke with its barrier, never a bare reset
+    }
     else q.q.push(item);
     if (!q.busy) pump(tabId, q);
   }
@@ -77,6 +80,7 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
     try {
       while (q.q.length) {
         const item = q.q.shift(); const fn = handlers.get(tabId); if (!fn) { q.q.length = 0; break; }
+        if (item.alive && !item.alive()) { stats.inputsDropped++; continue; } // its lease died while it waited
         let t; await Promise.race([Promise.resolve().then(() => fn(item)).catch(() => {}), new Promise(r => { t = setTimeout(r, INPUT_TIMEOUT); t.unref?.(); })]);
         clearTimeout(t); stats.inputs++;
       }
@@ -85,6 +89,14 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
 
   return {
     tabs, gone, queues, log, bcastText, isBlocked, enqueue,
+    /** The rows of the event ring that belong to a live tab: { tabId, t (JSON text), meta }. */
+    eventRows: () => events.filter(e => tabs.has(e.tabId)),
+    /** Runs an item on the tab's input handler at once (not queued): the cleanup round, the session preparation. */
+    call: (tabId, item) => { const fn = handlers.get(tabId); return fn ? Promise.resolve().then(() => fn(item)) : Promise.resolve(undefined); },
+    /** What the input handler says about itself ({ unavailable, buttons }), or undefined. */
+    peek: tabId => handlers.get(tabId)?.state?.(),
+    /** Connection loss: last frames, view maps and geometry epochs of the old connection go. */
+    clearFrames() { for (const t of tabs.values()) { t.frame = null; t.views?.clear(); t.lastView = null; t.epochStartSeq = ((t.seq ?? 0) + 1) >>> 0 || 1; } },
     /** The snapshot message for a new viewer. Events are stored already serialised: it is assembled from those strings. */
     snapshot() {
       const evs = events.filter(e => tabs.has(e.tabId)).map(e => e.t);
@@ -108,12 +120,12 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
       if (patch.title !== undefined) t.title = str(patch.title);
       bcast({ type: 'tab', tab: tabInfo(t) });
     },
-    event(tabId, ev) {
+    event(tabId, ev, meta) {
       if (hooks.closed() || gone.has(tabId) || isBlocked(tabId)) return;
       let t; try { t = JSON.stringify({ type: 'event', tabId, ev }); } catch { return; }
       if (typeof t !== 'string' || t.length > MAX_EVENT_BYTES) return;
-      tab(tabId); events.push({ tabId, t }); if (events.length > MAX_EVENTS) events.shift();
-      bcastText(t);
+      tab(tabId); events.push({ tabId, t, meta }); if (events.length > MAX_EVENTS) events.shift();
+      bcastText(t, meta);
     },
     block(tabId, on, url) {
       if (hooks.closed() || gone.has(tabId)) return;
@@ -129,15 +141,16 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
       bcast(on ? blockedMsg(t) : { type: 'tab', tab: tabInfo(t) });
     },
     frame(tabId, buf, view) {
-      if (hooks.closed() || gone.has(tabId)) return;
-      const t = tab(tabId); if (t.status === 'blocked') return;
+      if (hooks.closed() || gone.has(tabId)) return 0;
+      const t = tab(tabId); if (t.status === 'blocked') return 0;
       let seq;
       if (interactive) {
         seq = t.seq = ((t.seq ?? 0) + 1) >>> 0 || 1; (t.views ||= new Map()).set(seq, view || null); if (view) t.lastView = view;
         if (t.views.size > FRAME_METAS) t.views.delete(t.views.keys().next().value);
       }
       const msg = Buffer.concat([header(tabId, seq), buf]); t.frame = msg;
-      hooks.sendFrame(tabId, msg);
+      hooks.sendFrame(tabId, msg, buf, seq ?? 0);
+      return seq ?? 0;
     },
     onInput(tabId, fn) {
       handlers.set(tabId, fn);
