@@ -204,7 +204,7 @@ export function createRunsIndex({ port = RUNS_PORT, origins, idleMs = 600000, po
 }
 
 /** GET /status of 127.0.0.1:<port>: { kind: 'index', ...status } (an e2ebot runs index), { kind: 'none' } (nothing listens) or { kind: 'other' }. */
-export const indexStatus = port => probeStatus(port, 'e2ebot-runs');
+const indexStatus = port => probeStatus(port, 'e2ebot-runs');
 
 /**
  * Makes sure a runs index listens on 127.0.0.1:<port>: when nothing does, starts one in the background (a detached

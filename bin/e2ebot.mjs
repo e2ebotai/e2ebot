@@ -3,15 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { liveView, launchChromium, launchPersistentChromium, mergeOptions, isLegacyLive, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
-import { focusChromeTab } from '../src/dashboard.mjs';
+import { liveView, launchChromium, launchPersistentChromium, mergeOptions, isLegacyLive, envOptions, splitList, parsePort, parseOrigins, DEFAULT_ORIGIN } from '../src/index.mjs';
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
 import { connectHub } from '../src/hub-auth.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 import { withLegacyEnv } from '../src/legacy-env.mjs';
 import { installChromium } from '../src/app-window.mjs';
-import { createRunsIndex, ensureRunsIndex, indexStatus, RUNS_PORT } from '../src/runs.mjs';
+import { createRunsIndex, RUNS_PORT } from '../src/runs.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -24,8 +23,8 @@ Usage:
   npx e2ebot run [options] <script.mjs> [script args...]
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
-  npx e2ebot watch [--port <n>] [--no-open] Watch every e2ebot run of this computer on one page
-        (https://e2ebot.ai/local). Starts a small index server (default port 3223) when none is running.
+  npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log.
+  npx e2ebot watch [--port <n>] [--no-open] Deprecated alias of npx e2ebot.
 
 Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
@@ -97,12 +96,13 @@ const o = parse(process.argv.slice(2));
 if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
-if (cmd && !['demo', 'open', 'run', 'watch', '__runs-serve', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (cmd && !['demo', 'open', 'run', 'watch', 'stop', '__runs-serve', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
-if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
+if ((cmd === 'watch' || cmd === 'stop') && pos.length) fail(`${cmd} takes no arguments`);
+if (cmd === 'stop' && (o.positionals.length > 1 || o.port !== undefined || o.portSeen || ['block', 'ui', 'open', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined && !(Array.isArray(o[k]) && !o[k].length)))) fail('stop takes no options');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
-// --port stays for `watch` and the internal hub command only. Script args are never parsed (parse() stops at them).
+// --port stays for the bare command, `watch` and the internal hub command only. Script args are never parsed (parse() stops at them).
 if (!isLegacyLive() && ['demo', 'open', 'run'].includes(cmd) && (o.portSeen || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail(PORT_GONE);
 if (o.portBad) fail(o.portBad);
 // ---- watch: one page for every run --------------------------------------------------------------------------------
@@ -131,7 +131,19 @@ if (cmd === '__hub-serve') {
   const stop = () => index.close().finally(() => process.exit(0));
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
-} else if (!cmd) {
+} else if (cmd === 'stop') {
+  const dir = trustedDir(stateDir());
+  let k = null; try { k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); } catch {}
+  if (!k) { console.log('[e2ebot] no hub running'); process.exit(0); }
+  const pid = readHubInfo(dir)?.pid;
+  const gone = () => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } };
+  k.ws.send(JSON.stringify({ t: 'stop', reason: 'cli' }));
+  for (const t = Date.now(); !gone() && Date.now() - t < 5000; ) await wait(100);
+  k.ws.close();
+  if (!gone()) { console.error('e2ebot: the hub did not stop in 5 s'); process.exit(1); }
+  console.log(`[e2ebot] hub stopped (pid ${pid})`); process.exit(0);
+} else if (!cmd || cmd === 'watch') {
+  if (cmd === 'watch') console.error('[e2ebot] "watch" is deprecated; use "npx e2ebot"');
   // ---- bare command: the UI window of the hub --------------------------------------------------------------------------
   if (o.block.length || ['ui', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined)) fail('with no command only --no-open and --port are accepted');
   let link; try { link = mergeOptions({ open: o.open }).open === false; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
@@ -158,23 +170,6 @@ if (cmd === '__hub-serve') {
       else console.log(`[e2ebot] could not open the UI window: ${r.why}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
     }
   } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
-  process.exit(0);
-} else if (cmd === 'watch') {
-  let envIndex; try { envIndex = envOptions(process.env, { skipPort: true }).indexPort; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
-  const port = o.port ?? (envIndex || RUNS_PORT);
-  if (port === 0) fail('watch needs a fixed port (1-65535)');
-  const st = await ensureRunsIndex({ port, origins: originsOf(), wait: true });
-  if (st.pid) console.log(`[e2ebot] runs index started on port ${port} (pid ${st.pid})`);
-  if (st.problem) { console.error(`e2ebot: ${st.problem}` + (st.kind === 'index' ? '; stop it or pick another --port' : '')); process.exit(1); }
-  const url = originsOf()[0] + '/local' + (port === RUNS_PORT ? '' : '?port=' + port);
-  console.log(`[e2ebot] runs index on ws://127.0.0.1:${port}/runs`);
-  console.log(`[e2ebot] watch: ${url}`);
-  if (o.open ?? envOptions(process.env, { skipPort: true }).open ?? true) {
-    let seen = false;
-    for (let t = Date.now(); Date.now() - t < 3000 && !seen; ) { seen = (await indexStatus(port)).viewers > 0; if (!seen) await wait(200); }
-    if (seen && process.platform === 'darwin') await focusChromeTab(url);
-    else if (!seen) openUrl(url);
-  }
   process.exit(0);
 }
 if (cmd === '__runs-serve') await new Promise(() => {}); // the server keeps the process alive

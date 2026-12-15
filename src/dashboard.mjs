@@ -34,7 +34,7 @@ const FOCUS_SCRIPT = `on run argv
   end tell
   return "none"
 end run`;
-export function focusChromeTab(url) {
+function focusChromeTab(url) {
   return new Promise(res => {
     let p; try { p = spawn('osascript', ['-e', FOCUS_SCRIPT, url], { stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return res(false); }
     let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', () => {});

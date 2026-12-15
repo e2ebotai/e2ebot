@@ -100,7 +100,7 @@ function cli(args, { env = {}, label, hub = false } = {}) {
   const h = { proc, out: '', label, exit: null };
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
   h.closed = new Promise(r => proc.on('close', (code, sig) => r(h.exit || { code, sig }))); // 'close': stdout and stderr are fully drained
-  const got = d => { h.out += d; addSecrets(h.out); for (const m of h.out.matchAll(/runs index started (?:on port \d+ )?\(pid (\d+)\)/g)) indexPids.add(+m[1]); }; proc.stdout.on('data', got); proc.stderr.on('data', got); // got also records the detached index pid as it prints (only pids our own CLI printed)
+  const got = d => { h.out += d; addSecrets(h.out); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
   h.port = waitFor(() => { const m = h.out.match(/live view on ws:\/\/127\.0\.0.1:(\d+)\/live/); return m && +m[1]; }, 60000, 100);
   return h;
 }
@@ -116,7 +116,7 @@ async function stop(h, sig = 'SIGINT') {
 }
 
 // ---- dashboard ----
-let dashBrowser; const stopped = new Set(), marked = new Set(); const indexPids = new Set(); // pids of runs index servers the harness started (detached: not children of the CLI)
+let dashBrowser; const stopped = new Set(), marked = new Set();
 // Chrome's refusal line for exactly this URL (checked on the raw console text, never the prefixed note).
 const isRefusal = (text, url) => text.startsWith(`WebSocket connection to '${url}' failed`) && text.includes('ERR_CONNECTION_REFUSED');
 // Single-run pages peek at a runs index for their banner: ?index= points them at NO_INDEX (a port held by a 404 server)
@@ -550,143 +550,6 @@ async function scenarioOptOut() {
   return issues;
 }
 
-// The runs index: `watch` starts a detached index server (not a child of the CLI), two runs show on /local, one stops, the page follows.
-// Older checkouts: the command was `runs` and the page /runs (no banner on /). Both layouts run, so master compares.
-const listenerPid = port => { try { return execFileSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN']).toString().trim().split('\n').filter(Boolean).map(Number); } catch { return []; } };
-const cmdOf = pid => { try { return execFileSync('ps', ['-o', 'command=', '-p', String(pid)]).toString(); } catch { return ''; } }; // '' when the pid is gone
-// Kill only the index pids the harness recorded, only while the pid still runs an index (a reused pid or port is left alone).
-const killIndexes = () => { for (const pid of [...indexPids]) { if (cmdOf(pid).includes('__runs-serve')) { try { process.kill(pid, 'SIGKILL'); } catch {} } else indexPids.delete(pid); } };
-const getStatus = port => new Promise(r => { const q = http.get({ host: '127.0.0.1', port, path: '/status', timeout: 1000 }, res => { let b = ''; res.on('data', d => b += d); res.on('end', () => { try { r(JSON.parse(b)); } catch { r(null); } }); }); q.on('error', () => r(null)); q.on('timeout', () => { q.destroy(); r(null); }); });
-async function scenarioRuns() {
-  // home: the bare / never streams a run (it only says whether runs exist), the banner also counts the page's own run,
-  // and every run starts the runs index when none listens.
-  const L = fs.existsSync(path.join(UI, 'local.html')) ? { cmd: 'watch', page: '/local', banner: true, home: fs.readFileSync(path.join(UI, 'index.html'), 'utf8').includes('homeWait') } : fs.existsSync(path.join(UI, 'runs.html')) ? { cmd: 'runs', page: '/runs', banner: false } : null;
-  section('i', `runs index: two runs on ${L?.page}, one stops, the index exits by itself`);
-  if (!L) { na('i runs: this checkout has no local runs page'); return []; }
-  const free = await new Promise(r => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
-  const env = { E2EBOT_RUNS_IDLE_MS: '10000' };
-  const r1 = cli([L.cmd, '--port', String(free), '--no-open'], { env }); const x1 = await Promise.race([r1.closed, sleep(15000).then(() => null)]);
-  check(`i runs: first \`${L.cmd}\` exits 0 and prints the index line and the watch URL`, x1?.code === 0 && r1.out.includes(`runs index on ws://127.0.0.1:${free}/runs`) && r1.out.includes(`watch: ${SITE_ORIGIN}${L.page}?port=${free}\n`), JSON.stringify(x1) + ' ' + r1.out.slice(-200));
-  const st = await getStatus(free);
-  check('i runs: /status answers app e2ebot-runs', st?.app === 'e2ebot-runs', JSON.stringify(st));
-  const pids = listenerPid(free);
-  const r2 = cli([L.cmd, '--port', String(free), '--no-open'], { env }); const x2 = await Promise.race([r2.closed, sleep(15000).then(() => null)]);
-  const pids2 = listenerPid(free);
-  check(`i runs: second \`${L.cmd}\` finds the index, exits 0, spawns no other index`, x2?.code === 0 && pids.length === 1 && pids2.join() === pids.join(), JSON.stringify(x2) + ` pids ${pids} -> ${pids2}`);
-  let a, b, d; const allow = new Map(); // run port -> steps where its exact refusal is expected; set right before that run is stopped
-  try {
-    a = cli(['open', '--port', '0', '--no-open', P('/home?auto')], { env: { ...env, E2EBOT_INDEX_PORT: String(free), E2EBOT_LABEL: 'alpha' } });
-    b = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { ...env, E2EBOT_INDEX_PORT: String(free), E2EBOT_LABEL: 'beta' } });
-    const [pa, pb] = [await a.port, await b.port];
-    if (!check('i runs: both runs print their live port', !!pa && !!pb, `${pa} ${pb}`)) return [];
-    if (L.home) check('i runs: the runs reuse the running index (no second index)', !/runs index/.test(a.out + b.out) && listenerPid(free).join() === pids.join(), a.out.slice(-200) + b.out.slice(-200));
-    const ids = () => fs.readdirSync(path.join(STATE_DIR, 'runs')).filter(f => /^run-.*\.json$/.test(f)).map(f => JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'runs', f), 'utf8')));
-    const idOf = p => ids().find(r => r.port === p)?.runId;
-    const [ida, idb] = [idOf(pa), idOf(pb)];
-    check('i runs: both runs are in the registry', !!ida && !!idb && ida !== idb, `${ida} ${idb}`);
-    d = await openDash(free, 'runs', { exit: null }, { pathname: L.page }); const page = d.page;
-    check(`i runs: ${L.page} connected to the index`, d.connected);
-    const secs = () => page.evaluate(() => [...document.querySelectorAll('.run')].map(s => ({ head: s.querySelector('.rh')?.textContent || '', tiles: [...s.querySelectorAll('.tile canvas')].map(c => [c.width, +c.dataset.n || 0]) })));
-    const ready = await waitFor(async () => { const s = await secs(); return s.length === 2 && s.every(x => x.tiles.some(t => t[0] > 0 && t[1] > 0)) && s; }, 30000);
-    const s = ready || await secs();
-    const sa = s.find(x => x.head.includes('alpha')), sb = s.find(x => x.head.includes('beta'));
-    check('i runs: two .run sections, headers with label and runId', s.length === 2 && !!sa && !!sb && sa.head.includes(ida) && sb.head.includes(idb), JSON.stringify(s.map(x => x.head)));
-    check('i runs: each section has a tile with a drawn frame', !!ready, JSON.stringify(s.map(x => x.tiles)));
-    check('i runs: #run shows 2 runs', (await page.textContent('#run')).trim().startsWith('2 '), await page.textContent('#run'));
-    if (L.banner) { // `/` for alpha, with beta also running: the banner names the runs of this computer and links to /local
-      const db = await openDash(pa, 'banner', a, { index: free }); const bp = db.page;
-      const ban = () => bp.evaluate(() => { const b = document.getElementById('local'); return { shown: !!b && !b.hidden && b.offsetParent !== null, text: b?.querySelector('.ln')?.textContent || '', href: b?.querySelector('a')?.getAttribute('href') || '' }; });
-      const bv = await waitFor(async () => { const x = await ban(); return x.shown && x; }, 10000) || await ban();
-      check('i runs: `/` shows the local runs banner (2 runs) with a link to /local', bv.shown && bv.text === 'Tests are running on this computer (2 runs).' && bv.href === `/local?port=${free}`, JSON.stringify(bv));
-      const stv = await getStatus(free);
-      check('i runs: the banner is not counted as an index viewer', stv?.viewers === 1, JSON.stringify(stv));
-      await bp.click('#local a'); await bp.waitForURL(u => new URL(u).pathname === '/local', { timeout: 5000 }).catch(() => {});
-      const two = await waitFor(() => bp.evaluate(() => document.querySelectorAll('.run:not([hidden])').length === 2), 15000);
-      check('i runs: the banner link opens /local with both runs', new URL(bp.url()).pathname === '/local' && !!two, bp.url());
-      stopped.add(db.ctx); report('runs banner', db.issues); await db.ctx.close(); d.issues.push(...db.issues);
-    }
-    // Stopping a run closes its live socket while the page may still retry it: those WebSocket failures (this step, that port) are expected.
-    d.step('runs after stop');
-    allow.set(pb, new Set(['runs after stop', 'runs after alpha stop'])); const exb = await stop(b);
-    check('i runs: beta SIGINT exits 130, no leftover process', exb?.code === 130 && !b.leftover.length, JSON.stringify(exb) + ' leftover=' + b.leftover);
-    const gone = await waitFor(async () => { const x = await secs(); return x.length === 1 && x; }, 8000);
-    check('i runs: the beta section disappears, alpha stays', !!gone && gone[0].head.includes('alpha') && !gone[0].head.includes('beta'), JSON.stringify(gone));
-    const n0 = (await secs())[0]?.tiles[0]?.[1] || 0;
-    check('i runs: alpha keeps getting frames', !!await waitFor(async () => ((await secs())[0]?.tiles[0]?.[1] || 0) > n0, 8000), `n0=${n0}`);
-    // The single-run page still works for alpha.
-    const d1 = await openDash(pa, 'single run', a, { index: free });
-    check('i runs: single-run page `/` connected to alpha', d1.connected);
-    check('i runs: single-run page draws a frame', !!await waitFor(async () => (await snap(d1.page)).some(painted), 15000));
-    check('i runs: single-run page shows the run id', !!await waitFor(async () => (await d1.page.textContent('#run')).includes(ida), 5000), await d1.page.textContent('#run'));
-    if (L.home) {
-      const solo = await waitFor(() => d1.page.evaluate(() => { const b = document.getElementById('local'); return b.querySelector('.ln').textContent === 'Tests are running on this computer (1 run).' && !b.hidden && b.offsetParent !== null; }), 8000);
-      check('i runs: the banner shows when the index lists only this page\'s run', !!solo, await d1.page.evaluate(() => document.getElementById('local').outerHTML.slice(0, 200)));
-    } else if (L.banner) {
-      const solo = await waitFor(() => d1.page.evaluate(() => { const b = document.getElementById('local'); return b.querySelector('.ln').textContent.includes('(1 run)') && b.hidden; }), 8000);
-      check('i runs: no banner when the index lists only this page\'s run', !!solo, await d1.page.evaluate(() => document.getElementById('local').outerHTML.slice(0, 200)));
-    }
-    stopped.add(d1.ctx); report('runs single', d1.issues); await d1.ctx.close(); d.issues.push(...d1.issues);
-    // The bare / (no ?port=): never streams a run; with a run listed it says so under the banner, with none it is the start page.
-    let home = null;
-    if (L.home) {
-      const hctx = await dashBrowser.newContext(), hp = await hctx.newPage(), hIssues = [], sockets = []; home = { ctx: hctx, page: hp, issues: hIssues };
-      const hnote = s => { if (!stopped.has(hctx)) hIssues.push('[home] ' + s); };
-      hp.on('console', m => { if (['error', 'warning'].includes(m.type())) hnote(`console.${m.type()}: ${m.text()}`); });
-      hp.on('pageerror', e => hnote('pageerror: ' + e.message)); hp.on('requestfailed', r => hnote(`requestfailed: ${r.url()} ${r.failure()?.errorText}`));
-      hp.on('response', r => { if (r.status() >= 400) hnote(`http ${r.status()}: ${r.url()}`); }); hp.on('websocket', ws => sockets.push(ws.url()));
-      await hp.goto(`${SITE_ORIGIN}/?index=${free}`);
-      const view = () => hp.evaluate(() => { const b = document.getElementById('local'), vis = id => { const e = document.getElementById(id); return !!e && getComputedStyle(e).display !== 'none'; };
-        return { state: document.body.dataset.state, idle: vis('es-idle'), title: [...document.querySelectorAll('#es-idle h2')].filter(h => getComputedStyle(h).display !== 'none').map(h => h.textContent).join('|'), banner: !b.hidden && b.offsetParent !== null, text: b.querySelector('.ln').textContent, href: b.querySelector('a').getAttribute('href'), tiles: document.querySelectorAll('.tile, canvas').length,
-          wait: [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|'), cmd: document.querySelector('#es-idle .run-cmd')?.textContent }; });
-      const hv = await waitFor(async () => { const x = await view(); return x.state === 'idle' && x.banner && x; }, 10000) || await view();
-      check('i runs: bare `/` with a run listed: the start page ("Start a bot", `npx e2ebot demo`) under the banner (1 run, link to /local)', hv.idle && hv.title === 'Start a bot' && hv.cmd === 'npx e2ebot demo' && hv.text === 'Tests are running on this computer (1 run).' && hv.href === `/local?port=${free}`, JSON.stringify(hv));
-      await sleep(1500);
-      check('i runs: bare `/` streams nothing: no tile, only a peek socket to the index', (await view()).tiles === 0 && sockets.length > 0 && sockets.every(u => u === `ws://127.0.0.1:${free}/runs?peek=1`), JSON.stringify(sockets));
-      check('i runs: bare `/` is not counted as an index viewer', (await getStatus(free))?.viewers === 1, JSON.stringify(await getStatus(free)));
-    }
-    d.step('runs after alpha stop');
-    allow.set(pa, new Set(['runs after alpha stop'])); const exa = await stop(a);
-    check('i runs: alpha SIGINT exits 130, no leftover process', exa?.code === 130 && !a.leftover.length, JSON.stringify(exa) + ' leftover=' + a.leftover);
-    check('i runs: no run left -> state none', !!await waitFor(() => page.evaluate(() => document.body.dataset.state === 'none' && !document.querySelector('.run')), 8000), await page.evaluate(() => document.body.dataset.state));
-    if (home) {
-      const hv = await waitFor(() => home.page.evaluate(() => { const b = document.getElementById('local'), w = [...document.querySelectorAll('#es-idle .muted')].filter(p => getComputedStyle(p).display !== 'none').map(p => p.textContent).join('|');
-        return document.body.dataset.state === 'idle' && b.hidden && getComputedStyle(document.getElementById('es-idle')).display !== 'none' && { wait: w, cmd: document.querySelector('#es-idle .run-cmd').textContent, title: [...document.querySelectorAll('#es-idle h2')].filter(h => getComputedStyle(h).display !== 'none').map(h => h.textContent).join('|') }; }), 8000);
-      check('i runs: bare `/` with no run: "No bot running", `npx e2ebot demo`, waits on the index port, no banner', !!hv && hv.title === 'No bot running' && hv.cmd === 'npx e2ebot demo' && hv.wait.includes(`127.0.0.1:${free}`) && hv.wait.includes('runs index'), JSON.stringify(hv));
-      d.issues.push(...home.issues); report('runs home', home.issues);
-    }
-    stopped.add(d.ctx); await d.ctx.close(); // a viewer keeps the index alive: close the page, then the index must go idle and exit
-    // A `/` page left open (it peeks at the index) must not keep the index alive. Its failed peeks once the index is gone are expected: not collected.
-    let pctx = null;
-    if (home) { stopped.add(home.ctx); pctx = home.ctx; } else if (L.banner) { pctx = await dashBrowser.newContext(); await (await pctx.newPage()).goto(`${SITE_ORIGIN}/?port=${NO_INDEX}&index=${free}`); }
-    const exited = await waitFor(() => listenerPid(free).length === 0, 40000, 500);
-    check(`i runs: the index exits by itself when idle${pctx ? ' (a `/` page peeking at it stays open)' : ''}`, !!exited, 'pids ' + listenerPid(free));
-    await pctx?.close();
-    if (L.home) { // a run with no index listening starts one in the background; it lists the run and exits by itself once idle
-      const free2 = await new Promise(r => { const x = http.createServer(); x.listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => r(p)); }); });
-      const g = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { E2EBOT_RUNS_IDLE_MS: '5000', E2EBOT_INDEX_PORT: String(free2), E2EBOT_LABEL: 'gamma' } });
-      const pg = await g.port;
-      const re2 = new RegExp(`runs index started on port ${free2} \\(pid \\d+\\)`); // the index starts asynchronously: wait for its line
-      const started = !!pg && await waitFor(() => re2.test(g.out), 10000);
-      check('i runs: a run starts the runs index when none listens', started, g.out.slice(-300));
-      const sg = await waitFor(async () => { const x = await getStatus(free2); return x?.runs === 1 && x; }, 10000);
-      check('i runs: that index lists the run and allows the dashboard origin', !!sg && sg.origins?.includes(SITE_ORIGIN), JSON.stringify(sg));
-      const exg = await stop(g);
-      check('i runs: gamma SIGINT exits 130, no leftover process (the index is not its child)', exg?.code === 130 && !g.leftover.some(p => !indexPids.has(p)), JSON.stringify(exg) + ' leftover=' + g.leftover);
-      check('i runs: the auto-started index exits by itself when idle', !!await waitFor(() => listenerPid(free2).length === 0, 30000, 500), 'pids ' + listenerPid(free2));
-    }
-    const left = execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => l.includes('__runs-serve') && l.includes(` ${free}`));
-    check('i runs: no e2ebot index process left', left.length === 0, left.join('|'));
-  } finally {
-    for (const h of [a, b]) if (h) await stop(h).catch(() => {});
-    killIndexes();
-  }
-  // Failed WebSocket connects to a run port after that run stopped (page retries before the index drops the run): expected, narrow.
-  const okIssue = i => { const step = i.match(/^\[([^\]]*)\]/)?.[1]; return [...allow].some(([p, steps]) => steps.has(step) && isRefusal(i.replace(/^\[[^\]]*\] console\.(error|warning): /, ''), `ws://127.0.0.1:${p}/live`)); };
-  const issues = d.issues.filter(i => !okIssue(i));
-  report('runs', issues); await d.ctx.close().catch(() => {}); return issues;
-}
-
-
 // ---- j. hub mode (the default since 0.8) ----
 const HUB_ENV = dir => ({ E2EBOT_STATE_DIR: dir, E2EBOT_HUB_PORT: '0' });
 const hubInfo = dir => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'ui.json'), 'utf8')); } catch { return null; } };
@@ -940,13 +803,12 @@ console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO,
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioRuns, scenarioHub]) {
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub]) {
     cur = null;
     try { all.push(...((await sc()) || [])); } catch (e) { if (cur) cur.status = 'crashed'; else { section('?', sc.name); cur.status = 'crashed'; } check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
   }
 } finally {
   for (const p of started) if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
-  killIndexes();
   await dashBrowser?.close().catch(() => {}); for (const s of servers) { s.closeAllConnections?.(); s.close(); }
 }
 // Any dashboard console error/warning, pageerror, failed request or HTTP >= 400 fails the run, except these (expected noise):

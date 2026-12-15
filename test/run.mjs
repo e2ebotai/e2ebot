@@ -287,8 +287,7 @@ test('b3 r3 #4 E2EBOT_INDEX_PORT is read only where the index lives: hub-mode me
     process.env.E2EBOT_LEGACY_LIVE = '1';
     assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: '4000' }).indexPort, 4000, 'legacy mode keeps it'); assert.throws(() => mergeOptions({}, { E2EBOT_INDEX_PORT: 'x' }), /invalid port/);
   } finally { if (old === undefined) delete process.env.E2EBOT_LEGACY_LIVE; else process.env.E2EBOT_LEGACY_LIVE = old; }
-  // watch and a direct __runs-serve still use it
-  const w = await cli(['watch', '--no-open'], { E2EBOT_INDEX_PORT: 'x' }); assert.equal(w.status, 2); assert.match(w.stderr, /invalid port/);
+  // a direct __runs-serve still uses it
   const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
   try {
     const d = await cli(['__runs-serve'], { E2EBOT_INDEX_PORT: String(hold.address().port), E2EBOT_RUNS_IDLE_MS: '600000' });
@@ -1951,25 +1950,6 @@ test('runs index: listen rejects with EADDRINUSE', async () => {
   try { await assert.rejects(createRunsIndex({ port: hold.address().port }).listen(), { code: 'EADDRINUSE' }); } finally { await new Promise(r => hold.close(r)); }
 });
 
-test('CLI watch: starts the index detached, a second call reuses it, a foreign server on the port is refused', async () => {
-  const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
-  const free = await new Promise(r => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
-  const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = (port, cmd = 'watch') => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, cmd, '--no-open', '--port', String(port)], { env }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
-  const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
-  try {
-    let r = await run(hold.address().port); assert.equal(r.code, 1); assert.match(r.out, /port \d+ is in use by another program/);
-    r = await run(free); assert.equal(r.code, 0, r.out); assert.match(r.out, new RegExp(`runs index on ws://127.0.0.1:${free}/runs`)); assert.match(r.out, new RegExp(`watch: ${ORIGIN}/local\\?port=${free}\\n`));
-    assert.equal((await status(free)).app, 'e2ebot-runs');
-    r = await run(free); assert.equal(r.code, 0, r.out); assert.doesNotMatch(r.out, /runs index started/, 'the index is reused');
-    r = await run(free, 'runs'); assert.equal(r.code, 2, r.out); assert.match(r.out, /unknown command "runs"/, 'the old name is gone');
-  } finally {
-    await new Promise(r => hold.close(r));
-    killIndex();
-    await until(async () => !(await status(free)), 5000, 'index stopped');
-  }
-});
-
 test('registry: an unsafe run id is not registered (no file outside the runs dir, no file at all)', () => withState(async dir => {
   const out = path.join(dir, 'x.json'); fs.writeFileSync(out, 'keep');
   for (const id of ['../x', '..', '.', '.hidden', '.tmp-1-aaaaaaaaaaaaaaaa', 'a/b', 'a'.repeat(65), '']) {
@@ -2066,22 +2046,6 @@ test('runs index: a viewer that misses a pong is terminated; /status has stateHa
     await until(() => idled, 5000, 'idle exit');
   } finally { await idx.close(); }
 }));
-
-test('CLI watch: --port 0 is refused; an index with another state dir or origin is refused', async () => {
-  const env = { ...process.env, E2EBOT_RUNS_IDLE_MS: '600000' };
-  const run = (args, e = env) => new Promise(res => { let out = ''; const p = spawn(process.execPath, [BIN, 'watch', '--no-open', ...args], { env: e }); const got = d => { out += d; noteIdx(out); }; p.stdout.on('data', got); p.stderr.on('data', got); p.on('close', code => res({ code, out })); });
-  let r = await run(['--port', '0']); assert.equal(r.code, 2); assert.match(r.out, /watch needs a fixed port \(1-65535\)/);
-  const free = await new Promise(res => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
-  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sa-')), dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-sb-'));
-  try {
-    r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirA }); assert.equal(r.code, 0, r.out);
-    r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirB }); assert.equal(r.code, 1); assert.match(r.out, /another state dir/);
-    r = await run(['--port', String(free)], { ...env, E2EBOT_STATE_DIR: dirA, E2EBOT_ORIGINS: 'https://other.test' }); assert.equal(r.code, 1); assert.match(r.out, /does not allow https:\/\/other\.test/);
-  } finally {
-    killIndex();
-    fs.rmSync(dirA, { recursive: true, force: true }); fs.rmSync(dirB, { recursive: true, force: true });
-  }
-});
 
 test('liveView: starts the runs index when none listens, reuses it, warns on a foreign port; not with register:false or indexPort 0', () => withState(async () => {
   const freePort = () => new Promise(r => { const x = http.createServer().listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => r(p)); }); });
@@ -5000,4 +4964,30 @@ test('app window W7: bare CLI with --no-open prints a link that redeems, then st
     if (k) { const bye = new Promise(r => k.ws.once('message', r)); k.ws.send('{"t":"stop","reason":"cli"}'); await bye; await until(() => !fs.existsSync(path.join(dir, 'ui.json')), 5000, 'hub gone'); }
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const cliHub = dir => ({ ...process.env, E2EBOT_STATE_DIR: dir, E2EBOT_HUB_PORT: '0', E2EBOT_OPEN: '0' });
+const cliOut = (args, env) => new Promise((res, rej) => { const c = spawn(process.execPath, [BIN, ...args], { env }); let o = '', e = ''; c.stdout.on('data', d => { o += d; }); c.stderr.on('data', d => { e += d; }); c.on('exit', code => res({ code, o, e })); setTimeout(() => { c.kill(); rej(new Error('CLI took over 15 s')); }, 15000).unref(); });
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('CLI stop: no hub exits 0; a running hub stops (pid gone, port closed, stopped.json); bad usage exits 2', async () => {
+  const dir = hubDir(), env = cliHub(dir);
+  try {
+    let r = await cliOut(['stop'], env); assert.equal(r.code, 0, r.e); assert.match(r.o, /\[e2ebot\] no hub running/);
+    for (const a of [['stop', 'x'], ['stop', '--no-open'], ['stop', '--port', '3000']]) assert.equal((await cliOut(a, env)).code, 2, a.join(' '));
+    r = await cliOut(['--no-open'], env); assert.equal(r.code, 0, r.e);
+    const m = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(r.o); assert.ok(m, r.o); const port = Number(m[1]);
+    const pid = JSON.parse(fs.readFileSync(path.join(dir, 'ui.json'), 'utf8')).pid; assert.ok(alive(pid));
+    r = await cliOut(['stop'], env); assert.equal(r.code, 0, r.e); assert.match(r.o, new RegExp(`\\[e2ebot\\] hub stopped \\(pid ${pid}\\)`));
+    assert.ok(!alive(pid), 'hub pid gone'); assert.ok(fs.existsSync(path.join(dir, 'stopped.json')), 'stopped.json');
+    await assert.rejects(new Promise((res, rej) => { const s = net.connect(port, '127.0.0.1', () => { s.destroy(); res(); }); s.on('error', rej); }), 'port closed');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('CLI watch alias: prints the deprecation line and a #t= link like the bare command', async () => {
+  const dir = hubDir(), env = cliHub(dir);
+  try {
+    const r = await cliOut(['watch', '--no-open'], env); assert.equal(r.code, 0, r.e);
+    assert.match(r.e, /\[e2ebot\] "watch" is deprecated; use "npx e2ebot"/); assert.match(r.o, /UI link \(single use, 60 s\): http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{22}/);
+  } finally { await cliOut(['stop'], env).catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); }
 });
