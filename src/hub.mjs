@@ -25,6 +25,8 @@ const FILES = {
   '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'],
   '/dashboard.js': ['dashboard.js', 'text/javascript'], '/dashboard.css': ['dashboard.css', 'text/css'],
 };
+// The hub marks the page it serves: dashboard.js then runs in hub mode. The file on disk has no marker (the Pages site never does).
+const MODE_ANCHOR = '<meta charset="utf-8">', MODE_MARKER = '<meta name="e2ebot-mode" content="hub">';
 const HEX32 = /^[0-9a-f]{32}$/;
 
 const STOPPED_KEEP = 16, STOPPED_MAX = 4096;
@@ -122,6 +124,11 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
       const f = Object.hasOwn(FILES, p) ? FILES[p] : null;
       if (!f) return reply(res, 404);
       let body; try { body = fs.readFileSync(new URL(f[0], UI)); } catch { return reply(res, 404); }
+      if (f[0] === 'index.html') { // an exact replace: any other count of the anchor is a broken file
+        const text = body.toString('utf8');
+        if (text.split(MODE_ANCHOR).length !== 2) return reply(res, 500);
+        body = Buffer.from(text.replace(MODE_ANCHOR, () => MODE_ANCHOR + MODE_MARKER));
+      }
       reply(res, 200, f[1], req.method === 'HEAD' ? undefined : body);
     };
     // requireHostHeader off: a request without Host reaches rawCheck (421) instead of Node's headerless 400.

@@ -729,11 +729,32 @@ async function hubStop(dir) { // the CLI's own stop path: /ctl stop
   if (k) k.ws.send('{"t":"stop","reason":"cli"}');
   return !!await waitFor(() => hubPids(dir).length === 0, 10000, 200);
 }
+// The hub's dashboard page: a ticket from /ctl, a new context, the openDash listeners and a recorder (socket constructions, first sent type, draws per canvas).
+async function openHubDash(dir, hash) {
+  const { connectHub } = await import(pathToFileURL(path.join(REPO, 'src/hub-auth.mjs')).href);
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
+  const t = await new Promise(r => { k.ws.once('message', d => r(JSON.parse(d.toString()))); k.ws.send('{"t":"ticket"}'); });
+  const port = k.info.port; k.ws.close();
+  const ctx = await dashBrowser.newContext(), issues = [], page = await ctx.newPage();
+  await ctx.addInitScript(() => { const R = window.__rec = { ctor: [], out: [], sock: null }, O = window.WebSocket, D = CanvasRenderingContext2D.prototype.drawImage;
+    window.WebSocket = function (u, p) { const ws = p === undefined ? new O(u) : new O(u, p); R.ctor.push(u); R.sock = ws; const s = ws.send.bind(ws);
+      ws.send = d => { try { R.out.push(JSON.parse(d).t); } catch {} return s(d); }; return ws; };
+    Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); window.WebSocket.prototype = O.prototype;
+    CanvasRenderingContext2D.prototype.drawImage = function (...a) { this.canvas.dataset.n = (+this.canvas.dataset.n || 0) + 1; (this.canvas.__d ||= []).push(performance.now()); return D.apply(this, a); }; });
+  const d = { ctx, page, issues, port, step: 'j', allow: false };
+  page.on('console', m => { if (['error', 'warning'].includes(m.type()) && !(d.allow && /WebSocket|ERR_/.test(m.text()))) issues.push(`[${d.step}] console.${m.type()}: ${m.text()}`); });
+  page.on('pageerror', e => issues.push(`[${d.step}] pageerror: ${e.message}`));
+  page.on('requestfailed', r => { if (!d.allow) issues.push(`[${d.step}] requestfailed: ${r.url()} ${r.failure()?.errorText}`); });
+  page.on('response', r => { if (r.status() >= 400) issues.push(`[${d.step}] http ${r.status()}: ${r.url()}`); });
+  await page.goto(`http://127.0.0.1:${port}/${hash ?? '#t=' + t.v}`);
+  d.state = () => page.evaluate(() => document.body.dataset.state); d.waitState = (s, ms = 15000) => waitFor(async () => (await d.state()) === s, ms, 100);
+  return d;
+}
 async function scenarioHub() {
   section('j', 'hub mode: runs stream through the hub (take, input, block, hub loss, stop, exit codes, demo --no-ui)');
   if (!fs.existsSync(path.join(REPO, 'src/hub.mjs'))) return na('this checkout has no hub (before 0.8)');
   const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')); const logf = path.join(dir, 'run.jsonl'), trace1 = path.join(dir, 'trace.txt');
-  let u, h, ui, th;
+  let u, h, ui, th, dpg, dp2;
   try {
     // The test-owned launcher starts the first hub (its inbound trace: role and kind only); the run adopts it. A hub started later after the SIGKILL is the CLI's own and is not traced.
     th = spawn(process.execPath, [path.join(REPO, 'test/hub-trace.mjs'), dir, trace1], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: 'ignore' });
@@ -774,6 +795,30 @@ async function scenarioHub() {
     check('j hub: the JSONL log has no text of the blocked tab', !log.includes('secret-login-log'), '');
     const inp = log.split('\n').filter(l => l.includes('node:input')).length;
     check('j hub: the log shows node:input events (kind only)', inp > 0 && !/"x":0\.5/.test(log.split('\n').filter(l => l.includes('node:input')).join('')), 'inputs ' + inp);
+    // J1-J6: the dashboard page of the hub (the Node client released the lease first)
+    dpg = await openHubDash(dir); const dp = dpg;
+    const live = await dp.waitState('live'), tiles = () => dp.page.locator('section.run .tile').count();
+    check('j hub J1: the page reaches live, the run section is visible, one tile per tab', !!live && await dp.page.locator('section.run').first().isVisible() && !!await waitFor(async () => (await tiles()) === 2, 15000, 100), 'state ' + await dp.state() + ' tiles ' + await tiles());
+    const clickN = () => dp.page.evaluate(() => +([...document.querySelectorAll('.tile:not(.blocked) canvas')][0]?.dataset.n || 0));
+    check('j hub J2: the /click tile is painted (draw count > 0)', !!await waitFor(async () => (await clickN()) > 0, 15000, 100), 'draws ' + await clickN());
+    const bl = await dp.page.evaluate(() => { const t = document.querySelector('.tile.blocked'); return t && { text: t.innerText, w: t.querySelector('canvas').width, n: +(t.querySelector('canvas').dataset.n || 0), html: document.documentElement.outerHTML }; });
+    check('j hub J3: blocked tile shows the origin plus /login only; canvas width 0; no draws; no secret in page text or attributes', !!bl && /\/login/.test(bl.text) && !/secret|Login/.test(bl.text) && bl.w === 0 && bl.n === 0 && !/secret-login-log/.test(bl.html), JSON.stringify(bl && { ...bl, html: bl.html.length }));
+    const nClicks = () => (fs.readFileSync(logf, 'utf8').match(/clicked-ctl/g) || []).length, l0 = fs.existsSync(logf) ? nClicks() : 0;
+    await dp.page.locator('section.run button.take').first().dispatchEvent('click');
+    const took = await waitFor(() => dp.page.evaluate(() => document.querySelectorAll('section.run .row.ctl').length === 1), 10000, 100);
+    const n0 = await clickN(), moved = await waitFor(async () => (await clickN()) > n0 + 1, 10000, 100); await sleep(500);
+    const cv = dp.page.locator('section.run .row.ctl canvas').first(), bb = await cv.boundingBox().catch(() => null);
+    if (bb) await cv.click({ position: { x: bb.width / 2, y: bb.height * 0.65 } }).catch(() => {});
+    const clicked = await waitFor(() => nClicks() > l0, 15000, 200);
+    await dp.page.locator('section.run button.take').first().dispatchEvent('click');
+    const gave = await waitFor(() => dp.page.evaluate(() => document.querySelectorAll('section.run .row.ctl').length === 0), 10000, 100);
+    check('j hub J4: the page takes the /click tile, a click in the picture gives a new clicked-ctl line, give back ends control', !!took && !!moved && !!clicked && !!gave, JSON.stringify({ took, moved, clicked, gave }));
+    dp.step = 'J5'; await dp.page.reload(); const re = await dp.waitState('live');
+    check('j hub J5: reload reaches live; the first sent type is session', !!re && (await dp.page.evaluate(() => window.__rec.out[0])) === 'session', JSON.stringify(await dp.page.evaluate(() => window.__rec.out.slice(0, 3))));
+    dp.step = 'J6'; dp.allow = true; await dp.page.evaluate(() => window.__rec.sock.close()); const lost = await dp.waitState('hub-lost', 5000), back = await dp.waitState('live', 15000);
+    const again1 = await waitFor(async () => (await clickN()) > 0, 15000, 100);
+    check('j hub J6: a closed socket gives hub-lost, then live; the /click tile paints again', !!lost && !!back && !!again1, JSON.stringify({ lost, back, again1 }));
+    await dp.ctx.close(); // the hub SIGKILL below must not count as a page error
     // hub loss: SIGKILL the hub; the run goes on and says so
     process.kill(ui.pid, 'SIGKILL');
     check('j hub: hub SIGKILL: the run prints that the UI is lost and keeps running', !!await waitFor(() => /e2ebot UI lost; reconnecting/.test(h.out), 15000, 100) && !h.exit, h.out.slice(-300));
@@ -788,9 +833,13 @@ async function scenarioHub() {
     { const tr = traceOf(trace1); // after the run exit; /run and /ctl positive controls, then no show
       check('j hub: the run never sent a show message (inbound trace of the first hub: /run and /ctl each have lines, none is show; the UI sent none)', tr.some(l => l.startsWith('run ')) && tr.some(l => l.startsWith('ctl ')) && !tr.some(l => / show$/.test(l)) && !u.msgs.some(m => m.t === 'show'), tr.join('|').slice(0, 300)); }
     check('j hub: SIGINT exits 130 without a forced kill; the hub (detached, not its child) is the only thing left', ex?.code === 130 && !h.forced && h.leftover.every(p => hubPids(dir).includes(p)), JSON.stringify(ex) + ' ' + h.leftover);
-    check('j hub: stop through /ctl ends the new hub and closes its port', await hubStop(dir) && !!again && !await portOpen(again.port), 'pids ' + hubPids(dir));
+    dp2 = await openHubDash(dir); dp2.step = 'J7'; const live2 = await waitFor(async () => ['live', 'hub-none'].includes(await dp2.state()), 15000, 100); // the run has ended: the new hub lists no run
+    const stopOk = await hubStop(dir); dp2.allow = true; const hs = await dp2.waitState('hub-stopped', 10000), c0 = await dp2.page.evaluate(() => window.__rec.ctor.length); await sleep(3000);
+    check('j hub J7: /ctl stop gives hub-stopped and no socket is constructed over 3 s', !!live2 && stopOk && !!hs && (await dp2.page.evaluate(() => window.__rec.ctor.length)) === c0, JSON.stringify({ live2, stopOk, hs }));
+    check('j hub J8: no console error or warning, page error or failed request in J1-J7 (the J6 transport error excepted)', !dpg.issues.length && !dp2.issues.length, JSON.stringify([...dpg.issues, ...dp2.issues]).slice(0, 600));
+    check('j hub: stop through /ctl ends the new hub and closes its port', stopOk && !!again && !await portOpen(again.port), 'pids ' + hubPids(dir));
     check('j hub case 1: no survivor of its state dir', hubPids(dir).length === 0 && h.leftover.every(p => !alive(p) || hubPids(dir).includes(p)), '');
-  } finally { u?.ws?.terminate(); if (h) await survivors('case 1', dir, [h]); if (h) await stop(h).catch(() => {}); try { th?.kill('SIGKILL'); } catch {} await reap(dir); }
+  } finally { u?.ws?.terminate(); await dpg?.ctx.close().catch(() => {}); await dp2?.ctx.close().catch(() => {}); if (h) await survivors('case 1', dir, [h]); if (h) await stop(h).catch(() => {}); try { th?.kill('SIGKILL'); } catch {} await reap(dir); }
   // stop through /ctl: a new run starts a new hub; the stop ends it and the port closes
   const dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
   const h2 = cli(['open', P('/static')], { hub: true, env: HUB_ENV(dir2) });
@@ -838,16 +887,23 @@ async function scenarioHub() {
   } finally { await survivors('case 5', dir5, [h5]); await stop(h5).catch(() => {}); await reap(dir5); }
   // 8 tabs: every tab keeps a frame floor and a bounded gap
   const dir6 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), h6 = cli(['open', ...Array(8).fill(P('/slow'))], { hub: true, env: HUB_ENV(dir6) });
-  let u6;
+  let u6, d6;
   try {
     await waitFor(() => /streaming to the e2ebot UI/.test(h6.out), 60000, 100); u6 = await uiClient(dir6);
     await waitFor(() => Object.keys(u6.frames).length >= 8, 30000, 200); const t0 = Date.now(); await sleep(10000); const t1 = Date.now();
     const rows = Object.entries(u6.frames).map(([id, f]) => { const ts = f.ts.filter(t => t >= t0 && t <= t1); return { id, n: ts.length, head: ts.length ? ts[0] - t0 : 99999, tail: ts.length ? t1 - ts.at(-1) : 99999, gap: ts.length > 1 ? Math.max(...ts.slice(1).map((t, i) => t - ts[i])) : 99999 }; }); // both edges of the window are measured
     check('j hub 8 tabs: all 8 tabs stream', rows.length === 8, JSON.stringify(rows));
+    d6 = await openHubDash(dir6); d6.step = '8 tiles'; await d6.waitState('live');
+    const warm = await waitFor(() => d6.page.evaluate(() => { const c = [...document.querySelectorAll('.tile canvas')]; return c.length === 8 && c.every(k => (k.__d || []).length >= 1); }), 30000, 200);
+    const w0 = await d6.page.evaluate(() => performance.now()); await sleep(10000); const w1 = await d6.page.evaluate(() => performance.now());
+    const prow = await d6.page.evaluate(([a, b]) => [...document.querySelectorAll('.tile canvas')].map(k => { const ts = (k.__d || []).filter(t => t >= a && t <= b), g = [a, ...ts, b].map((t, i, r) => i ? t - r[i - 1] : 0); return { n: ts.length, rate: +(ts.length / ((b - a) / 1000)).toFixed(1), gap: Math.round(Math.max(...g)) }; }), [w0, w1]);
+    check('j hub 8 tabs: the page paints each of 8 tiles >= 20 times in 10 s with a max gap <= 2 s (edges included); rate per tile reported', !!warm && prow.length === 8 && prow.every(r => r.n >= 20 && r.gap <= 2000) && !d6.issues.length, JSON.stringify(prow) + JSON.stringify(d6.issues).slice(0, 300));
+    console.log('[e2e] 8-tile rates (draws/s): ' + prow.map(r => r.rate).join(' '));
+    await d6.ctx.close();
     check('j hub 8 tabs: each tab has >= 2 frames/s (20 in 10 s), a max gap <= 2 s, and frames within 2 s of both window edges', rows.every(r => r.n >= 20 && r.gap <= 2000 && r.head <= 2000 && r.tail <= 2000), JSON.stringify(rows));
     u6.ws.terminate(); const x6 = await stop(h6);
     check('j hub case 6: SIGINT exits 130 without a forced kill; hub stops, no survivor', x6?.code === 130 && !h6.forced && await hubStop(dir6) && hubPids(dir6).length === 0, JSON.stringify(x6));
-  } finally { u6?.ws?.terminate(); await survivors('case 6', dir6, [h6]); await stop(h6).catch(() => {}); await reap(dir6); }
+  } finally { u6?.ws?.terminate(); await d6?.ctx.close().catch(() => {}); await survivors('case 6', dir6, [h6]); await stop(h6).catch(() => {}); await reap(dir6); }
   // Playwright Test fixture: two workers stream two runs to one hub
   const dir7 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), pwDir = fs.mkdtempSync(path.join(REPO, 'test/.tmp-e2e-')); let pw7, u7;
   try {

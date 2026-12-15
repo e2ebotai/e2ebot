@@ -12,6 +12,7 @@ main{flex:1;min-height:0;overflow:auto;position:relative;display:flex;flex-direc
 /* Empty states: one per body[data-state]; the idle one only while no run is on screen. */
 .empty{display:none;flex:1;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:48px 24px;max-width:620px;margin:0 auto}
 body[data-state=prompt] #es-prompt,body[data-state=none] #es-none,body[data-state=denied] #es-denied,body[data-state=unknown] #es-unknown,body[data-state=badport] #es-badport,
+body[data-state=hub-noauth] #es-hub-noauth,body[data-state=hub-auth] #es-hub-auth,body[data-state=hub-replaced] #es-hub-replaced,body[data-state=hub-stopped] #es-hub-stopped,body[data-state=hub-lost] #es-hub-lost,body[data-state=hub-none] #es-hub-none,
 body[data-state=connecting]:not(.has-cards) #es-connecting,body[data-state=live]:not(.has-cards) #es-connecting,body[data-state=idle]:not(.has-cards) #es-idle{display:flex}
 .empty h2{font-size:22px;margin:16px 0 8px;color:#f2f2f2}
 .empty p{margin:6px 0;color:#c8c8c8}
@@ -70,6 +71,7 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 .reload{flex:none;padding:0 8px;border-radius:5px;border:1px solid #444;background:#2e2e2e;color:#ddd;font-size:14px;line-height:18px}.reload:hover:not(:disabled){background:#3a3a3a}.reload:disabled{opacity:.4;cursor:default}.reload[hidden]{display:none}
 /* Control: the controlled window's active tile fills the area under the header; other rows and tiles are hidden. */
 body.has-ctl .row:not(.ctl){display:none}body.has-ctl #grid{padding:0;gap:0;overflow:hidden}
+body.has-ctl .run{display:none}body.has-ctl .run:has(.row.ctl){display:flex;flex:1;min-height:0;gap:0}body.has-ctl .run>.row.ctl{height:auto}
 .row.ctl{flex:1;min-height:0;border-color:#f59e0b;border-radius:0;box-shadow:inset 0 0 0 2px #f59e0b55}
 .row.ctl .tiles{padding:0;gap:0;overflow:hidden}.row.ctl .tile:not(.active){display:none}.row.ctl .tile{min-width:0;border-radius:0;border:0;outline-color:#f59e0b}
 .row.ctl .logs{height:50px}.row.ctl canvas.active{cursor:crosshair}

@@ -4637,3 +4637,272 @@ test('guard 4 spawn: a spawn error removes the child from procs; N retries leave
     assert.equal(live._test.procs(), 0, 'no child is kept after its spawn error'); assert.ok(live._test.abortListeners() <= 2, 'abort listeners flat: ' + live._test.abortListeners());
   } finally { console.error = orig; await live.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---- hub dashboard (B4): the real dashboard page in headless Chromium against a real hub -------------------------------------
+// Browser init script: records sockets (never the field `v`), counts drawImage per canvas, wraps createImageBitmap (hold/release).
+const HUB_INIT = () => {
+  const R = window.__rec = { ctor: [], closes: [], out: [], inn: [], canv: [], cib: 0, hold: false, holdNext: false, held: [], sock: null };
+  const note = (a, d) => { if (typeof d !== 'string') return; try { const m = JSON.parse(d); R[a].push({ at: performance.now(), t: m.t, rq: m.rq, run: m.run, tabId: m.tabId, lease: m.lease, ok: m.ok, why: m.why, ep: m.ep, im: m.m }); } catch {} };
+  const O = window.WebSocket;
+  window.WebSocket = function (u, p) {
+    const ws = p === undefined ? new O(u) : new O(u, p); R.ctor.push({ url: u, at: performance.now() }); R.sock = ws; const s = ws.send.bind(ws);
+    ws.send = d => { note('out', d); return s(d); }; ws.addEventListener('message', e => note('inn', e.data)); ws.addEventListener('close', e => R.closes.push(e.code)); return ws;
+  };
+  Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }); window.WebSocket.prototype = O.prototype;
+  const D = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (...a) { const c = this.canvas; if (!R.canv.includes(c)) R.canv.push(c); (c.__d ||= []).push(performance.now()); return D.apply(this, a); };
+  const C = window.createImageBitmap;
+  window.createImageBitmap = function (...a) { R.cib++; const p = C.apply(window, a); if (R.hold || R.holdNext) { R.holdNext = false; return new Promise(res => R.held.push(() => res(p))); } return p; };
+  R.release = () => R.held.splice(0).forEach(f => f());
+};
+let jpegs; const jpegOf = async () => jpegs ||= await (async () => { const p = await browser.newPage(); try { const o = await p.evaluate(() => { const f = c => { const k = document.createElement('canvas'); k.width = 64; k.height = 48; const x = k.getContext('2d'); x.fillStyle = c; x.fillRect(0, 0, 64, 48); return k.toDataURL('image/jpeg', 0.95).split(',')[1]; }; return { red: f('#f00'), blue: f('#00f') }; }); return { red: Buffer.from(o.red, 'base64'), blue: Buffer.from(o.blue, 'base64') }; } finally { await p.close(); } })();
+const jframe = (kind, ep, fid, seq, sid, tab, jpg) => Buffer.concat([wireFrame(kind, ep, fid, seq, sid, tab, 0), jpg]);
+// A run whose snapshots answer from r.cur (tabId -> record); frames(sid) adds frames to each snapshot.
+const hubRun = async (hub, dir, o = {}) => {
+  const r = await fakeRun(hub, dir, o); r.cur = new Map((o.tabs || []).map(t => [t.tabId, t])); r.fid = 100;
+  const id = setInterval(() => { while (r.answered < r.sids.length) { const sid = r.sids[r.answered++]; r.send({ t: 'snapshot', sid, n: r.n, tabs: [...r.cur.values()], events: o.events || [] }); for (const f of r.snapFrames?.(sid) ?? o.frames?.(sid) ?? []) r.bin(f); r.send({ t: 'sync-end', sid }); } }, 20);
+  r.closed.then(() => clearInterval(id)); r.stopSync = () => clearInterval(id);
+  r.put = rec => { r.cur.set(rec.tabId, rec); r.delta({ t: 'tab', tab: rec }); };
+  r.block = (tabId, ep, url) => { r.cur.set(tabId, tabRec(tabId, ep, { url })); r.delta({ t: 'blocked', tabId, url, ep }); };
+  r.live = (tab, ep, seq, jpg) => r.bin(jframe(1, ep, ++r.fid, seq, 0, tab, jpg));
+  r.reply = (m, o2) => r.send({ t: m.t === 'take' ? 'took' : 'released', viewer: m.viewer, rq: m.rq, tabId: m.tabId, ...(m.t === 'release' && { lease: m.lease }), ok: true, ...o2 });
+  return r;
+};
+const hubTest = (name, fn, hubOpts = {}) => test(name, () => relayHub(async (hub, dir) => {
+  const pages = [], cleanups = [];
+  const page = async ({ hash, session, allow = [] } = {}) => {
+    const ctx = await browser.newContext(); await ctx.addInitScript(HUB_INIT); const pg = await ctx.newPage(); pg.errs = []; pg.allow = allow;
+    if (session) await ctx.addInitScript(s => { try { if (!sessionStorage.getItem('e2ebot.session')) sessionStorage.setItem('e2ebot.session', s); } catch {} }, session);
+    pg.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') pg.errs.push(m.text()); }); pg.on('pageerror', e => pg.errs.push(e.message));
+    pg.ctx = ctx; pages.push(pg);
+    pg.open = async h => { await pg.goto(`http://127.0.0.1:${hub.port}/${h ?? hash ?? '#t=' + await ticketOf(hub, dir)}`); return pg; };
+    pg.state = () => pg.evaluate(() => document.body.dataset.state);
+    pg.waitState = (s, ms = 8000) => pg.waitForFunction(s => document.body.dataset.state === s, s, { timeout: ms });
+    pg.rec = f => pg.evaluate(f);
+    pg.out = () => pg.evaluate(() => window.__rec.out.map(x => ({ ...x }))); pg.inn = () => pg.evaluate(() => window.__rec.inn.map(x => ({ ...x })));
+    pg.ctors = () => pg.evaluate(() => window.__rec.ctor.length); pg.draws = sel => pg.evaluate(sel => (document.querySelector(sel)?.__d?.length) || 0, sel);
+    pg.pixel = sel => pg.evaluate(sel => { const c = document.querySelector(sel), d = c.getContext('2d').getImageData(c.width >> 1, c.height >> 1, 1, 1).data; return [d[0], d[1], d[2]]; }, sel);
+    return pg;
+  };
+  const jp = await jpegOf();
+  try { await fn({ hub, dir, page, jp, cleanups }); for (const p of pages) assert.deepEqual(p.errs.filter(e => !p.allow.some(a => a.test(e))), [], 'console errors and warnings'); }
+  finally { for (const f of cleanups) await f(); for (const p of pages) await p.ctx.close().catch(() => {}); }
+}, { idleMs: 120000, ...hubOpts }));
+const tile = 'section.run .tile canvas';
+const T1 = tabRec('t1');
+
+hubTest('B4 T1: the hub marks index.html once; the file on disk has no marker', async ({ hub }) => {
+  for (const u of ['/', '/index.html']) { const r = await hubGet(hub.port, { url: u }); assert.equal(r.status, 200); assert.equal(r.body.split('<meta name="e2ebot-mode" content="hub">').length, 2, u); }
+  assert.equal(fs.readFileSync(path.join(ROOT, 'src/ui/index.html'), 'utf8').includes('e2ebot-mode'), false);
+});
+
+hubTest('B4 T2: the ticket page goes live, clears the hash, stores the session; a reload sends session only', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1], label: 'LBL' }); const p = await (await page()).open();
+  await p.waitState('live'); assert.equal(await p.evaluate(() => location.hash), ''); assert.equal((await p.out())[0].t, 'ticket');
+  assert.match(await p.evaluate(() => document.querySelector('section.run').textContent), /LBL/);
+  await p.reload(); await p.waitState('live'); const o = await p.out(); assert.equal(o[0].t, 'session'); assert.ok(!o.some(x => x.t === 'ticket'));
+  r.stopSync();
+});
+
+hubTest('B4 T3: terminal codes stop reconnects', async ({ hub, page }) => {
+  const bad = await page({ session: 'A'.repeat(43) }); await bad.open('#'); await bad.waitState('hub-auth'); assert.equal(await bad.evaluate(() => sessionStorage.getItem('e2ebot.session')), null);
+  await sleep(3000); assert.equal(await bad.ctors(), 1, 'dead session: one construction');
+  const p1 = await (await page()).open(); await p1.waitState('hub-none'); const s = await p1.evaluate(() => sessionStorage.getItem('e2ebot.session'));
+  const p2 = await page({ session: s }); await p2.open('#'); await p2.waitState('hub-none'); await p1.waitState('hub-replaced'); const n1 = await p1.ctors(); await sleep(3000); assert.equal(await p1.ctors(), n1, 'replaced: no reconnect');
+  const n2 = await p2.ctors(); await hub.close(); await p2.waitState('hub-stopped'); await sleep(3000); assert.equal(await p2.ctors(), n2, 'stopped: no reconnect');
+  p1.allow.push(/./); p2.allow.push(/./);
+});
+
+hubTest('B4 T4: a plain close gives hub-lost, then live on a new socket with session first and rq from 1', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitState('live');
+  await p.evaluate(() => window.__rec.sock.close(3001)); await p.waitState('live'); assert.equal(await p.ctors(), 2);
+  assert.equal((await p.out()).filter(x => x.t === 'session' || x.t === 'ticket').map(x => x.t).join(), 'ticket,session'); r.stopSync();
+});
+
+// A server that serves the hub's dashboard files and never speaks /ui (nothing answers the socket): the hub is "gone".
+const deadHub = async hub => {
+  const files = {}; for (const f of ['/', '/dashboard.js', '/dashboard.css']) files[f] = await hubGet(hub.port, { url: f });
+  const srv = http.createServer((q, r) => { const f = files[q.url.split('?')[0]]; if (!f) return r.writeHead(404).end(); r.writeHead(200, { 'content-type': f.headers['content-type'] }).end(f.body); });
+  srv.on('upgrade', (q, sock) => sock.destroy()); await new Promise(r => srv.listen(0, '127.0.0.1', r)); return srv;
+};
+hubTest('B4 T5: a hub that stays gone: hub-lost, then hub-auth after 2 min; no more sockets', async ({ hub, page, cleanups }) => {
+  const srv = await deadHub(hub); cleanups.push(() => new Promise(r => { srv.closeAllConnections(); srv.close(r); }));
+  const p = await page({ session: 'B'.repeat(43), allow: [/./] }); await p.clock.install(); await p.goto(`http://127.0.0.1:${srv.address().port}/`);
+  await p.waitState('hub-lost'); let last;
+  for (let i = 0; i < 80 && (await p.state()) !== 'hub-auth'; i++) { await p.clock.runFor(5000); await sleep(60); }
+  assert.equal(await p.state(), 'hub-auth'); last = await p.ctors(); await p.clock.runFor(60000); await sleep(200); assert.equal(await p.ctors(), last, 'no construction after hub-auth');
+});
+
+hubTest('B4 T6: a marked page ignores ?port=, ?index= and #control=', async ({ hub, page, cleanups }) => {
+  const hits = []; const l = [0, 0].map(() => net.createServer(s => { hits.push(1); s.destroy(); })); for (const s of l) await new Promise(r => s.listen(0, '127.0.0.1', r));
+  cleanups.push(() => { for (const s of l) s.close(); });
+  const p = await page(); await p.ctx.addInitScript(() => { window.__perm = 0; if (navigator.permissions) { const q = navigator.permissions.query; navigator.permissions.query = function (...a) { window.__perm++; return q.apply(this, a); }; } });
+  await p.goto(`http://127.0.0.1:${hub.port}/?port=${l[0].address().port}&index=${l[1].address().port}#control=x`); await p.waitState('hub-noauth'); await sleep(500);
+  assert.equal(await p.ctors(), 0); assert.equal(hits.length, 0); assert.equal(await p.evaluate(() => window.__perm), 0); assert.equal(await p.evaluate(() => location.hash), '#control=x');
+  assert.deepEqual(await p.evaluate(() => Object.keys(sessionStorage).concat(Object.keys(localStorage))), []);
+});
+
+hubTest('B4 T7: a section per run before any tab; a removed run leaves; the last gives hub-none', async ({ hub, dir, page }) => {
+  const a = await hubRun(hub, dir, { label: 'AAA' }), b = await hubRun(hub, dir, { label: 'BBB' }); const p = await (await page()).open(); await p.waitState('live');
+  assert.equal(await p.evaluate(() => document.querySelectorAll('section.run').length), 2); const tx = await p.evaluate(() => document.body.innerText); assert.ok(tx.includes('AAA') && tx.includes('BBB'));
+  a.send({ t: 'bye', reason: 'end' }); await p.waitForFunction(() => document.querySelectorAll('section.run').length === 1);
+  b.send({ t: 'bye', reason: 'end' }); await p.waitState('hub-none'); assert.match(await p.evaluate(() => document.body.innerText), /No test runs/);
+});
+
+// A raw hook on the /ui socket of the hub: api.raw sends straight to the page.
+const uiHook = () => { const h = { apis: [] }; h.uiOut = api => h.apis.push(api); h.raw = m => h.apis.at(-1).raw(typeof m === 'string' || Buffer.isBuffer(m) ? m : JSON.stringify(m)); return h; };
+
+const uiFrame = (run, ep, seq, tab, jpg) => { const R = Buffer.from(run), L = Buffer.from(tab), h = Buffer.alloc(2 + R.length + 9 + L.length); h[0] = 3; h[1] = R.length; R.copy(h, 2); h.writeUInt32BE(ep, 2 + R.length); h.writeUInt32BE(seq, 6 + R.length); h[10 + R.length] = L.length; L.copy(h, 11 + R.length); return Buffer.concat([h, jpg]); };
+const take = (p, label) => p.locator('section.run', label ? { hasText: label } : undefined).locator('button.take').dispatchEvent('click');
+const owner = p => p.evaluate(() => document.querySelectorAll('section.run .row.ctl').length);
+const logs = p => p.evaluate(() => document.querySelector('.logs')?.textContent ?? '');
+const isBlue = px => px[2] > 180 && px[0] < 80;
+const tclick = p => p.locator(tile).first().click();
+
+{ const h = uiHook(); hubTest('B4 T8: a delta with n <= conn.n is ignored; a later n is applied', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitState('live'); await p.waitForSelector('.ttl');
+  const send = (n, title) => h.raw({ t: 'tab', run: r.conn, n, tab: { ...T1, title } });
+  send(0, 'STALE'); await sleep(300); assert.equal(await p.evaluate(() => document.querySelector('.ttl').textContent), 't1');
+  send(5, 'FRESH'); await p.waitForFunction(() => document.querySelector('.ttl').textContent === 'FRESH');
+}, { _test: h }); }
+
+{ const h = uiHook(); hubTest('B4 T9: a blocked tab keeps nothing of the open one, also after it closes', async ({ hub, dir, page, jp }) => {
+  const rec = tabRec('t1', 0, { url: 'https://app.test/SECRET-URL', title: 'SECRET-TITLE' });
+  const r = await hubRun(hub, dir, { tabs: [rec], events: [{ tabId: 't1', ep: 0, ev: { type: 'console.log', text: 'SECRET-LOG' } }], frames: sid => [jframe(2, 0, 1, 1, sid, 't1', jp.red)] });
+  const p = await (await page()).open(); await p.waitForFunction(() => document.querySelector('.tile canvas')?.width > 0); assert.match(await logs(p), /SECRET-LOG/);
+  r.block('t1', 1, 'https://app.test/login'); await p.waitForFunction(() => document.querySelector('.tile.blocked'));
+  const sweep = async () => { assert.ok(!(await p.evaluate(() => document.documentElement.outerHTML)).includes('SECRET')); };
+  await sweep(); assert.equal(await p.evaluate(() => document.querySelector('.tile canvas').width), 0); assert.equal(await p.evaluate(() => document.querySelector('.ttl').textContent), 'https://app.test/login');
+  h.raw({ t: 'tab', run: r.conn, n: 100, tab: { tabId: 't1', status: 'blocked', ep: 3, url: '' } }); await p.waitForFunction(() => document.querySelector('.ttl')?.textContent === 'blocked'); await sweep();
+  h.raw({ t: 'closed', run: r.conn, n: 101, tabId: 't1' }); await p.waitForFunction(() => document.querySelector('.tile.closed') || !document.querySelector('.tile')); await sweep();
+}, { _test: h }); }
+
+{ const h = uiHook(); hubTest('B4 T10: a frame or event of another epoch never decodes or prints', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [tabRec('t1', 4)] }); const p = await (await page()).open(); await p.waitForSelector('.tile'); const cib = () => p.evaluate(() => window.__rec.cib);
+  const fr = (ep, tag) => { h.raw(uiFrame(r.conn, ep, 1, 't1', jp.red)); h.raw({ t: 'event', run: r.conn, n: ++T10n, tabId: 't1', ep, ev: { type: tag } }); }; let T10n = 0;
+  fr(2, 'EP2'); await sleep(300); assert.equal(await cib(), 0); assert.ok(!(await logs(p)).includes('EP2'));
+  h.raw({ t: 'tab', run: r.conn, n: ++T10n, tab: { tabId: 't1', status: 'blocked', ep: 5, url: 'https://x.test/' } }); await p.waitForSelector('.tile.blocked');
+  fr(4, 'EP4'); fr(5, 'EP5'); await sleep(300); assert.equal(await cib(), 0); assert.ok(!/EP4|EP5/.test(await logs(p)));
+}, { _test: h }); }
+
+hubTest('B4 T11: a decode started before a block never draws after the unblock', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [tabRec('t1', 2)] }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+  await p.evaluate(() => { window.__rec.holdNext = true; }); r.live('t1', 2, 1, jp.red); await p.waitForFunction(() => window.__rec.held.length === 1);
+  r.block('t1', 3, 'https://x.test/'); await p.waitForSelector('.tile.blocked'); r.put(tabRec('t1', 4)); await p.waitForFunction(() => !document.querySelector('.tile.blocked'));
+  r.live('t1', 4, 2, jp.blue); await sleep(200); assert.equal(await p.evaluate(() => window.__rec.canv.length), 0, 'nothing drawn while the old decode is held (serial decode)');
+  await p.evaluate(() => window.__rec.release()); await p.waitForFunction(() => document.querySelector('.tile canvas').width > 0); await sleep(300);
+  assert.equal(await p.draws(tile), 1, 'the fresh frame only: no draw from the old decode'); assert.ok(isBlue(await p.pixel(tile)));
+});
+
+hubTest('B4 T12: a decode held across a reconnect never draws, on the old or the new canvas', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+  await p.evaluate(() => { window.__rec.holdNext = true; }); r.live('t1', 0, 1, jp.red); await p.waitForFunction(() => window.__rec.held.length === 1);
+  r.snapFrames = sid => [jframe(2, 0, ++r.fid, 1, sid, 't1', jp.blue)];
+  await p.evaluate(() => window.__rec.sock.close(3001)); await p.waitState('live'); await p.waitForFunction(() => document.querySelector('.tile canvas')?.width > 0);
+  const all = () => p.evaluate(() => window.__rec.canv.reduce((n, c) => n + (c.__d?.length || 0), 0)); const d = await all();
+  await p.evaluate(() => window.__rec.release()); await sleep(300); assert.equal(await all(), d); assert.ok(isBlue(await p.pixel(tile)));
+});
+
+hubTest('B4 T13: while a decode is held only the latest frame waits', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+  await p.evaluate(() => { window.__rec.hold = true; }); r.live('t1', 0, 1, jp.red); await p.waitForFunction(() => window.__rec.held.length === 1);
+  for (let i = 2; i <= 9; i++) r.live('t1', 0, i, jp.red); r.live('t1', 0, 10, jp.blue); await sleep(400);
+  await p.evaluate(() => { window.__rec.hold = false; window.__rec.release(); }); await p.waitForFunction(() => window.__rec.cib === 2); await sleep(300);
+  assert.equal(await p.evaluate(() => window.__rec.cib), 2); assert.ok(isBlue(await p.pixel(tile)));
+});
+
+// Takes the tile: click the button, answer the take with a lease.
+const takeOk = async (p, r, lease = 9, label) => { await take(p, label); await until(() => r.of('take').length > 0, 4000, 'take'); const m = r.of('take').at(-1); r.reply(m, { lease }); await p.waitForFunction(() => document.querySelectorAll('section.run .row.ctl').length === 1); return m; };
+const mouseOf = r => r.of('input').filter(m => m.i.kind === 'mouse');
+
+hubTest('B4 T14: input goes only while the lease is held; give back ends keys first, then releases', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1], frames: sid => [jframe(2, 0, 1, 5, sid, 't1', jp.red)] }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelector('.tile canvas')?.width > 0);
+  const sentIn = async () => (await p.out()).filter(x => x.t === 'input').length; await tclick(p); await sleep(200); assert.equal(r.of('input').length + await sentIn(), 0, 'before the takeOk');
+  const tk = await takeOk(p, r, 9); await tclick(p); await p.keyboard.press('a'); await until(() => r.of('input').some(m => m.i.kind === 'key'), 3000, 'key');
+  const ms = mouseOf(r); assert.ok(ms.length >= 2); assert.ok(r.of('input').every(m => m.lease === 9 && m.viewer === tk.viewer)); assert.ok(ms.every(m => m.i.ep === 0 && m.i.seq === 5));
+  await p.keyboard.down('b'); await take(p); await until(() => r.of('release').length === 1, 3000, 'release'); r.reply(r.of('release')[0]);
+  const order = r.msgs.filter(m => m.t === 'release' || (m.t === 'input' && m.i.kind === 'key' && m.i.action === 'up' && m.i.key === 'b')).map(m => m.t); assert.deepEqual(order, ['input', 'release']); assert.equal(r.of('release')[0].lease, 9);
+  const n = r.of('input').length, m = await sentIn(); await tclick(p); await sleep(300); assert.equal(r.of('input').length, n, 'after the give back'); assert.equal(await sentIn(), m);
+});
+
+hubTest('B4 T15: the pointer carries the seq of the picture drawn now; seq 0 sends no pointer', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+  r.live('t1', 0, 5, jp.red); await p.waitForFunction(() => document.querySelector('.tile canvas').width > 0); await takeOk(p, r);
+  const draw = async (seq, jpg) => { const d = await p.draws(tile); r.live('t1', 0, seq, jpg); await p.waitForFunction(([, d]) => (document.querySelector('.tile canvas').__d?.length || 0) > d, [seq, d]); };
+  await tclick(p); await until(() => mouseOf(r).length >= 2, 3000, 'mouse 1'); await sleep(300); assert.ok(mouseOf(r).every(m => m.i.seq === 5)); const n = mouseOf(r).length;
+  await draw(0, jp.blue); await tclick(p); await sleep(300); assert.equal(mouseOf(r).length, n, 'seq 0');
+  await draw(7, jp.red); await tclick(p); await until(() => mouseOf(r).length >= n + 2, 3000, 'mouse 2'); assert.ok(mouseOf(r).slice(n).every(m => m.i.seq === 7));
+});
+
+hubTest('B4 T16: a takeOk that comes after the give back is released with its own lease', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+  await take(p); await until(() => r.of('take').length === 1, 3000, 'take'); await take(p); r.reply(r.of('take')[0], { lease: 3 });
+  await until(() => r.of('release').length === 1, 3000, 'release'); assert.equal(r.of('release')[0].lease, 3); await sleep(300);
+  assert.equal(r.of('release').length, 1); assert.equal(r.of('input').length, 0); assert.equal(await owner(p), 0);
+});
+
+hubTest('B4 T17: the second take waits for the release of the first, whose takeOk came late', async ({ hub, dir, page }) => {
+  const a = await hubRun(hub, dir, { tabs: [T1], label: 'AA' }), b = await hubRun(hub, dir, { tabs: [tabRec('t2')], label: 'BB' }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+  await take(p, 'AA'); await until(() => a.of('take').length === 1, 3000, 'take A'); await take(p, 'BB'); await sleep(200); assert.equal(b.of('take').length, 0, 'B waits');
+  a.reply(a.of('take')[0], { lease: 1 }); await until(() => a.of('release').length === 1, 3000, 'release A'); assert.equal(a.of('release')[0].lease, 1); await sleep(300); assert.equal(b.of('take').length, 0, 'B waits for the release');
+  a.reply(a.of('release')[0]); await until(() => b.of('take').length === 1, 3000, 'take B'); assert.deepEqual((await p.out()).filter(x => x.t === 'take' || x.t === 'release').map(x => x.t), ['take', 'release', 'take']);
+});
+
+hubTest('B4 T18: a take that can never be answered does not hold the next take', async ({ hub, dir, page }) => {
+  for (const [i, how] of ['blocked', 'closed', 'ended'].entries()) {
+    const a = await hubRun(hub, dir, { tabs: [T1], label: 'A' + i }), b = await hubRun(hub, dir, { tabs: [tabRec('t2')], label: 'B' + i }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+    await take(p, 'A' + i); await until(() => a.of('take').length === 1, 3000, 'take A');
+    if (how === 'blocked') a.block('t1', 1, 'https://x.test/'); else if (how === 'closed') a.delta({ t: 'closed', tabId: 't1' }); else a.send({ t: 'bye', reason: 'end' });
+    await sleep(250); const t0 = Date.now(); await take(p, 'B' + i); await until(() => b.of('take').length === 1, 500, how + ': take B'); assert.ok(Date.now() - t0 < 700); b.reply(b.of('take')[0], { lease: 2 });
+    await sleep(6000); assert.deepEqual(await p.evaluate(() => window.__rec.closes), [], how + ': no close'); stop(a, b);
+  }
+});
+
+hubTest('B4 T19: lost taken ends the owner UI and later input and a block-unblock send nothing', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1], frames: sid => [jframe(2, 0, 1, 5, sid, 't1', jp.red)] }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelector('.tile canvas')?.width > 0);
+  const tk = await takeOk(p, r, 4); r.send({ t: 'lost', viewer: tk.viewer, tabId: 't1', lease: 4, why: 'taken' }); await p.waitForFunction(() => !document.querySelector('section.run .row.ctl'));
+  const n = r.of('input').length; await tclick(p); await sleep(300); assert.equal(r.of('input').length, n);
+  r.block('t1', 1, 'https://x.test/'); await p.waitForSelector('.tile.blocked'); r.put(tabRec('t1', 2)); await p.waitForFunction(() => !document.querySelector('.tile.blocked')); await sleep(300); assert.equal(r.of('take').length, 1);
+});
+
+hubTest('B4 T20: busy is retried 3 times 200 ms apart, then reported; give back stops the retry', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitForSelector('.tile'); const ts = () => r.of('take');
+  await take(p); for (let i = 0; i < 3; i++) { await until(() => ts().length === i + 1, 3000, 'take ' + i); r.reply(ts()[i], i < 2 ? { ok: false, why: 'busy' } : { lease: 5 }); }
+  await p.waitForFunction(() => document.querySelectorAll('section.run .row.ctl').length === 1); const o = (await p.out()).filter(x => x.t === 'take'); assert.equal(o.length, 3); assert.ok(o[0].rq < o[1].rq && o[1].rq < o[2].rq);
+  for (let i = 1; i < 3; i++) { const g = o[i].at - o[i - 1].at; assert.ok(g >= 150 && g < 500, 'gap ' + g); }
+  await take(p); await until(() => r.of('release').length === 1, 3000, 'release'); r.reply(r.of('release')[0]); await sleep(200);
+  const base = ts().length; await take(p); for (let i = 0; i < 4; i++) { await until(() => ts().length === base + i + 1, 3000, 'busy take ' + i); r.reply(ts()[base + i], { ok: false, why: 'busy' }); }
+  await p.waitForFunction(() => document.querySelector('.logs').textContent.includes('Control not available (busy)')); await sleep(500); assert.equal(ts().length, base + 4);
+  const b2 = ts().length; await take(p); await until(() => ts().length === b2 + 1, 3000, 'take 5'); r.reply(ts()[b2], { ok: false, why: 'busy' }); await sleep(60); await take(p); await sleep(600); assert.equal(ts().length, b2 + 1, 'no take after the give back');
+});
+
+hubTest('B4 T21: no answer in 5 s closes the socket (1000) and the page reconnects', async ({ hub, dir, page }) => {
+  for (const how of ['take', 'release']) {
+    const r = await hubRun(hub, dir, { tabs: [T1], label: how }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+    if (how === 'take') await take(p); else { await takeOk(p, r); await take(p); }
+    await until(() => r.of(how).length === 1, 3000, how); await p.waitForFunction(() => window.__rec.ctor.length === 2, null, { timeout: 8000 }); await p.waitState('live');
+    assert.equal(await p.evaluate(() => window.__rec.closes[0]), 1000, how); stop(r);
+  }
+});
+
+{ const h = uiHook(); hubTest('B4 T22: a message the page cannot apply ends the socket in one task: no release, no draw, reconnect', async ({ hub, dir, page, jp }) => {
+  const a = await hubRun(hub, dir, { tabs: [T1], label: 'AA', frames: sid => [jframe(2, 0, 1, 1, sid, 't1', jp.red)] });await hubRun(hub, dir, { tabs: [tabRec('t2')], label: 'BB', frames: sid => [jframe(2, 0, 2, 1, sid, 't2', jp.red)] });
+  const p = await (await page()).open(); await p.waitForFunction(() => [...document.querySelectorAll('.tile canvas')].filter(c => c.width > 0).length === 2); await takeOk(p, a, 6, 'AA');
+  await p.evaluate(() => { window.__rec.holdNext = true; }); a.live('t1', 0, 2, jp.blue); await p.waitForFunction(() => window.__rec.held.length === 1);
+  const old = await p.evaluate(() => window.__rec.canv.reduce((n, c) => n + (c.__d?.length || 0), 0));
+  await p.evaluate(() => { window.__first = null; new MutationObserver(() => { window.__first ??= document.querySelectorAll('section.run').length; }).observe(document.body, { childList: true, subtree: true }); });
+  h.raw({ t: 'tab', run: a.conn, n: 1, tab: { tabId: 't1', status: 'x', ep: 0 } }); await p.waitForFunction(() => window.__first !== null); assert.equal(await p.evaluate(() => window.__first), 0, 'both sections left together');
+  await p.waitState('live'); await p.evaluate(() => window.__rec.release()); await sleep(300);
+  assert.equal(await p.evaluate(() => window.__rec.closes[0]), 1000); assert.ok(!(await p.out()).some(x => x.t === 'release')); await until(() => a.of('leave').length >= 1, 3000, 'leave');
+  assert.equal(await p.evaluate(() => window.__rec.canv.filter(c => !c.isConnected).reduce((n, c) => n + (c.__d?.length || 0), 0)), old, 'the held decode did not draw');
+}, { _test: h }); }
+
+hubTest('B4 T23: a paste is split in chunks of at most 2,048 units without cutting a pair', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1], frames: sid => [jframe(2, 0, 1, 1, sid, 't1', jp.red)] }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelector('.tile canvas')?.width > 0); await takeOk(p, r);
+  const paste = n => p.evaluate(n => { let t = ''; while (t.length < n) t += 'ab"\u{1F600}'; t = t.slice(0, n - 1) + 'z'; const d = new DataTransfer(); d.setData('text/plain', t); document.querySelector('textarea.kb').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); return t; }, n);
+  const texts = () => r.of('input').filter(m => m.i.kind === 'text');
+  const t = await paste(10000); await until(() => texts().length >= 5, 3000, 'chunks'); await sleep(200);
+  assert.equal(texts().map(m => m.i.text).join(''), t); for (const m of texts()) { assert.ok(m.i.text.length <= 2048); assert.ok(!/[\ud800-\udbff]$/.test(m.i.text) && !/^[\udc00-\udfff]/.test(m.i.text)); assert.ok(JSON.stringify(m).length <= 16384); }
+  const n = texts().length; const big = await paste(2048 * 40); await until(() => texts().length >= n + 32, 4000, '32 chunks'); await sleep(300); assert.equal(texts().length, n + 32); assert.equal(texts().slice(n).map(m => m.i.text).join(''), big.slice(0, 2048 * 32 - (texts().slice(n).join('').length ? 0 : 0)).slice(0, texts().slice(n).map(m => m.i.text).join('').length));
+  await p.waitForFunction(() => document.querySelector('.logs').textContent.includes('Paste too large'));
+});

@@ -178,6 +178,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     c.gone = new Promise(r => ws.once('close', r));
     all.add(c);
     c.stopBudget = () => sock.off('data', budget);
+    if (role === 'ui') { try { test?.uiOut?.({ raw: d => ws.send(d) }); } catch {} } // tests only: send straight to this socket, bypassing the relay
     ws.on('error', () => { test?.trace?.('error ' + c.id); drop(c, 1011, 'lost'); }); // ends the relay state now; ws keeps a protocol close it already started
     ws.on('pong', d => { if (c.ping && d.equals(c.ping)) c.ping = null; }); // only the outstanding payload counts
     ws.on('close', () => {

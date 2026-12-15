@@ -50,6 +50,14 @@
     <p data-i18n="badPortText">The <b>port</b> in this page's address must be a number from 1 to 65535. Use the dashboard link printed by the bot.</p>
   </section>
 
+  <!-- Hub mode (English only): the page is served by the hub and talks to /ui -->
+  <section class="empty" id="es-hub-noauth" aria-live="polite"><h2>Open this page with npx e2ebot.</h2></section>
+  <section class="empty" id="es-hub-auth" aria-live="polite"><h2>This view expired. Run npx e2ebot to open a new one.</h2></section>
+  <section class="empty" id="es-hub-replaced" aria-live="polite"><h2>This view is open in another tab.</h2></section>
+  <section class="empty" id="es-hub-stopped" aria-live="polite"><h2>The e2ebot UI stopped.</h2></section>
+  <section class="empty" id="es-hub-lost" aria-live="polite"><div class="spinner" aria-hidden="true"></div><h2>Connection lost. Retrying…</h2></section>
+  <section class="empty" id="es-hub-none" aria-live="polite"><h2>No test runs</h2></section>
+
   <section class="empty" id="es-connecting"><div class="spinner" aria-hidden="true"></div><p class="muted" id="connecting-text">Connecting to the bot…</p></section>
 
   <div id="grid"></div>
