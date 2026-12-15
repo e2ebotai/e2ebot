@@ -1,7 +1,7 @@
 {
   "name": "@e2ebot/test",
   "version": "0.7.0",
-  "description": "Playwright Test fixtures that stream every test's browser live to https://e2ebot.ai",
+  "description": "Playwright Test fixtures that stream every test's browser live in the e2ebot UI",
   "keywords": [
     "playwright",
     "playwright-test",

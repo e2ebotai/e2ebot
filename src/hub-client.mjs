@@ -338,7 +338,8 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   // ---- the tab API (same as the legacy server) --------------------------------------------------------------------
   const live = {
     runId, label, stats, interactive, transport: 'hub',
-    port: null, controlUrl: null, dashboardUrl: null, origins: [], hub: null, wss: null, server: null,
+    port: null, controlUrl: null, dashboardUrl: null, origins: [], wss: null, server: null,
+    get hub() { return { state, port: conn?.info?.port ?? null, generation: conn?.generation ?? null }; },
     get closed() { return closed; },
     viewers: () => viewersN,
     onViewers(cb) { viewerCbs.add(cb); return () => viewerCbs.delete(cb); },

@@ -280,6 +280,6 @@ function createLegacyLive({ port, origins, dashboardUrl, logFile, runId = 'run-'
  */
 export function createLive(o = {}) {
   if (process.env.E2EBOT_LEGACY_LIVE === '1') return createLegacyLive(o);
-  if (o.port !== undefined && o.port !== null) throw new Error('e2ebot: the port option was removed in 0.8: runs connect to the e2ebot hub');
+  if (o.port !== undefined && o.port !== null) throw new TypeError('e2ebot: --port was removed in 0.8: runs connect to the e2ebot hub');
   return createHubClient({ runId: o.runId, label: o.label, interactive: o.interactive, logFile: o.logFile, dir: o.stateDir, ui: resolveUi(o), _spawn: o._spawn, timing: o.timing });
 }

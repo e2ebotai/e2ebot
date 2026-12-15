@@ -13,15 +13,18 @@ export { createLive, attachLive, showDashboard, openUrl, blockMatcher, cleanUrl,
 
 export const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
 const flag = v => v === '1' || v === 'true';
+/** True with the internal 0.7 switch (see createLive()); read at call time. */
+export const isLegacyLive = () => process.env.E2EBOT_LEGACY_LIVE === '1';
+const portGone = () => { throw new Error('e2ebot: --port was removed in 0.8: runs connect to the e2ebot hub'); };
 const off = v => ['0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase());
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
 export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   const env = withLegacyEnv(rawEnv, { skip: skipPort ? ['_PORT'] : [] });
   const o = {};
-  if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = parsePort(env.E2EBOT_PORT);
+  if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = isLegacyLive() ? parsePort(env.E2EBOT_PORT) : portGone();
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
-  if (env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
+  if (isLegacyLive() && env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
   if (rawEnv.E2EBOT_LABEL) o.label = rawEnv.E2EBOT_LABEL;
   if (env.E2EBOT_OPEN === '0' || env.CI) o.open = false;
@@ -31,8 +34,10 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
   else if (off(env.E2EBOT_INTERACTIVE)) o.interactive = false; // an explicit "no": the demo then stays view only
   if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
-  if (rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
-  else if (env.CI) o.indexPort = 0; // CI: no background index
+  if (isLegacyLive()) {
+    if (rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
+    else if (env.CI) o.indexPort = 0; // CI: no background index
+  }
   return o;
 }
 
@@ -47,6 +52,13 @@ export function mergeOptions(opts = {}, env = process.env) {
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 
+/** The createLive() options of merged options `o`: hub mode takes no port, origins or dashboard (legacy keeps them). */
+export const liveOpts = (o, extra = {}) => ({
+  ...(isLegacyLive() && { port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl }),
+  ...(!isLegacyLive() && o.port !== undefined && { port: o.port }), // createLive() rejects it
+  logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, register: o.register, ui: o.ui, stateDir: o.stateDir, ...extra,
+});
+
 const defaultLog = m => console.log('[e2ebot] ' + m);
 
 /**
@@ -55,6 +67,7 @@ const defaultLog = m => console.log('[e2ebot] ' + m);
  * another program, or an index that cannot list this run, is a warning on stderr.
  */
 export async function startRunsIndex(live, o, log = defaultLog) {
+  if (live.transport === 'hub') return; // hub mode: the hub replaces the runs index
   const port = o.indexPort ?? RUNS_PORT;
   if (!port || o.register === false || live.closed) return;
   try {
@@ -73,7 +86,7 @@ export async function liveView(context, opts = {}) {
   const o = mergeOptions(opts);
   if (opts.signal?.aborted) throw new Error('e2ebot: live view start aborted');
   const log = o.log || defaultLog;
-  const live = createLive({ port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl, logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, register: o.register });
+  const live = createLive(liveOpts(o));
   await live.listen();
   const attached = []; const inflight = new Set();
   let closing = null;
@@ -96,10 +109,12 @@ export async function liveView(context, opts = {}) {
     await down;
   })();
   try {
-    log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
-    await startRunsIndex(live, o, log);
-    // Single-use: the first dashboard that opens it gets control of the tabs (see docs/remote-input.md).
-    if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
+    if (live.transport !== 'hub') {
+      log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
+      await startRunsIndex(live, o, log);
+      // Single-use: the first dashboard that opens it gets control of the tabs (see docs/remote-input.md).
+      if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
+    }
     // opts.signal aborts the start-up (a Ctrl-C while waiting for the dashboard): everything is closed, then it throws.
     const s = opts.signal; let fire;
     const abort = new Promise((_, rej) => {
@@ -110,7 +125,7 @@ export async function liveView(context, opts = {}) {
     abort.catch(() => {});
     try {
       const attachment = context ? await Promise.race([attach(context), abort]) : null;
-      if (o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs, signal: s }), abort]);
+      if (live.transport !== 'hub' && o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs, signal: s }), abort]);
       if (s?.aborted) throw new Error('e2ebot: live view start aborted');
       return { live, attachment, attach, close };
     } finally { if (fire) s.removeEventListener('abort', fire); }

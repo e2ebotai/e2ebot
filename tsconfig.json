@@ -8,5 +8,5 @@
     "skipLibCheck": false,
     "types": ["node"]
   },
-  "files": ["src/index.d.ts", "src/test.d.ts"]
+  "files": ["src/index.d.ts", "src/test.d.ts", "test/types.check.ts"]
 }

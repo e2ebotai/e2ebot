@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { liveView, launchChromium, launchPersistentChromium, mergeOptions, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
+import { liveView, launchChromium, launchPersistentChromium, mergeOptions, isLegacyLive, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
 import { focusChromeTab } from '../src/dashboard.mjs';
 import { startHub, HubBusyError, HubRefusedError } from '../src/hub.mjs';
 import { createRunsIndex, ensureRunsIndex, indexStatus, RUNS_PORT } from '../src/runs.mjs';
@@ -18,21 +18,20 @@ Usage:
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
   npx e2ebot watch [--port <n>] [--no-open] Watch every e2ebot run of this computer on one page
-        (https://e2ebot.ai/local).
-        Starts a small index server (default port 3223) when none is running; it stops by itself when idle.
+        (https://e2ebot.ai/local). Starts a small index server (default port 3223) when none is running.
 
 Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
                      streamed, e.g. login pages; the card header only names the origin and the rule.
                      Added to E2EBOT_BLOCK.
-  --no-open          Do not open the dashboard.                          Env: E2EBOT_OPEN=0 (or CI set)
-  --port <n>         Live server port (default: any free port; the run prints it).
-                     Env: E2EBOT_PORT. For "watch": the index port (default 3223).
+  --no-open          Accepted and ignored: a run never opens a window.   Env: E2EBOT_OPEN=0
+  --no-ui            Do not stream to the e2ebot UI; keep only the JSONL log.
+                                                                         Env: E2EBOT_UI=0 (CI sets it)
   --values           Show typed field values in the event log (secret-looking fields stay masked).
                                                                          Env: E2EBOT_VALUES=1
   --full-urls        Show query strings and URL fragments.               Env: E2EBOT_FULL_URLS=1
-  --interactive      Let the dashboard opened with the printed control link click, scroll and type into the
-                     tabs (to fill forms or pass a human check). Blocked tabs stay out of reach.
+  --interactive      Let a person with the e2ebot UI click, scroll and type into the tabs (to fill forms or
+                     pass a human check). Blocked tabs stay out of reach.
                      On by default for "demo"; turn it off with --no-interactive or E2EBOT_INTERACTIVE=0.
                                                                          Env: E2EBOT_INTERACTIVE=1
   --profile <dir>    Keep cookies and logins in this folder between runs (headless persistent Chromium profile).
@@ -40,13 +39,13 @@ Options:
   -v, --version
   -h, --help
 
-Other env: E2EBOT_ORIGINS (dashboard origins, default https://e2ebot.ai), E2EBOT_LOG (JSONL log file),
-E2EBOT_LABEL (name of this run on the local runs page, default: folder and git branch),
-E2EBOT_STATE_DIR (run registry folder, default ~/.e2ebot),
-E2EBOT_INDEX_PORT (runs index each run starts when none listens, default 3223; 0 = never; 0 under CI),
+Other env: E2EBOT_UI (0 = no UI stream, 1 = stream even under CI), E2EBOT_LOG (JSONL log file),
+E2EBOT_LABEL (name of this run in the UI, default: folder and git branch),
+E2EBOT_STATE_DIR (hub and run folder, default ~/.e2ebot),
+E2EBOT_HUB_PORT (port of a hub this run starts, default 3223; 0 = any free port),
 E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
 
-Dashboard: https://e2ebot.ai (Chrome asks to let it reach apps on this device: allow it).`;
+Every run streams to one local hub, which the first run starts and which ends by itself when idle.`;
 
 function fail(msg) { console.error('e2ebot: ' + msg + '\nRun "npx e2ebot --help" for usage.'); process.exit(2); }
 
@@ -66,6 +65,7 @@ function parse(argv) {
     };
     if (k === '--block') { const r = splitList(val()); if (!r.length) fail('--block needs at least one rule'); o.block.push(...r); }
     else if (k === '--port') { try { o.port = parsePort(val()); } catch (e) { fail(e.message.replace('e2ebot: ', '')); } }
+    else if (k === '--no-ui' && inline === undefined) o.ui = false;
     else if (k === '--state-dir') o.stateDir = val();
     else if (k === '--replaces') o.replaces = val();
     else if (k === '--profile') o.profile = val();
@@ -91,6 +91,8 @@ if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
+// --port stays for `watch` and the internal hub command only. Script args are never parsed (parse() stops at them).
+if (!isLegacyLive() && ['demo', 'open', 'run'].includes(cmd) && (o.port !== undefined || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail('--port was removed in 0.8: runs connect to the e2ebot hub');
 // ---- watch: one page for every run --------------------------------------------------------------------------------
 const originsOf = () => { try { return parseOrigins(envOptions(process.env, { skipPort: true }).origins ?? DEFAULT_ORIGIN); } catch (e) { return fail(e.message.replace('e2ebot: ', '')); } };
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -136,7 +138,7 @@ if (cmd === '__hub-serve') {
 }
 if (cmd === '__runs-serve') await new Promise(() => {}); // the server keeps the process alive
 // Options here plus E2EBOT_* (validated now, so a bad env value fails before anything starts).
-let opts; try { opts = mergeOptions({ port: o.port, open: o.open, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+let opts; try { opts = mergeOptions({ port: o.port, open: o.open, ui: o.ui, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
 const interactive = cmd === 'demo' ? opts.interactive ?? true : opts.interactive; // demo: on unless turned off explicitly
 
 let scriptUrl = null;
@@ -148,7 +150,7 @@ if (cmd === 'run') {
 }
 const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
 
-// Resources are released in reverse order; the live view closes first so the dashboard leaves at once.
+// Resources are released in reverse order; the live view closes first so the UI sees the run end at once.
 let demo = null, browser = null, browserStart = null, view = null, viewStart = null, closing = null;
 const startup = new AbortController(); // a signal during liveView() start-up makes it close its server itself
 function shutdown(code) {
@@ -182,11 +184,11 @@ try {
   const context = opts.profile ? browser : await browser.newContext();
   const firstPage = async () => (opts.profile && context.pages()[0]) || context.newPage();
   // liveView() adds E2EBOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  viewStart = liveView(context, { port: opts.port, open: o.open, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  viewStart = liveView(context, { port: opts.port, open: o.open, ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
 
-  if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, firstPage: opts.profile ? context.pages()[0] : undefined });
+  if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
   else if (cmd === 'open') {
     for (const [i, url] of urls.entries()) await (await (i === 0 ? firstPage() : context.newPage())).goto(url).catch(e => console.log('[e2ebot] ' + url + ': ' + e.message.split('\n')[0]));
     console.log('[e2ebot] streaming; Ctrl-C to stop');

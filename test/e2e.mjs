@@ -3,6 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import net from 'node:net';
 import { spawn, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -89,9 +90,11 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 // An older checkout has bin/e2e.bot.mjs and reads E2E_BOT_*: set both name families.
 const BIN = ['bin/e2ebot.mjs', 'bin/e2e.bot.mjs'].find(f => fs.existsSync(path.join(REPO, f)));
 const bothEnv = e => Object.fromEntries(Object.entries(e).flatMap(([k, v]) => [[k, v], [k.replace(/^E2EBOT/, 'E2E_BOT'), v]]));
-function cli(args, { env = {}, label } = {}) {
+// Sections a-i test the per-run /live server and the runs index, which hub mode replaced as the default: they run with
+// E2EBOT_LEGACY_LIVE=1 (the one switch back to that code). Section j (`hub: true`) runs without it.
+function cli(args, { env = {}, label, hub = false } = {}) {
   const proc = spawn('node', [path.join(REPO, BIN), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, E2EBOT_INDEX_PORT: '0', ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_ORIGINS: SITE_ORIGIN, E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, E2EBOT_INDEX_PORT: '0', ...(hub ? {} : { E2EBOT_LEGACY_LIVE: '1' }), ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   started.add(proc);
   const h = { proc, out: '', label, exit: null };
@@ -681,12 +684,120 @@ async function scenarioRuns() {
   report('runs', issues); await d.ctx.close().catch(() => {}); return issues;
 }
 
+
+// ---- j. hub mode (the default since 0.8) ----
+const HUB_ENV = dir => ({ E2EBOT_STATE_DIR: dir, E2EBOT_HUB_PORT: '0' });
+const hubInfo = dir => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'ui.json'), 'utf8')); } catch { return null; } };
+const hubPids = dir => execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => l.includes('__hub-serve') && l.includes(dir)).map(l => +l.trim().split(/\s+/)[0]);
+const portOpen = port => new Promise(r => { const s = net.connect(port, '127.0.0.1'); s.on('connect', () => { s.destroy(); r(true); }); s.on('error', () => r(false)); });
+// A Node client of the hub's /ui socket (ticket from /ctl, as the browser UI gets it).
+async function uiClient(dir) {
+  const { connectHub } = await import(pathToFileURL(path.join(REPO, 'src/hub-auth.mjs')).href);
+  const WS = createRequire(path.join(REPO, 'package.json'))('ws');
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
+  const t = await new Promise(r => { k.ws.once('message', d => r(JSON.parse(d.toString()))); k.ws.send('{"t":"ticket"}'); });
+  const port = k.info.port; k.ws.close();
+  const u = { msgs: [], bins: 0, rq: 0 };
+  u.ws = new WS(`ws://127.0.0.1:${port}/ui`, { headers: { Origin: `http://127.0.0.1:${port}` } });
+  u.ws.on('open', () => u.ws.send(JSON.stringify({ t: 'ticket', v: t.v })));
+  u.ws.on('message', (d, bin) => { if (bin) u.bins++; else u.msgs.push(JSON.parse(d.toString())); });
+  u.wait = (fn, ms = 20000) => waitFor(() => u.msgs.find(fn), ms, 100);
+  u.send = m => u.ws.send(JSON.stringify(m));
+  return u;
+}
+async function hubStop(dir) { // the CLI's own stop path: /ctl stop
+  const { connectHub } = await import(pathToFileURL(path.join(REPO, 'src/hub-auth.mjs')).href);
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }).catch(() => null);
+  if (k) k.ws.send('{"t":"stop","reason":"cli"}');
+  return !!await waitFor(() => hubPids(dir).length === 0, 10000, 200);
+}
+async function scenarioHub() {
+  section('j', 'hub mode: runs stream through the hub (take, input, block, hub loss, stop, exit codes, demo --no-ui)');
+  if (!fs.existsSync(path.join(REPO, 'src/hub.mjs'))) return na('this checkout has no hub (before 0.8)');
+  const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')); const logf = path.join(dir, 'run.jsonl');
+  let u, h, ui;
+  try {
+    h = cli(['open', '--interactive', '--block', '/login', P('/click'), P('/login')], { hub: true, env: { ...HUB_ENV(dir), E2EBOT_LOG: logf, E2EBOT_LABEL: 'hubcase' } });
+    const line = await waitFor(() => h.out.match(/(run-\S+) streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/), 60000, 100);
+    check('j hub: the run prints its run id and the hub port', !!line, h.out.slice(-300));
+    check('j hub: no legacy lines (live view, runs index, control link)', !/live view on|runs index|control link/.test(h.out), h.out.slice(-300));
+    ui = hubInfo(dir);
+    check('j hub: ui.json names a live hub pid and the printed port', !!ui && alive(ui.pid) && line && +line[2] === ui.port, JSON.stringify(ui && { pid: ui.pid, port: ui.port }));
+    u = await uiClient(dir);
+    const runs = await u.wait(m => m.t === 'runs');
+    check('j hub: the UI lists the run with its label', runs?.list?.[0]?.label === 'hubcase' && runs.list[0].interactive === true, JSON.stringify(runs));
+    const snap = await u.wait(m => m.t === 'snapshot' && m.tabs.length >= 2);
+    const click = snap?.tabs.find(t => t.url.endsWith('/click')), login = snap?.tabs.find(t => t.status === 'blocked');
+    check('j hub: snapshot has the open tab and a blocked tab', !!click && !!login, JSON.stringify(snap?.tabs));
+    check('j hub: the blocked tab shows only the origin and the rule', !!login && login.title === '' && !/secret/.test(login.url) && !JSON.stringify(snap.events).includes('secret-login-log'), JSON.stringify(login));
+    check('j hub: frames arrive (binary)', !!await waitFor(() => u.bins > 0, 15000, 100), 'bins ' + u.bins);
+    if (click) {
+      const run = runs.list[0].run;
+      u.send({ t: 'take', run, rq: ++u.rq, tabId: click.tabId, ep: click.ep, w: 1280, h: 720 });
+      const tr = await u.wait(m => m.t === 'take-reply' && m.rq === u.rq);
+      check('j hub: take is granted with a lease', tr?.ok === true && tr.lease !== undefined, JSON.stringify(tr));
+      if (tr?.ok) {
+        const ep = click.ep, b0 = u.bins; await waitFor(() => u.bins >= b0 + 2, 10000, 100); // the run learns the page geometry from a frame after the resize
+        for (const action of ['move', 'down', 'up']) u.send({ t: 'input', run, lease: tr.lease, ep, m: { type: 'mouse', tabId: click.tabId, action, x: 0.5, y: 0.65, seq: ++u.rq, ...(action === 'move' ? {} : { button: 'left', clicks: 1 }) } });
+        check('j hub: a click through the hub reaches the page', !!await waitFor(() => fs.existsSync(logf) && fs.readFileSync(logf, 'utf8').includes('clicked-ctl'), 15000, 200), 'log has no clicked-ctl; ui: ' + JSON.stringify(u.msgs.filter(m => m.t !== 'event' && m.t !== 'snapshot').slice(-4)) + JSON.stringify(tr) + ' out: ' + h.out.slice(-400));
+        u.send({ t: 'release', run, rq: ++u.rq, tabId: click.tabId, lease: tr.lease });
+        const rr = await u.wait(m => m.t === 'release-reply' && m.rq === u.rq, 8000);
+        check('j hub: release is acknowledged', !!rr && rr.ok !== false, JSON.stringify(rr));
+      }
+    }
+    const log = fs.existsSync(logf) ? fs.readFileSync(logf, 'utf8') : '';
+    check('j hub: the JSONL log has no text of the blocked tab', !log.includes('secret-login-log'), '');
+    const inp = log.split('\n').filter(l => l.includes('node:input')).length;
+    check('j hub: the log shows node:input events (kind only)', inp > 0 && !/"x":0\.5/.test(log.split('\n').filter(l => l.includes('node:input')).join('')), 'inputs ' + inp);
+    // hub loss: SIGKILL the hub; the run goes on and says so
+    process.kill(ui.pid, 'SIGKILL');
+    check('j hub: hub SIGKILL: the run prints that the UI is lost and keeps running', !!await waitFor(() => /e2ebot UI lost; reconnecting/.test(h.out), 15000, 100) && !h.exit, h.out.slice(-300));
+    const again = await waitFor(() => { const n = hubInfo(dir); return n && n.pid !== ui.pid && alive(n.pid) && n; }, 30000, 200); // the run starts a new hub (it replaces the lost one)
+    check('j hub: the run reconnects to a new hub', !!again, h.out.slice(-300));
+    const ex = await stop(h);
+    check('j hub: SIGINT exits 130; the hub (detached, not its child) is the only thing left', ex?.code === 130 && h.leftover.every(p => hubPids(dir).includes(p)), JSON.stringify(ex) + ' ' + h.leftover);
+    check('j hub: stop through /ctl ends the new hub', await hubStop(dir), 'pids ' + hubPids(dir));
+  } finally { u?.ws?.terminate(); if (h) await stop(h).catch(() => {}); }
+  // stop through /ctl: a new run starts a new hub; the stop ends it and the port closes
+  const dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
+  const h2 = cli(['open', P('/static')], { hub: true, env: HUB_ENV(dir2) });
+  try {
+    await waitFor(() => /streaming to the e2ebot UI/.test(h2.out), 60000, 100);
+    const i2 = hubInfo(dir2);
+    check('j hub: a second state dir gets its own hub', !!i2 && alive(i2.pid) && i2.pid !== ui?.pid, JSON.stringify(i2 && i2.pid));
+    check('j hub: stop through /ctl ends the hub process and closes its port', !!i2 && await hubStop(dir2) && !await portOpen(i2.port), 'pids ' + hubPids(dir2));
+    check('j hub: stop leaves a stopped.json marker', fs.existsSync(path.join(dir2, 'stopped.json')), '');
+  } finally { await stop(h2).catch(() => {}); }
+  // run: exit 0 and 1 are the script's, the hub outlives the run and stays until stopped
+  const dir3 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
+  const okS = path.join(RUN, 'ok-hub.mjs'), badS = path.join(RUN, 'bad-hub.mjs');
+  fs.writeFileSync(okS, `export default async ({ page }) => { await page.goto(${JSON.stringify(P('/static'))}); };\n`);
+  fs.writeFileSync(badS, `export default async () => { throw new Error('boom'); };\n`);
+  const r0 = cli(['run', okS], { hub: true, env: HUB_ENV(dir3) }), x0 = await r0.exited;
+  check('j hub: run exits 0 when the script returns', x0.code === 0, JSON.stringify(x0) + r0.out.slice(-200));
+  const r1 = cli(['run', badS], { hub: true, env: HUB_ENV(dir3) }), x1 = await r1.exited;
+  check('j hub: run exits 1 when the script throws', x1.code === 1 && /boom/.test(r1.out), JSON.stringify(x1));
+  const rp = cli(['run', okS, '--port', '1'], { hub: true, env: HUB_ENV(dir3) }), xp = await rp.exited;
+  check('j hub: run s.mjs --port 1 passes the arg to the script (not a CLI error)', xp.code === 0, JSON.stringify(xp));
+  const rq = cli(['run', '--port', '1', okS], { hub: true, env: HUB_ENV(dir3) }), xq = await rq.exited;
+  check('j hub: --port before the script exits 2 (removed in 0.8)', xq.code === 2 && /--port was removed/.test(rq.out), JSON.stringify(xq) + rq.out.slice(-200));
+  check('j hub: the hub of the finished runs stops with /ctl and leaves nothing', await hubStop(dir3), 'pids ' + hubPids(dir3));
+  // demo --no-ui: log only, no human check wait, exits by itself
+  const dir4 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
+  const dm = cli(['demo', '--no-ui'], { hub: true, env: HUB_ENV(dir4) }), xd = await Promise.race([dm.exited, sleep(150000).then(() => null)]);
+  check('j hub: demo --no-ui finishes by itself with exit 0', xd?.code === 0 && /human check skipped/.test(dm.out), JSON.stringify(xd) + dm.out.slice(-300));
+  check('j hub: demo --no-ui starts no hub', hubPids(dir4).length === 0 && !hubInfo(dir4), 'pids ' + hubPids(dir4));
+  if (!xd) await stop(dm).catch(() => {});
+  for (const d of [dir, dir2, dir3, dir4]) for (const pid of hubPids(d)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+  check('j hub: no __hub-serve process of this section is left', [dir, dir2, dir3, dir4].every(d => hubPids(d).length === 0), '');
+}
+
 // ---- main ----
 console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioRuns]) {
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioRuns, scenarioHub]) {
     cur = null;
     try { all.push(...((await sc()) || [])); } catch (e) { if (cur) cur.status = 'crashed'; else { section('?', sc.name); cur.status = 'crashed'; } check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
   }

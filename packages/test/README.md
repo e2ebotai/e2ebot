@@ -1,6 +1,6 @@
 # @e2ebot/test
 
-Playwright Test fixtures that stream each test's headless browser live to the dashboard at https://e2ebot.ai.
+Playwright Test fixtures that stream each test's headless browser live in the e2ebot UI (every worker is one run of the local e2ebot hub).
 Same API as `e2ebot/test`, from the [`e2ebot`](https://www.npmjs.com/package/e2ebot) package, which it installs.
 
 ```bash

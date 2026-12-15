@@ -16,11 +16,11 @@ export type PageLike = object;
 export type BlockRule = string | RegExp | ((url: string) => boolean);
 
 export interface LiveServerOptions {
-  /** Port on 127.0.0.1. Not given or 0: any free port (the run prints it). A port in use is an error. */
+  /** @deprecated Removed in 0.8: a run connects to the e2ebot hub, so `createLive()` and `liveView()` throw a TypeError when it is set. */
   port?: number;
-  /** Origins allowed to connect (default https://e2ebot.ai). Comma-separated string or array. */
+  /** @deprecated Not read any more (the UI connects to the hub). */
   origins?: string | string[];
-  /** Dashboard page to open (default: the first allowed origin). Must be on an allowed origin. */
+  /** @deprecated Not read any more (a run never opens a window). */
   dashboardUrl?: string;
   /**
    * Append the run's text messages (tab, event, blocked, closed) to this JSONL file, one JSON object per line.
@@ -30,31 +30,24 @@ export interface LiveServerOptions {
   runId?: string;
   /** Name of this run on the local runs page (`npx e2ebot watch`). Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
   label?: string;
-  /** Write this run to the registry (`<E2EBOT_STATE_DIR or ~/.e2ebot>/runs/`) so the local runs page lists it. Default true. */
+  /** Stream this run to the e2ebot UI through the hub. false keeps only the JSONL log. Order: `register: false`, then this option, then E2EBOT_UI=0/1, then CI (off unless E2EBOT_OPEN=1), else true. */
+  ui?: boolean;
+  /** false = `ui: false`, and it wins over `ui`. Default true. */
   register?: boolean;
-  /**
-   * Port of the runs index (`npx e2ebot watch`) that liveView() and the Playwright Test fixtures start in the background
-   * when none listens there, so the local runs page and the banner of `/` list this run. Default 3223; 0 = never.
-   * Env: E2EBOT_INDEX_PORT (CI sets the default to 0). A port held by another program only prints a warning.
-   */
+  /** @deprecated Not read any more (there is no runs index in hub mode). */
   indexPort?: number;
   /**
-   * Remote input (prototype): the dashboard opened with `controlUrl` (single-use claim in the URL fragment) may click,
-   * scroll and type into the tabs. Blocked tabs never receive input. Env: E2EBOT_INTERACTIVE=1. Default false.
+   * Remote input: a person with the e2ebot UI may take a tab (a lease), then click, scroll and type into it. Blocked tabs
+   * never receive input. There is no control link. Env: E2EBOT_INTERACTIVE=1. Default false.
    */
   interactive?: boolean;
 }
 
-export interface LiveServer {
+/** What `LiveServer` has in both transports. */
+export interface LiveServerBase {
   readonly runId: string;
   readonly label: string;
-  readonly port: number;
-  readonly origins: string[];
-  /** Dashboard URL for this server, always with ?port=<port> (the bare page only says whether runs exist). */
-  readonly dashboardUrl: string;
   readonly interactive: boolean;
-  /** Dashboard URL with this run's single-use control claim (interactive mode), else null. */
-  readonly controlUrl: string | null;
   /** Registers the input handler of a tab (used by attachLive); returns the function that removes it. */
   onInput(tabId: string, fn: (ev: object) => unknown): () => void;
   /** True once close() was called. */
@@ -64,7 +57,6 @@ export interface LiveServer {
   /** Calls fn(true) when the first viewer opens and fn(false) when the last one leaves (attachLive pauses the screencast then); returns the unsubscribe. */
   onViewers(fn: (watched: boolean) => void): () => void;
   waitViewer(ms: number): Promise<boolean>;
-  listen(): Promise<number>;
   newTabId(): string;
   /** New window id ('win1', 'win2'...): one per attached BrowserContext, never reused. */
   newWinId(): string;
@@ -88,6 +80,34 @@ export interface LiveServer {
   close(): Promise<void>;
 }
 
+export type HubState = 'connecting' | 'connected' | 'log-only' | 'closed';
+
+/** The default: a client of the e2ebot hub. */
+export interface HubLiveServer extends LiveServerBase {
+  readonly transport: 'hub';
+  readonly port: null;
+  readonly controlUrl: null;
+  readonly dashboardUrl: null;
+  readonly origins: [];
+  /** Starts the client and resolves `null` at once; the connection goes on in the background. */
+  listen(): Promise<null>;
+  readonly hub: { state: HubState; port: number | null; generation: string | null };
+  onState(fn: (state: HubState) => void): () => void;
+}
+
+/** The 0.7 per-run server (internal switch; removed before 0.8 is released). */
+export interface LegacyLiveServer extends LiveServerBase {
+  readonly transport: 'live';
+  readonly port: number;
+  readonly origins: string[];
+  readonly dashboardUrl: string;
+  readonly controlUrl: string | null;
+  listen(): Promise<number>;
+  readonly hub: null;
+}
+
+export type LiveServer = HubLiveServer | LegacyLiveServer;
+
 export interface AttachOptions {
   live: LiveServer;
   /** URLs never streamed (frames or events). "/path" strings match the path on any host; other strings are URL prefixes. */
@@ -104,16 +124,16 @@ export interface AttachOptions {
 }
 
 export interface Attachment {
-  /** Tab id on the dashboard, or undefined for a page this attachment does not stream (closed, other context). */
+  /** Tab id in the UI, or undefined for a page this attachment does not stream (closed, other context). */
   tabIdOf(page: PageLike): string | undefined;
   ready(page: PageLike): Promise<void>;
   detach(): Promise<void>;
 }
 
 export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 'live'> {
-  /** Open (or focus) the dashboard. Default true, false when CI is set or E2EBOT_OPEN=0. */
+  /** @deprecated Accepted and ignored: a run never opens a window. */
   open?: boolean;
-  /** How long to wait for an already-open dashboard to reconnect before opening a new tab (default 3000 ms). */
+  /** @deprecated Not read any more. */
   waitMs?: number;
   /** Aborts the start-up: the server is closed and liveView() rejects. */
   signal?: AbortSignal;
@@ -122,9 +142,9 @@ export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 
 export interface LiveView {
   live: LiveServer;
   attachment: Attachment | null;
-  /** Stream another BrowserContext to the same dashboard. */
+  /** Stream another BrowserContext to the same hub run. */
   attach(ctx: BrowserContextLike): Promise<Attachment>;
-  /** Closes the server (the dashboard goes back to its empty state) and detaches every context. */
+  /** Closes the run (the UI sees it end) and detaches every context. */
   close(): Promise<void>;
 }
 
@@ -133,6 +153,7 @@ export const DEFAULT_ORIGIN: 'https://e2ebot.ai';
 export function liveView(context: BrowserContextLike | null, opts?: LiveViewOptions): Promise<LiveView>;
 export function createLive(opts?: LiveServerOptions): LiveServer;
 export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promise<Attachment>;
+/** @deprecated Does nothing in hub mode (a run never opens a window). */
 export function showDashboard(live: LiveServer, opts?: { waitMs?: number; log?: (msg: string) => void; signal?: AbortSignal }): Promise<void>;
 export function openUrl(url: string, log?: (msg: string) => void): void;
 export function launchChromium(opts?: LaunchOptions): Promise<Browser>;

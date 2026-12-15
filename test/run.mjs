@@ -209,7 +209,7 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const run = (env, code) => new Promise(res => {
     const c = spawn(process.execPath, ['--input-type=module', '-e',
       `import * as m from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/index.mjs')).href)}; import { withLegacyEnv } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href)}; ${code}`],
-      { env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+      { env: { PATH: process.env.PATH, E2EBOT_LEGACY_LIVE: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = ''; c.stdout.on('data', d => out += d); c.stderr.on('data', d => err += d);
     c.on('close', () => res({ o: out && JSON.parse(out), err }));
   });
@@ -1381,6 +1381,17 @@ test('CLI: help, version, errors', async () => {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
   }
   r = await cli(['demo'], { E2EBOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /invalid port/);
+});
+
+test('CLI (hub mode): --port, E2EBOT_PORT and E2E_BOT_PORT exit 2 before any browser starts; a script arg named --port is still the script\'s', async () => {
+  const hub = { E2EBOT_LEGACY_LIVE: '', E2EBOT_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-cliport-')) };
+  const script = path.join(hub.E2EBOT_STATE_DIR, 's.mjs'); fs.writeFileSync(script, 'export default async ({ args }) => { console.log("ARGS " + JSON.stringify(args)); };\n');
+  for (const [args, env] of [[['run', '--port', '1', script], {}], [['open', '--port=0', 'http://127.0.0.1:1/'], {}], [['demo', '--port', '3000'], {}], [['run', script], { E2EBOT_PORT: '1' }], [['run', script], { E2E_BOT_PORT: '1' }]]) {
+    const r = await cli(args, { ...hub, ...env }); assert.equal(r.status, 2, args.join(' ') + JSON.stringify(env)); assert.match(r.stderr, /--port was removed in 0\.8/);
+  }
+  const ok = await cli(['run', '--no-ui', script, '--port', '1'], hub); assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /ARGS \["--port","1"\]/);
+  const blank = await cli(['run', '--no-ui', script], { ...hub, E2EBOT_PORT: '' }); assert.equal(blank.status, 0, 'a blank E2EBOT_PORT is ignored');
+  assert.deepEqual(fs.readdirSync(hub.E2EBOT_STATE_DIR).filter(f => f === 'ui.json'), [], '--no-ui starts no hub');
 });
 
 test('CLI run: script gets args (including option-like ones) and exits 0', async () => {

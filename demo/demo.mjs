@@ -44,7 +44,7 @@ export function stop() {
   return new Promise(r => { if (!server?.listening) return r(); server.close(() => r()); server.closeAllConnections?.(); });
 }
 
-export async function scenario(ctx, { durationMs = 60000, interactive = false, firstPage, log = console.log } = {}) {
+export async function scenario(ctx, { durationMs = 60000, interactive = false, live, firstPage, log = console.log } = {}) {
   if (!base) throw new Error('demo: start() first');
   const t0 = Date.now();
   const p1 = firstPage || await ctx.newPage(); await p1.goto(base + '/test/a');
@@ -66,12 +66,19 @@ export async function scenario(ctx, { durationMs = 60000, interactive = false, f
   await step('csp', p2, async () => { await p2.goto(base + '/test/csp'); await sleep(3000); });
   await step('link', p1, async () => { await p1.bringToFront(); await p1.click('#lnk'); await p1.waitForURL('**/test/b'); await sleep(5000); });
   await sleep(Math.max(0, durationMs - (Date.now() - t0)));
+  // Hub mode: with no e2ebot UI (log-only) nobody can take over, so the 5 minute wait is skipped.
+  const logOnly = () => live?.transport === 'hub' && live.hub.state === 'log-only';
   if (!interactive) return;
+  if (logOnly()) return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
   // The bot tries the human check itself (and fails), then waits up to 5 minutes for a person to pass it.
   const h = await ctx.newPage(); await h.goto(base + '/test/human');
   await step('human check', h, async () => { await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go'); });
   log('[e2ebot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
-  const ok = await h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false);
+  // A switch to log-only during the wait (stop, protocol mismatch) aborts it.
+  let off; const gone = new Promise(r => { off = live?.onState?.(st => { if (st === 'log-only') r('skip'); }); });
+  const ok = await Promise.race([h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false), gone]);
+  off?.();
+  if (ok === 'skip') return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
   log('[e2ebot] demo: human check ' + (ok ? 'passed' : 'not passed'));
   if (ok) await sleep(5000); // leave the welcome page on screen for a moment
 }
