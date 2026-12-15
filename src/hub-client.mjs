@@ -51,7 +51,7 @@ const cleanRunId = (id, warn) => {
  * @param {{ runId?: string, label?: string, interactive?: boolean, logFile?: string, dir?: string, ui?: boolean, stats?: object,
  *   log?: (m: string) => void, _spawn?: Function, timing?: object }} o
  */
-export function createHubClient({ runId, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {} } = {}) {
+export function createHubClient({ runId, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {}, _test: T0 = {} } = {}) {
   const T = { pingMs: 10000, watchdogMs: 25000, graceMs: 3000, backoffMs: 250, backoffMax: 5000, slowMs: 5000, budget: 5, ...timing };
   const warn = m => console.error('[e2ebot] ' + m);
   runId = cleanRunId(runId, warn);
@@ -327,6 +327,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     const hello = { t: 'run', runId, label: cutJson(label, 256), interactive };
     rawSend(cn, JSON.stringify(hello));
     cn.ready = true;
+    T0.beforeBase?.(cn); // test hook
     if (!sendBase(cn) || cn.lost) { loss(cn, 'base'); return null; } // a failed adoption stays in the retry loop
     lostGen = null; setState('connected'); drive.backoff = 0;
     log(`${runId} streaming to the e2ebot UI on 127.0.0.1:${info.port}`);
@@ -441,6 +442,6 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   };
   Object.defineProperty(live, 'hub', { get: () => ({ state, port: conn?.info.port ?? null, generation: conn?.generation ?? null }), enumerable: true });
   live._st = st; // tests
-  live._test = { lastConn: () => lastCn, timers: () => timers.size, abortListeners: () => getEventListeners(life.signal, 'abort').length };
+  live._test = { lostGen: () => lostGen, procs: () => child.procs.size, lastConn: () => lastCn, timers: () => timers.size, abortListeners: () => getEventListeners(life.signal, 'abort').length };
   return live;
 }

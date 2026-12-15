@@ -130,7 +130,7 @@ const frameOf = r => { try { return r.frame(); } catch { return null; } };
  * @param {{ live: ReturnType<typeof import('./live-server.mjs').createLive>, block?: Array<string|RegExp|((url: string) => boolean)>,
  *   values?: boolean, fullUrls?: boolean, fallbackShots?: boolean, emulateFocus?: boolean, log?: (msg: string) => void }} opts
  */
-export async function attachLive(ctx, { live, block = [], values = false, fullUrls = false, fallbackShots = true, emulateFocus = true, log = () => {} }) {
+export async function attachLive(ctx, { live, block = [], values = false, fullUrls = false, fallbackShots = true, emulateFocus = true, log = () => {}, _test }) {
   if (!live) throw new Error('attachLive: `live` (from createLive) is required');
   const isBlocked = blockMatcher(block);
   const clean = u => cleanUrl(u, fullUrls);
@@ -172,6 +172,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   const win = live.newWinId?.(); // one window per context: its tabs share it
   if (!chromium) log('frames need Chromium (CDP screencast): this context streams events only');
   const pages = new Map(); // page -> rec
+  if (_test) _test.rec = page => pages.get(page); // test hook: the tab record, to hold cached state stale
   let detached = false, detaching = null;
   // Frames cost CPU: with no dashboard open nothing starts or restarts a screencast. A live without viewer counting always streams.
   const watching = () => typeof live.onViewers !== 'function' || live.viewers() > 0;

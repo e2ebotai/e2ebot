@@ -4156,3 +4156,85 @@ test('b3 known gaps: an over-budget hello, delta or base ends the run socket wit
   const ok = await fakeRun(hub, dir); ok.tab('t1'); await sleep(100); assert.equal(ok.ws.readyState, WebSocket.OPEN, 'a fresh run still connects');
   ok.ws.close();
 }, {}));
+
+// ---- discriminating tests: each one is red when its guard is removed (see the commit message for the mutations) --------
+test('guard 1 tap: ONLY the delivery-time framesBlocked() stops an allowed iframe event while another frame is blocked and rec.blocked is stale; the boundary at == unblockedAt is dropped', async () => {
+  const live = stubLive(), ctx = await browser.newContext(), T = {}, att = await attachLive(ctx, { live, block: ['/login'], fallbackShots: false, _test: T });
+  const page = await ctx.newPage(); const ev = (ts, at = Date.now()) => ({ type: 'click', ts, href: BASE + '/ok', at });
+  PAGES['/two-frames'] = html('<h1>top</h1><iframe src="/ok"></iframe><iframe src="/login/in-frame"></iframe>');
+  PAGES['/ok-frames'] = html('<h1>top</h1><iframe src="/ok"></iframe>');
+  const inOk = () => page.frames().find(f => f.url().endsWith('/ok')), tap = (f, x) => f.evaluate(y => window.__e2eTap(y), x);
+  try {
+    await page.goto(BASE + '/two-frames'); await att.ready(page); await until(() => live.blocks.at(-1) === true, 4000, 'blocked by the second frame'); await sleep(500);
+    const rec = T.rec(page); assert.ok(rec, 'the tab record');
+    for (let k = 0; k < 3; k++) { rec.blocked = false; await tap(inOk(), ev(40 + k)); await sleep(100); } // the cached state is stale (open) before each delivery
+    for (let k = 0; k < 3; k++) assert.equal(clicks(live, 40 + k).length, 0, 'dropped by the full check at delivery: ' + k);
+    // positive control: the same event from the same allowed iframe passes once no frame is blocked
+    await page.goto(BASE + '/ok-frames'); await until(() => live.blocks.at(-1) === false, 4000, 'unblocked'); await sleep(300);
+    await tap(inOk(), ev(50)); await until(() => clicks(live, 50).length === 1, 3000, 'positive control passes');
+    // boundary: at == unblockedAt is dropped, at == unblockedAt + 1 passes
+    const u = Date.now() - 500; rec.unblockedAt = u; await tap(inOk(), ev(51, u)); await tap(inOk(), ev(52, u + 1)); await until(() => clicks(live, 52).length === 1, 3000, 'u + 1 passes');
+    assert.equal(clicks(live, 51).length, 0, 'at == unblockedAt dropped');
+  } finally { await att.detach(); await ctx.close(); }
+});
+
+test('guard 5 cast restart: a held frame of the old cast, delivered through the real CDP callback after a real block/unblock restart, is dropped; a fresh frame passes', async () => {
+  const live = stubLive(), ctx = await browser.newContext(), sess = []; const orig = ctx.newCDPSession.bind(ctx); ctx.newCDPSession = async p => { const s = await orig(p); sess.push(s); return s; };
+  const att = await attachLive(ctx, { live, block: ['/login'], fallbackShots: false }); const page = await ctx.newPage();
+  try {
+    await page.goto(BASE + '/ok'); await att.ready(page); await until(() => live.frames.length > 0, 6000, 'cast 1 frame'); await sleep(250);
+    const s = sess.find(x => x.listenerCount('Page.screencastFrame') > 0); assert.ok(s, 'the screencast session');
+    const held = []; const keep = fm => held.push(fm); s.on('Page.screencastFrame', keep); await until(() => held.length > 0, 3000, 'a real frame of cast 1'); s.off('Page.screencastFrame', keep);
+    const old = { ...held[0], data: Buffer.alloc(24, 9).toString('base64') }; // real metadata of cast 1, a marker payload
+    await page.goto(BASE + '/login'); await until(() => live.blocks.at(-1) === true, 4000, 'blocked: cast 1 stopped');
+    await page.goto(BASE + '/ok'); await until(() => live.blocks.at(-1) === false, 4000, 'unblocked: cast 2 starts'); const n = live.frames.length; await until(() => live.frames.length > n, 6000, 'a frame of cast 2'); await sleep(150);
+    const mark = f => f.b && Buffer.from(f.b).equals(Buffer.alloc(24, 9));
+    await s.send('Page.stopScreencast'); await sleep(300); // cast 2 is quiet: the 10 fps limiter cannot be what drops the held frame
+    s.emit('Page.screencastFrame', old); await sleep(100); assert.ok(!live.frames.some(mark), 'the held frame of cast 1 is dropped');
+    s.emit('Page.screencastFrame', { ...old, metadata: { ...old.metadata, timestamp: Date.now() / 1000 + 1 } }); await sleep(100); assert.ok(live.frames.some(mark), 'positive control: the same payload with a fresh timestamp passes');
+  } finally { await att.detach(); await ctx.close(); }
+});
+
+test('guard 2 run-control: a release that crosses an ep change (no block, no close) replies released ok:false why blocked; no change replies ok', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.replies.length = 0;
+  const p = r.c.release(r.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 1 }); r.setFact({ ep: 1 }); await p;
+  assert.deepEqual(r.replies.filter(m => m.t === 'released'), [{ t: 'released', viewer: 'v1', rq: 2, tabId: 't1', lease: 1, ok: false, why: 'blocked' }]);
+  const q = ctlRig(); await q.c.take(q.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); q.replies.length = 0; await q.c.release(q.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 1 });
+  assert.deepEqual(q.replies.filter(m => m.t === 'released').map(m => [m.ok, m.why]), [[true, undefined]]);
+});
+
+test('guard 2 audit: a lease revoked by a lost connection writes node:input release to the JSONL even though the connection is gone', async () => {
+  const log = path.join(os.tmpdir(), 'g2-audit-' + process.pid + '.jsonl'); fs.rmSync(log, { force: true });
+  const fh = await fhRun((ws, i) => i === 1 && ws.on('message', d => { const m = JSON.parse(d.toString()); if (m.t === 'base') ws.send(JSON.stringify({ t: 'take', viewer: 'v1', rq: 1, tabId: 'tab1', ep: 0 })); if (m.t === 'took' && m.ok) ws.terminate(); }));
+  const live = createHubClient({ dir: fh.dir, interactive: true, logFile: log, log: () => {}, timing: fastT });
+  try {
+    live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); live.onInput('tab1', async ev => (ev.kind === 'prepare' ? 'ok' : true));
+    await live.listen(); await until(() => msgsOf(fh).some(m => m.t === 'base'), 4000, 'base'); await until(() => live.hub.state === 'connecting' || live.hub.state === 'connected' && msgsOf(fh).filter(m => m.t === 'run').length > 1, 4000, 'the connection was lost');
+    await sleep(300); await live.close();
+    const lines = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(l => l.ev?.type === 'node:input').map(l => l.ev.kind);
+    assert.deepEqual(lines, ['take', 'release'], 'take while connected, release audit after the loss');
+  } finally { await live.close(); await fh.stop(); fs.rmSync(log, { force: true }); }
+});
+
+test('guard 3 adoption: a failed base send keeps the attempt in the retry loop; the state is not connected and lostGen is not cleared until a base went out', async () => {
+  const T = { n: 0, seen: [] }; const fh = await fhRun(() => {}); let live;
+  T.beforeBase = cn => { T.n++; T.seen.push({ n: T.n, states: [...live.states], lostGen: live._test.lostGen() }); if (T.n === 1) setTimeout(() => cn.ws.terminate(), 0); if (T.n === 2) cn.ws.terminate(); };
+  live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT, _test: T }); live.states = []; live.onState(s => live.states.push(s));
+  try {
+    await live.listen(); await until(() => T.n >= 3 && live.hub.state === 'connected', 6000, 'third adoption connects'); // 1: ws dies right after the base; 2: ws dead before the base; 3: fine
+    const second = T.seen[1], third = T.seen[2];
+    assert.notEqual(second.lostGen, null, 'a lost connection leaves lostGen set for the retry');
+    assert.equal(second.states.filter(s => s === 'connected').length, 1, 'the dead adoption (2) did not mark connected: only attempt 1 did, before it was lost');
+    assert.notEqual(third.lostGen, null, 'the failed base of attempt 2 did not clear lostGen'); assert.equal(third.states.filter(s => s === 'connected').length, 1, 'no connected state from the failed attempt 2');
+    assert.equal(live._test.lostGen(), null, 'cleared after the successful base'); assert.equal(msgsOf(fh).filter(m => m.t === 'base').length >= 2, true);
+  } finally { await live.close(); await fh.stop(); }
+});
+
+test('guard 4 spawn: a spawn error removes the child from procs; N retries leave no children and the abort-listener count flat', async () => {
+  const dir = hubDir(); let spawns = 0; const errs = []; const orig = console.error; console.error = m => errs.push(String(m));
+  const live = createHubClient({ dir, interactive: false, log: () => {}, timing: { ...fastT, budget: 12 }, _spawn: () => { spawns++; const p = fakeProc(); setTimeout(() => p.emit('error', new Error('spawn ENOENT')), 5); return p; } });
+  try {
+    await live.listen(); await until(() => spawns >= 8, 6000, 'eight failed spawns'); await until(() => live._test.procs() === 0, 1000, 'procs empty after the errors');
+    assert.equal(live._test.procs(), 0, 'no child is kept after its spawn error'); assert.ok(live._test.abortListeners() <= 2, 'abort listeners flat: ' + live._test.abortListeners());
+  } finally { console.error = orig; await live.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
