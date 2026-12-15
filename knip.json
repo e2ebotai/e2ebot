@@ -3,7 +3,8 @@
   "entry": [
     "demo/demo.mjs",
     "test/hub-trace.mjs",
-    "src/ui/dashboard.js"
+    "src/ui/dashboard.js",
+    "site/landing.js"
   ],
   "project": [
     "bin/**/*.mjs",

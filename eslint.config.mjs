@@ -28,7 +28,7 @@ export default [
   },
   // Dashboard: runs in the browser.
   {
-    files: ['src/ui/**/*.js'],
+    files: ['src/ui/**/*.js', 'site/*.js'],
     languageOptions: { sourceType: 'script', globals: globals.browser },
   },
   // tap.js is read as text and injected into every page: a single arrow function that runs in the page.

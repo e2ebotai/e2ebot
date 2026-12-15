@@ -1,0 +1,42 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>E2E Bot: watch headless Playwright tabs live</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="landing.css">
+<body>
+<header><a class="brand" href="/"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="3" r="1.8" fill="#4ade80"/><rect x="5" y="8" width="22" height="17" rx="5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="16" r="2.4" fill="#4ade80"/><circle cx="20" cy="16" r="2.4" fill="#4ade80"/><path d="M12 21h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M2 14v5M30 14v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg> E2E Bot</a><nav><a href="https://github.com/e2ebotai/e2ebot">GitHub</a><a href="https://www.npmjs.com/package/e2ebot">npm</a></nav></header>
+<main>
+  <section class="hero">
+    <h1>Watch your headless browser tests live.</h1>
+    <p>E2E Bot streams every Playwright tab to a window on your computer. Nothing leaves your machine.</p>
+    <div class="cmd"><code id="hero-cmd">npx e2ebot</code><button type="button" data-copy="hero-cmd">Copy</button></div>
+    <p class="muted">Opens the E2E Bot window. Needs Node 20 or later.</p>
+  </section>
+  <section id="upgrade" hidden>
+    <h2>This link is from e2ebot 0.7 or earlier</h2>
+    <p>e2ebot 0.8 shows the runs in a window on your computer, not on this site. Update with <code>npm i -D e2ebot@latest</code>, then run <code>npx e2ebot</code>.</p>
+  </section>
+  <section>
+    <h2>Start a bot</h2>
+    <ol class="steps">
+      <li><h3>Try the demo</h3><div class="cmd"><code id="c1">npx e2ebot demo</code><button type="button" data-copy="c1">Copy</button></div></li>
+      <li><h3>Open any page</h3><div class="cmd"><code id="c2">npx e2ebot open https://example.com</code><button type="button" data-copy="c2">Copy</button></div></li>
+      <li><h3>Run your own script</h3><div class="cmd"><code id="c3">npx e2ebot run script.mjs</code><button type="button" data-copy="c3">Copy</button></div></li>
+    </ol>
+  </section>
+  <section>
+    <h2>Playwright Test</h2>
+    <p>Add the fixtures and every test streams its browser.</p>
+    <div class="cmd"><code id="c4">npm i -D @e2ebot/test</code><button type="button" data-copy="c4">Copy</button></div>
+    <p>Then <code>import { test, expect } from '@e2ebot/test'</code> in place of <code>@playwright/test</code>.</p>
+  </section>
+  <section>
+    <h2>Private by default</h2>
+    <ul>
+      <li>The window and the runs stay on 127.0.0.1. No account, no cloud.</li>
+      <li>Block login, MFA and payment pages with <code>--block</code>: the stream shows only the origin.</li>
+      <li>Typed values stay out of the event log unless you turn on <code>--values</code>.</li>
+      <li>Take over a tab from the window only when you start the run with <code>--interactive</code>.</li>
+    </ul>
+  </section>
+</main>
+<footer><span>MIT license</span><span>e2ebot 0.8</span></footer>
+<script src="landing.js"></script></html>
