@@ -39,8 +39,9 @@ const securityHeaders = port => ({
   'Cross-Origin-Resource-Policy': 'same-origin', 'Cross-Origin-Opener-Policy': 'same-origin',
 });
 // A rejection written straight to a socket (CONNECT, parse errors), where Node's own reply has no security headers.
+// Only destroys when a response already started on the socket or it is not writable.
 const rawReject = (sock, code, headers) => {
-  if (!sock.writable) return sock.destroy();
+  if (sock._httpMessage?.headersSent || !sock.writable) return sock.destroy();
   const h = { ...headers, 'Content-Length': 0, Connection: 'close' };
   sock.end(`HTTP/1.1 ${code} ${http.STATUS_CODES[code]}\r\n${Object.entries(h).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`, () => sock.destroy());
 };
@@ -76,6 +77,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
     const handler = (req, res) => {
       const bad = rawCheck(req, bound);
       if (bad) return reply(res, bad);
+      if (req.headers.expect !== undefined) return reply(res, 417, undefined, undefined, { Connection: 'close' }); // HTTP/1.0 never reaches checkContinue
       if (req.method !== 'GET' && req.method !== 'HEAD') return reply(res, 405);
       const p = (req.url ?? '').split('?')[0];
       if (p === '/status') return reply(res, 200, 'application/json', JSON.stringify({ app: APP, version: VERSION, proto: HUB_PROTO, generation })); // no idle touch
@@ -93,8 +95,9 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
     const expect = (req, res) => reply(res, rawCheck(req, bound) || 417, undefined, undefined, { Connection: 'close' });
     server.on('checkContinue', expect);
     server.on('checkExpectation', expect);
-    server.on('connect', (req, sock) => rawReject(sock, 405, securityHeaders(bound)));
-    server.on('clientError', (err, sock) => rawReject(sock, err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408 : err.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400, securityHeaders(bound)));
+    server.on('connect', (req, sock) => { sock.on('error', () => {}); rawReject(sock, 405, securityHeaders(bound)); });
+    // Parse errors map to 400, a request timeout to 408 and a header overflow to 431.
+    server.on('clientError', (err, sock) => { sock.on('error', () => {}); rawReject(sock, err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408 : err.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400, securityHeaders(bound)); });
     const listen = p => new Promise((res, rej) => { const onErr = e => rej(e); server.once('error', onErr); server.listen(p, '127.0.0.1', () => { server.off('error', onErr); res(); }); });
     try { await listen(port); } catch (e) { if (e.code !== 'EADDRINUSE') throw e; await listen(0); }
     bound = server.address().port;

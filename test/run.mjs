@@ -12,7 +12,7 @@ import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import net from 'node:net';
 import { startHub, readHubInfo, readStopMarker, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
 import { connectHub, HubProtoError, authMac, clientAuth, checkAuth, serverProof, selectProto } from '../src/hub-auth.mjs';
-import { lockName } from '../src/hub-lock.mjs';
+import { lockName, hubNodeOk } from '../src/hub-lock.mjs';
 import { writePrivateJson, readPrivateJson, trustedDir } from '../src/state-files.mjs';
 import crypto from 'node:crypto';
 import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
@@ -2016,11 +2016,18 @@ test('hub: a second start on the same dir is refused; a stale ui.json is overwri
   try { assert.equal(readHubInfo(dir).generation, h2.generation); assert.equal(readHubInfo(dir).pid, process.pid); } finally { await h2.close(); }
 }));
 
+test('hub: Node floor for the Linux abstract lock', () => {
+  for (const [v, ok] of [['20.7.0', false], ['20.8.0', true], ['22.0.0', true], ['18.19.0', false]]) assert.equal(hubNodeOk('linux', v), ok, v);
+  assert.equal(hubNodeOk('darwin', '20.0.0'), true); assert.equal(hubNodeOk('win32', '20.0.0'), true);
+});
+
 test('hub: lock names per platform', () => {
   const sha = s => crypto.createHash('sha256').update(s).digest('hex').slice(0, 32);
   assert.equal(lockName('darwin', '/d', 501), path.join('/d', 'hub.lock')); assert.equal(lockName('freebsd', '/d', 1), path.join('/d', 'hub.lock'));
   assert.equal(lockName('linux', '/d', 1000), `\0e2ebot-hub-1000-${sha('/d')}`);
-  assert.equal(lockName('win32', 'C:\\d', 'bob'), `\\\\.\\pipe\\e2ebot-hub-${sha('bobC:\\d')}`);
+  assert.equal(lockName('win32', 'C:\\d', 'bob'), `\\\\.\\pipe\\e2ebot-hub-${sha('bobc:\\d')}`);
+  assert.equal(lockName('win32', 'C:\\Users\\Bob', 'bob'), lockName('win32', 'c:\\users\\BOB', 'bob'), 'case variants of the dir: one name');
+  assert.equal(lockName('linux', '/D', 1) === lockName('linux', '/d', 1), false, 'linux is case-sensitive');
   assert.notEqual(lockName('linux', '/d', 1), lockName('linux', '/e', 1)); assert.notEqual(lockName('linux', '/d', 1), lockName('linux', '/d', 2));
   assert.notEqual(lockName('win32', 'C:\\d', 'a'), lockName('win32', 'C:\\d', 'b'));
   assert.equal(lockName('aix', '/d', 1), null);
@@ -2148,10 +2155,29 @@ test('hub: raw HTTP edges answer with the security headers', () => hubWith(async
   const r = await rawHttp(p, `GET / HTTP/1.1\r\n${host}\r\n`, 1000); assert.equal(rawStatus(r), 200, 'control request');
 }));
 
-test('hub: an incomplete request is closed within about 6 s', async () => hubWith(async hub => {
+const assertSec = (out, name) => { for (const k of SEC) assert.match(out, new RegExp(`^${k}: .+$`, 'im'), `${name}: ${k}`); assert.match(out, /^Connection: close$/im, name); };
+
+test('hub: an incomplete request is closed within about 6 s with a 408', async () => hubWith(async hub => {
   const r = await rawHttp(hub.port, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\n`, 9000);
   assert.ok(r.closed, 'closed by the hub'); assert.ok(r.ms < 7000, `closed after ${r.ms} ms`);
-  if (r.out) assert.match(r.out, /Content-Security-Policy/i);
+  assert.equal(rawStatus(r), 408, r.out.slice(0, 80)); assertSec(r.out, '408');
+}));
+
+test('hub: Expect on HTTP/1.0 and an unknown expectation answer 417; a header line over the limit answers 431', () => hubWith(async hub => {
+  const host = `Host: 127.0.0.1:${hub.port}\r\n`;
+  for (const [name, text, code] of [
+    ['1.0 Expect', `GET / HTTP/1.0\r\n${host}Expect: 100-continue\r\n\r\n`, 417],
+    ['1.1 Expect: foo', `GET / HTTP/1.1\r\n${host}Expect: foo\r\n\r\n`, 417],
+    ['long header', `GET / HTTP/1.1\r\n${host}X: ${'a'.repeat(70000)}\r\n\r\n`, 431],
+  ]) { const r = await rawHttp(hub.port, text); assert.equal(rawStatus(r), code, name + ': ' + r.out.slice(0, 80)); assert.doesNotMatch(r.out, /HTTP\/1\.[01] 100/, name); assertSec(r.out, name); }
+}));
+
+test('hub: a reset on a CONNECT socket does not crash the hub', () => hubWith(async hub => {
+  for (let i = 0; i < 5; i++) await new Promise(r => {
+    const s = net.connect(hub.port, '127.0.0.1'); s.on('error', () => {});
+    s.on('connect', () => { s.write(`CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\n\r\n`); s.resetAndDestroy(); setTimeout(r, 30); });
+  });
+  assert.equal((await hubGet(hub.port, { url: '/status' })).status, 200);
 }));
 
 test('hub: fails closed on an unsafe state dir and a bad ui.json', async () => {
@@ -2196,6 +2222,33 @@ test('hub: state dir trust: aliases resolve once, unsafe dirs are refused and ne
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
+test('hub: a directory made between the check and the mkdir is not chmodded and is refused', { skip: process.platform === 'win32' }, () => {
+  const base = hubDir();
+  try {
+    const target = path.join(base, 'racy');
+    const hook = p => { fs.mkdirSync(p, { mode: 0o775 }); fs.chmodSync(p, 0o775); };
+    assert.throws(() => trustedDir(target, { create: true, _beforeMkdir: hook }), /writable by group or others/);
+    assert.equal(mode(target), 0o775, 'not chmodded');
+    const deep = path.join(base, 'x', 'y', 'z');
+    assert.throws(() => trustedDir(deep, { create: true, _beforeMkdir: p => { if (p.endsWith('y')) hook(p); } }), /writable by group or others/);
+    assert.equal(mode(path.join(base, 'x', 'y')), 0o775); assert.ok(!fs.existsSync(deep), 'nothing made inside the refused dir');
+    assert.equal(mode(path.join(base, 'x')), 0o700, 'a dir this call made is 0700');
+    const open = path.join(base, 'open'); fs.mkdirSync(open); fs.chmodSync(open, 0o777);
+    assert.throws(() => trustedDir(path.join(open, 'kid'), { create: true }), /writable by group or others/, 'unsafe nearest ancestor'); assert.ok(!fs.existsSync(path.join(open, 'kid')));
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('hub: a lock file left at mode 000 is repaired; a symlink or a foreign kind is not', { skip: process.platform !== 'darwin' && process.platform !== 'freebsd' }, async () => {
+  const dir = hubDir();
+  try {
+    const f = path.join(dir, 'hub.lock'); fs.writeFileSync(f, '', { mode: 0 }); fs.chmodSync(f, 0);
+    const hub = await startHub({ dir, port: 0 });
+    try { assert.equal(mode(f), 0o600); } finally { await hub.close(); }
+    fs.rmSync(f); fs.writeFileSync(path.join(dir, 'target'), '', { mode: 0 }); fs.chmodSync(path.join(dir, 'target'), 0); fs.symlinkSync(path.join(dir, 'target'), f);
+    await assert.rejects(startHub({ dir, port: 0 }), e => !(e instanceof HubBusyError)); assert.equal(mode(path.join(dir, 'target')), 0, 'the link target is untouched');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('registry: a 0755 state dir stays 0755 (only runs/ is chmodded)', { skip: process.platform === 'win32' }, () => withState(async dir => {
   fs.chmodSync(dir, 0o755); registerRun(rec()); assert.equal(readRuns().length, 1);
   assert.equal(mode(dir), 0o755); assert.equal(mode(path.join(dir, 'runs')), 0o700);
@@ -2208,19 +2261,23 @@ test('registry: a valid 0644 record is read like a 0600 one', { skip: process.pl
   assert.deepEqual(readRuns().map(r => r.runId).sort(), ['run-abc-123456', 'run-two']);
 }));
 
-test('readPrivateJson: a swap between lstat and open is refused, the control record is read', () => {
+test('readPrivateJson: a swap between lstat and open is refused, the control record is read', { skip: process.platform === 'win32' && 'needs symlinks and FIFOs' }, () => {
   const base = hubDir();
   try {
-    const f = path.join(base, 'x.json'), other = path.join(base, 'other.json');
+    const f = path.join(base, 'x.json'), other = path.join(base, 'other.json'), prep = path.join(base, 'prepared');
     const put = o => { fs.rmSync(f, { force: true }); fs.writeFileSync(f, JSON.stringify(o), { mode: 0o600 }); fs.chmodSync(f, 0o600); };
-    const swaps = {
-      symlink: () => { fs.writeFileSync(other, '{"a":2}', { mode: 0o600 }); fs.rmSync(f); fs.symlinkSync(other, f); },
-      fifo: () => { fs.rmSync(f); execFileSync('mkfifo', [f]); },
-      bigger: () => { fs.rmSync(f); fs.writeFileSync(f, JSON.stringify({ a: 'x'.repeat(100) }), { mode: 0o600 }); },
+    // Each swap is prepared outside the hook; the hook only renames the prepared path into place.
+    const kinds = {
+      symlink: { make: () => { fs.writeFileSync(other, '{"a":2}', { mode: 0o600 }); fs.symlinkSync(other, prep); }, is: st => st.isSymbolicLink() },
+      fifo: { make: () => execFileSync('mkfifo', [prep]), is: st => st.isFIFO() },
+      bigger: { make: () => fs.writeFileSync(prep, JSON.stringify({ a: 'x'.repeat(100) }), { mode: 0o600 }), is: st => st.isFile() && st.size > 50 },
     };
-    for (const [name, swap] of Object.entries(swaps)) {
+    for (const [name, k] of Object.entries(kinds)) {
       put({ a: 1 }); assert.deepEqual(readPrivateJson(f, 50, { private: true }), { a: 1 }, name + ' control');
-      put({ a: 1 }); assert.equal(readPrivateJson(f, 50, { private: true, _afterLstat: swap }), null, name);
+      put({ a: 1 }); fs.rmSync(prep, { force: true }); k.make();
+      let swapped = false;
+      assert.equal(readPrivateJson(f, 50, { private: true, _afterLstat: () => { fs.renameSync(prep, f); swapped = true; } }), null, name);
+      assert.ok(swapped && k.is(fs.lstatSync(f)), name + ': the swap happened');
     }
     put({ a: 1 }); fs.chmodSync(f, 0o644);
     assert.equal(readPrivateJson(f, 50, { private: true }), null, 'group/other readable, private'); assert.deepEqual(readPrivateJson(f, 50), { a: 1 }, 'not private');
@@ -2251,7 +2308,7 @@ test('hub: port validation', async () => {
   finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('hub: CLI __hub-serve starts, stops on SIGTERM and stays out of --help', async () => {
+test('hub: CLI __hub-serve starts, stops on SIGTERM and stays out of --help', { skip: process.platform === 'win32' && 'SIGTERM kills a Windows process without a graceful stop' }, async () => {
   const dir = hubDir();
   const p = spawn(process.execPath, [path.join(ROOT, 'bin/e2ebot.mjs'), '__hub-serve', '--port', '0'], { env: { ...process.env, E2EBOT_STATE_DIR: dir }, stdio: ['ignore', 'ignore', 'pipe'] });
   let err = ''; p.stderr.on('data', d => { err += d; }); const exited = new Promise(r => p.on('exit', (c, s) => r({ c, s })));

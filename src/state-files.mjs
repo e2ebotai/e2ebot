@@ -11,32 +11,57 @@ export const ours = st => typeof process.getuid !== 'function' || st.uid === pro
 
 const bad = (dir, why) => new Error(`e2ebot: hub state dir ${dir} ${why} (set E2EBOT_STATE_DIR to a private directory of yours)`);
 
-/**
- * The hub's state dir as one absolute real path, checked once; every later file operation uses it. Every component
- * from the root must be a directory of root or of ours that no group/other can write (unless sticky, like /tmp). The
- * last one must be ours with no group/other write bit. It is created 0700 when missing and `create` is set; an
- * existing directory is never chmodded: it is refused instead. Throws otherwise.
- */
-export function trustedDir(dir, { create = false } = {}) {
-  const abs = path.resolve(dir), posix = typeof process.getuid === 'function';
-  let made = false;
-  if (create) { try { fs.lstatSync(abs); } catch { made = true; } fs.mkdirSync(abs, { recursive: true, mode: 0o700 }); }
-  let real;
-  try { real = fs.realpathSync(abs); } catch { throw bad(abs, 'cannot be resolved'); }
-  if (made) fs.chmodSync(real, 0o700); // only a directory created just now
-  if (!posix) {
-    // Windows has no owner or mode in Node: only the user profile (private by default ACL) is trusted.
-    const home = fs.realpathSync(os.homedir()), rel = path.relative(home.toLowerCase(), real.toLowerCase());
-    if (rel.startsWith('..') || path.isAbsolute(rel)) throw bad(real, 'is outside your user profile, so its access rights cannot be checked');
-    return real;
-  }
+// Every component of `real` (an existing real path) must be a directory of root or of ours that no group/other can write
+// (unless sticky, like /tmp). The last one must be ours with no group/other write bit, unless `parent`: then it is held to
+// the same rule as the ancestors, because it is only the place where a new directory will be created.
+function walkTrusted(real, parent) {
   const parts = real.split(path.sep), uid = process.getuid();
   for (let i = 1; i <= parts.length; i++) {
-    const p = parts.slice(0, i).join(path.sep) || path.sep, last = i === parts.length, st = fs.lstatSync(p);
+    const p = parts.slice(0, i).join(path.sep) || path.sep, last = i === parts.length && !parent, st = fs.lstatSync(p);
     if (!st.isDirectory()) throw bad(p, 'is not a directory');
     if (last ? st.uid !== uid : st.uid !== 0 && st.uid !== uid) throw bad(p, 'is owned by another user');
     if ((st.mode & 0o022) && (last || !(st.mode & 0o1000))) throw bad(p, 'is writable by group or others');
   }
+}
+
+/**
+ * The hub's state dir as one absolute real path, checked once; every later file operation uses it. Every component
+ * from the root must be a directory of root or of ours that no group/other can write (unless sticky, like /tmp). The
+ * last one must be ours with no group/other write bit. With `create`, the nearest existing ancestor is checked first,
+ * then each missing component is made with mkdir(0700), one at a time; only a directory that this very call made is
+ * chmodded 0700 (EEXIST: never chmodded, checked like any existing one). An existing directory is never chmodded: it
+ * is refused instead. Extended ACLs (macOS) are not read: only mode bits and owners. Throws otherwise.
+ * `_beforeMkdir(path)` is a hook for tests.
+ */
+export function trustedDir(dir, { create = false, _beforeMkdir } = {}) {
+  const abs = path.resolve(dir), posix = typeof process.getuid === 'function';
+  if (create) {
+    const missing = [];
+    let top = abs;
+    for (;;) {
+      try { fs.lstatSync(top); break; } catch (e) { if (e.code !== 'ENOENT' || path.dirname(top) === top) break; missing.unshift(path.basename(top)); top = path.dirname(top); }
+    }
+    let cur;
+    try { cur = fs.realpathSync(top); } catch { throw bad(top, 'cannot be resolved'); }
+    if (posix && missing.length) walkTrusted(cur, true);
+    for (const [i, name] of missing.entries()) {
+      const p = path.join(cur, name);
+      _beforeMkdir?.(p);
+      try { fs.mkdirSync(p, { mode: 0o700 }); fs.chmodSync(p, 0o700); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      try { cur = fs.realpathSync(p); } catch { throw bad(p, 'cannot be resolved'); }
+      if (posix && i < missing.length - 1) walkTrusted(cur, true);
+    }
+  }
+  let real;
+  try { real = fs.realpathSync(abs); } catch { throw bad(abs, 'cannot be resolved'); }
+  if (!posix) {
+    // Windows has no owner or mode in Node: only the user profile (private by default ACL) is trusted. The account's
+    // home (os.userInfo), not the USERPROFILE variable. A real ACL check is tracked as W1 (phase C, Windows runner).
+    const home = fs.realpathSync(os.userInfo().homedir), rel = path.relative(home.toLowerCase(), real.toLowerCase());
+    if (rel.startsWith('..') || path.isAbsolute(rel)) throw bad(real, 'is outside your user profile, so its access rights cannot be checked');
+    return real;
+  }
+  walkTrusted(real, false);
   return real;
 }
 
