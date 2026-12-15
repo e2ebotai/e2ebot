@@ -1450,10 +1450,52 @@ test('auto-open: no window while the run is not connected; a viewer means no sho
 
 test('auto-open: a failing show prints the link line; a throwing show prints one line; neither throws', async () => {
   const { autoOpen } = await import('../src/cli-window.mjs');
-  for (const [show, re] of [[async () => ({ state: 'failed', why: 'no browser', url: 'http://127.0.0.1:1/#t=x' }), /^could not open the e2ebot window: no browser\n\[e2ebot\] open this link once \(single use, 60 s\): http:\/\/127\.0\.0\.1:1\/#t=x$/], [async () => { throw new Error('boom\nstack'); }, /^could not open the e2ebot window: boom$/], [async () => undefined, /no answer from the hub$/]]) {
+  for (const [show, re] of [[async () => ({ state: 'failed', why: 'no browser', url: 'http://127.0.0.1:1/#t=x' }), /^could not open the e2ebot window: no browser\n\[e2ebot\] open this link once \(single use, 60 s\): http:\/\/127\.0\.0\.1:1\/#t=x$/], [async () => { throw new Error('boom\nstack'); }, /^could not open the e2ebot window: boom$/], [async () => undefined, /^the e2ebot window is still starting$/], [async () => ({ state: 'failed', why: 'page.goto: net::ERR_ABORTED at http://127.0.0.1:1/#t=abcdefghijklmnopqrstuA', url: 'http://127.0.0.1:1/#t=x' }), /^could not open the e2ebot window: page\.goto: net::ERR_ABORTED at http:\/\/127\.0\.0\.1:1\/#t=…\n/]]) {
     const said = []; const live = fakeLive(0, 'connected'); autoOpen(live, { show, say: m => said.push(m) }); await sleep(30);
     assert.equal(said.length, 1); assert.match(said[0], re);
   }
+});
+
+test('auto-open: a run that streams nothing settles at once and prints nothing', async () => {
+  const { autoOpen } = await import('../src/cli-window.mjs');
+  for (const st of ['log-only', 'closed']) {
+    const said = []; let shows = 0; const live = fakeLive(0, st); const t = Date.now();
+    await autoOpen(live, { show: async () => { shows++; }, say: m => said.push(m) }).done; assert.ok(Date.now() - t < 500); assert.equal(shows, 0); assert.deepEqual(said, []);
+  }
+  const said = []; const live = fakeLive(0, 'connecting'); const job = autoOpen(live, { show: async () => { throw new Error('no'); }, say: m => said.push(m) });
+  live.set('log-only'); await job.done; live.set('connected'); await sleep(30); assert.deepEqual(said, []);
+});
+
+test('auto-open: no show and no line when the run closed or stopped streaming while waiting for a viewer', async () => {
+  const { autoOpen } = await import('../src/cli-window.mjs');
+  for (const end of [live => { live.closed = true; }, live => live.set('log-only')]) {
+    const said = []; let shows = 0, release; const live = fakeLive(0, 'connected'); live.waitViewer = () => new Promise(r => { release = r; });
+    const job = autoOpen(live, { show: async () => { shows++; return { state: 'open' }; }, say: m => said.push(m) });
+    end(live); release(false); await job.done; assert.equal(shows, 0); assert.deepEqual(said, []);
+  }
+});
+
+test('auto-open: showWindow sends the focus flag; the run asks without focus', async () => {
+  const { showWindow } = await import('../src/cli-window.mjs');
+  const dir = hubDir(); const seen = [];
+  const hub = await startHub({ dir, port: 0, _window: { headless: true, openUrl: () => {}, launch: async () => { throw new Error('x'); } } });
+  try {
+    process.env.E2EBOT_CHROME_EXE = process.execPath; const orig = hub.window.show; hub.window.show = async (...a) => { seen.push(a); return orig.apply(hub.window, a); };
+    await showWindow(dir, () => {}, false); await showWindow(dir, () => {});
+  } finally { delete process.env.E2EBOT_CHROME_EXE; await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  assert.deepEqual(seen.map(a => a[0]), [false, true]);
+});
+
+test('CLI open: the loaded line cleans the URL (and --full-urls keeps it); the streaming line follows within 2 s (--no-ui and --no-open)', async () => {
+  const env = { E2EBOT_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-openurl-')), E2EBOT_OPEN: '0' };
+  const url = 'data:text/html,review#access_token=phase-e-review-secret';
+  for (const [extra, secret] of [[['--no-ui'], false], [['--no-ui', '--full-urls'], true], [['--no-open'], false]]) {
+    let tLoaded = 0, tStream = 0;
+    const out = await new Promise(res => { const c = spawn(process.execPath, [BIN, 'open', ...extra, url], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }); let o = ''; c.stdout.on('data', d => { o += d; if (!tLoaded && /loaded/.test(o)) tLoaded = Date.now(); if (!tStream && /streaming/.test(o)) { tStream = Date.now(); c.kill('SIGINT'); } }); c.on('close', () => res(o)); });
+    assert.match(out, /loaded data:/); assert.equal(out.includes('phase-e-review-secret'), secret); assert.match(out, /streaming 1 tab/);
+    assert.ok(tStream - tLoaded < 2000, extra.join(' ') + ' gap ' + (tStream - tLoaded) + ' ms'); console.log('  gap ' + extra.join(' ') + ': ' + (tStream - tLoaded) + ' ms');
+  }
+  await cliOut(['stop'], { ...process.env, ...env }).catch(() => {});
 });
 
 test('CLI (hub mode): --port on demo/open/run is an unknown option; E2EBOT_PORT is not read; a script arg named --port is still the script\'s', async () => {

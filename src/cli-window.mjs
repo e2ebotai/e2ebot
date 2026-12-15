@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import { connectHub } from './hub-auth.mjs';
 import { installChromium } from './app-window.mjs';
 
+/** Hides a navigation ticket (`#t=<ticket>`) in a diagnostic: the ticket belongs on the single-use link line only. */
+export const scrubTicket = s => String(s).replace(/#t=[A-Za-z0-9_-]+/g, '#t=…');
+
 /** Link mode (no window): `--no-open`, E2EBOT_OPEN=0 or CI; E2EBOT_OPEN=1 wins over CI unless `--no-open`. */
 export function noWindow({ noOpen, env = process.env } = {}) {
   return noOpen === true || (env.E2EBOT_OPEN !== '1' && (env.E2EBOT_OPEN === '0' || !!env.CI));
@@ -14,10 +17,10 @@ export async function askHub(dir, msg, ms = 9000) {
   try { return await new Promise(res => { const t = setTimeout(res, ms); k.ws.once('message', d => { clearTimeout(t); res(JSON.parse(d.toString())); }); k.ws.send(JSON.stringify(msg)); }); } finally { k.ws.close(); }
 }
 
-/** Installs Chromium when missing, then asks the hub to show (and focus) its window. Resolves to `{ state: 'open' }`, `{ state, why, url }` or undefined. */
-export async function showWindow(dir, say = console.log) {
+/** Installs Chromium when missing, then asks the hub to show its window (raised when `focus`). Resolves to `{ state: 'open' }`, `{ state, why, url }` or undefined. */
+export async function showWindow(dir, say = console.log, focus = true) {
   if (!process.env.E2EBOT_CHROME_EXE && !fs.existsSync((await import('playwright-core')).chromium.executablePath())) await installChromium().catch(e => say(e.message.split('\n')[0]));
-  return askHub(dir, { t: 'show', focus: true });
+  return askHub(dir, { t: 'show', focus });
 }
 
 /**
@@ -29,20 +32,24 @@ export async function showWindow(dir, say = console.log) {
 export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' + m), viewerMs = 1500 }) {
   let done = false, settle;
   const printed = new Promise(r => { settle = r; });
+  const streams = () => !live.closed && live.hub.state === 'connected';
   const go = () => {
     if (done) return; done = true;
     (async () => {
       try {
         if (link) return say('--no-open: watch it with "npx e2ebot"');
         if (await live.waitViewer(viewerMs)) return say('the e2ebot window is already open: the run shows there');
+        if (!streams()) return; // closing, or the run no longer streams: nothing to show
         const r = await show();
         if (r?.state === 'open') say('opened the e2ebot window');
-        else if (r?.url) say(`could not open the e2ebot window: ${r.why}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
-        else say('could not open the e2ebot window: no answer from the hub');
+        else if (r?.url) say(`could not open the e2ebot window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
+        else say('the e2ebot window is still starting');
       } catch (e) { say(`could not open the e2ebot window: ${String(e?.message || e).split('\n')[0]}`); }
     })().finally(settle);
   };
+  const stop = s => s === 'log-only' || s === 'closed';
+  if (live.closed || stop(live.hub.state)) { settle(); return Object.assign(() => {}, { done: printed }); } // streams nothing: no wait
   if (live.hub.state === 'connected') { go(); return Object.assign(() => {}, { done: printed }); }
-  const off = live.onState(s => { if (s === 'connected') { off(); go(); } });
+  const off = live.onState(s => { if (s === 'connected') { off(); go(); } else if (stop(s)) { off(); settle(); } });
   return Object.assign(() => off(), { done: printed });
 }

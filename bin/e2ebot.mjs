@@ -5,8 +5,9 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { liveView, launchChromium, launchPersistentChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
+import { cleanUrl } from '../src/attach.mjs';
 import { connectHub } from '../src/hub-auth.mjs';
-import { noWindow, askHub, showWindow, autoOpen } from '../src/cli-window.mjs';
+import { noWindow, askHub, showWindow, autoOpen, scrubTicket } from '../src/cli-window.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 
@@ -152,7 +153,7 @@ if (cmd === '__hub-serve') {
       const r = await showWindow(dir, m => console.log('[e2ebot] ' + m));
       if (!r) console.log('[e2ebot] the UI window is still starting');
       else if (r.state === 'open') console.log(`[e2ebot] UI window open (hub http://127.0.0.1:${info.port}, pid ${info.pid})`);
-      else console.log(`[e2ebot] could not open the UI window: ${r.why}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
+      else console.log(`[e2ebot] could not open the UI window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
     }
   } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
   process.exit(0);
@@ -208,13 +209,14 @@ try {
   viewStart = liveView(context, { ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
-  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m)) });
+  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m), false) });
 
   if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
   else if (cmd === 'open') {
     for (const [i, url] of urls.entries()) {
       const failed = await (await (i === 0 ? firstPage() : context.newPage())).goto(url).then(() => null, e => e);
-      console.log('[e2ebot] ' + (failed ? `could not load ${url}: ${failed.message.split('\n')[0]}` : `loaded ${url}`));
+      const shown = cleanUrl(url, opts.fullUrls);
+      console.log('[e2ebot] ' + (failed ? `could not load ${shown}: ${scrubTicket(failed.message.split('\n')[0])}` : `loaded ${shown}`));
     }
     await Promise.race([auto?.done, wait(15000)]);
     const n = context.pages().length;
