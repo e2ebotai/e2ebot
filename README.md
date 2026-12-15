@@ -14,8 +14,15 @@ npx e2ebot demo
 A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects to the hub. It never opens a
 window. The hub ends by itself after 10 minutes with no runs and no viewers.
 
-**Update to 0.8.0 from 0.5 to 0.7.** Version 0.8 has no compatibility mode. A run has no server and no port of its
-own: it connects to the hub. `--port` is an unknown option on `demo`, `open` and `run`, and `E2EBOT_PORT` is not read.
+## Upgrading from 0.7 or earlier
+
+e2ebot 0.8 shows the runs in a local window. Update with `npm i -D e2ebot@latest` (and `@e2ebot/test@latest`).
+Start the window with `npx e2ebot`. Remove `E2EBOT_ORIGINS`, `E2EBOT_INDEX_PORT`, `E2EBOT_PORT`, `--port`,
+`--no-open` on runs and the `E2E_BOT_*` names from your scripts; remove `port` from `use: { e2ebot: { … } }` and
+rename the fixtures `e2eBot`/`e2eBotLive` to `e2ebot`/`e2ebotLive`. `npx e2ebot watch` is gone. Chrome no longer
+asks for the local network permission; you can remove that permission for e2ebot.ai.
+
+Version 0.8 has no compatibility mode: a run has no server and no port of its own, it connects to the hub.
 
 ## Install
 
