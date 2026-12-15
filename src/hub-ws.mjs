@@ -1,8 +1,9 @@
 // The hub's WebSocket side: /run and /ctl (mutual HMAC handshake, see hub-auth.mjs) and /ui (single-use tickets, then
 // sessions). Admission is decided before ws allocates anything; every failure closes the socket and says little.
-// No run data is relayed yet.
+// Run data and viewer input go through hub-relay.mjs; drop() is the one terminal op and ends the peer's relay state first.
 import crypto from 'node:crypto';
 import WebSocket, { WebSocketServer } from 'ws';
+import { createRelay } from './hub-relay.mjs';
 import { serverHello, checkAuth, serverProof, selectProto, HUB_RANGE, canon, exact } from './hub-auth.mjs';
 
 const PATHS = { '/run': { role: 'run', max: 8 << 20 }, '/ctl': { role: 'ctl', max: 4096 }, '/ui': { role: 'ui', max: 65536 } };
@@ -18,19 +19,23 @@ const parse = d => { try { return JSON.parse(d.toString('utf8')); } catch { retu
 const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
 
 /** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), and timing options. */
-export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000 }) {
+export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {} }) {
   const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
   const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
   const retiring = new Set(), tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
   let pre = 0, down = false, hold = 0;
 
   const log = (kind, line) => { const n = performance.now(); if (n - (logged.get(kind) ?? -Infinity) >= 10000) { logged.set(kind, n); console.error(line); } };
+  let relay; // created right after drop and kill, which it calls
   const drop = (c, code, why = '') => {
     if (c.dead) return; c.dead = true;
+    relay.end(c, why); // synchronously, before the close frame: a revoked viewer leaves the runs first
     try { c.ws.close(code, why); } catch {}
     const t = setTimeout(() => c.ws.terminate(), 1000); t.unref(); c.ws.once('close', () => clearTimeout(t));
   };
-  const kill = c => { c.dead = true; c.ws.terminate(); }; // dead first: nothing already buffered in ws may act after this
+  const kill = c => { c.dead = true; relay.end(c, 'lost'); c.ws.terminate(); }; // dead first: nothing already buffered in ws may act after this
+  relay = createRelay({ stats, opts: relayOpts, drop, fatal: () => stop() });
+  relay._hooks();
   // A socket that was replaced or evicted waits for its close reply; at most MAX_RETIRING wait, the oldest is cut first.
   const retire = (c, code) => {
     retiring.add(c); c.ws.once('close', () => retiring.delete(c));
@@ -68,6 +73,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     c.conn = (c.role === 'run' ? 'r' : 'k') + (++seq[c.role === 'run' ? 'r' : 'k']);
     send(c, serverProof(key, f, sel, c.conn));
     authenticated(c);
+    if (c.role === 'run') relay.runReady(c);
   }
 
   function uiAuth(c, m) {
@@ -100,6 +106,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     attach(c, s);
     if (token) send(c, { t: 'session', v: token });
     send(c, { t: 'ready', gen: generation });
+    relay.uiReady(c);
   }
 
   function ctlCommand(c, data) {
@@ -160,7 +167,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     ws.on('error', () => {});
     ws.on('pong', d => { if (c.ping && d.equals(c.ping)) c.ping = null; }); // only the outstanding payload counts
     ws.on('close', () => {
-      all.delete(c); clearTimeout(c.authTimer); clearTimeout(c.life); c.stopBudget();
+      relay.end(c, 'lost'); all.delete(c); clearTimeout(c.authTimer); clearTimeout(c.life); c.stopBudget();
       reserved[role]--;
       if (c.authed) { authed[role]--; idle.touch(); } else pre--;
       if (c.sess?.c === c) c.sess.c = null;
@@ -169,7 +176,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
       if (down || c.dead || ws.readyState !== WebSocket.OPEN) return;
       if (!c.authed) return preAuth(c, data, isBinary);
       if (role === 'ctl') return ctlCommand(c, data);
-      if (isBinary || parse(data) === undefined) kill(c); // run and ui send nothing yet; valid JSON is ignored
+      relay.message(c, data, isBinary);
     });
     c.authTimer = setTimeout(() => deny(c), authMs);
     if (role !== 'ui') { const h = serverHello(generation); c.sn = h.sn; send(c, h.msg); }
@@ -178,6 +185,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
   /** Starts the shutdown: refuses new upgrades, says goodbye, waits closeGraceMs for the peers, then terminates the rest. */
   async function shutdown(reason) {
     down = true; clearInterval(hb);
+    relay.stop(); // every run ends with "stop" (viewers hear run-removed) before the byes and the 4000 closes
     for (const c of all) {
       try {
         if (c.role === 'run' && c.authed) send(c, { t: 'bye', reason });

@@ -12,6 +12,7 @@ import { acquireHubLock, HubBusyError } from './hub-lock.mjs';
 import { idleClock } from './single-instance.mjs';
 import { APP, HUB_PROTO, readHubInfo } from './hub-auth.mjs';
 import { createSockets, MAX_CONNECTIONS } from './hub-ws.mjs';
+import { RELAY_OPTS } from './hub-relay.mjs';
 
 export const HUB_PORT = 3223;
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -58,10 +59,13 @@ function rawCheck(req, port) {
 
 const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
 
-/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs. Anything else is ignored. `_writeMarker` is a test hook. */
-export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker } = {}) {
+/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker` is a test hook. */
+export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _test, ...rest } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));
+  const relay = Object.fromEntries(Object.keys(RELAY_OPTS).filter(k => rest[k] !== undefined).map(k => [k, posInt(k, rest[k])]));
+  if (_test) relay._test = _test;
+  const stats = {};
   posInt('idleMs', idleMs); posInt('checkMs', checkMs);
   const real = trustedDir(dir, { create: true });
   const generation = crypto.randomBytes(16).toString('hex');
@@ -73,7 +77,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
   const conns = new Set(); // every accepted TCP socket, upgraded or rejected ones included
   try {
     sockets = createSockets({
-      key, generation, port: () => bound, idle: (idle = idleClock(idleMs)), ...timing,
+      key, generation, port: () => bound, idle: (idle = idleClock(idleMs)), ...timing, relay, stats,
       rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound)),
       onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'),
     });
@@ -124,5 +128,5 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
   })();
   timer = setInterval(() => { if (idle.expired(sockets.isActive())) close(); }, checkMs);
   timer.unref();
-  return { port: bound, generation, close, closed };
+  return { port: bound, generation, close, closed, stats };
 }

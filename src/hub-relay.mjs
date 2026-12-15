@@ -1,0 +1,403 @@
+// The hub's relay: run data to the dashboards (viewers) and viewer input to the runs. Spec: B2b. It knows no auth: hub-ws.mjs
+// calls runReady/uiReady after the handshake, message() for every later message and end() once per peer (through drop).
+// The hub stamps identities and routes. The run stays authoritative for leases, input checks and snapshot content. The hub
+// keeps, per tab, only the last relayed state and privacy epoch `ep`, and never forwards a frame or event of a tab that is
+// blocked, closed or at another `ep` (rule d). Malformed or over-cap run text closes that run (fail closed).
+import { parseUiInput, parseTakeSize, isEp } from './relay-input.mjs';
+
+const KIB = 1024, MIB = 1 << 20, U32 = 0xfffffffe, MAX_ID = 999999998; // conn and viewer ids are r<n>/v<n>, n up to 9 digits
+export const RELAY_OPTS = {
+  helloMs: 3000, syncMs: 5000, syncSlots: 8, blockDrainMs: 2000, flushMs: 100, frameHigh: 256 * KIB, userMax: MIB, textMax: 8 * MIB + 64 * KIB,
+  runBytes: 16 * MIB, hubBytes: 64 * MIB, inputRate: 1000, uiMsgRate: 2000, uiByteRate: MIB, tombstones: 4096, cleanupMsgs: 64, cleanupBytes: 64 * KIB, retiredBatches: 2,
+};
+const STATS = ['framesIn', 'framesOut', 'framesSkipped', 'framesDropped', 'framesBudget', 'pendingBytes', 'privacyDrops', 'staleReplies', 'syncDrops', 'textOut', 'uiDropped', 'drainKills', 'runErrors', 'inputsForwarded', 'inputsDropped', 'inputsThrottled', 'syncs'];
+const CAP = { run: KIB, base: 4 * MIB, tab: 16 * KIB, blocked: 16 * KIB, closed: KIB, event: 16 * KIB, snapshot: 4 * MIB, 'sync-end': 256, took: KIB, released: KIB, lost: KIB, bye: 256 };
+const MAX_TABS = 256, MAX_EVENTS = 300, MAX_JPEG = 4 * MIB, UI_CAP = 16 * KIB, HEADER = 18;
+const WHY = new Set(['end', 'lost', 'error', 'resync', 'stop']);
+const ID = /^[A-Za-z0-9_-]{1,64}$/, VID = /^v[0-9]{1,9}$/;
+
+const isId = s => typeof s === 'string' && ID.test(s);
+const plain = o => !!o && typeof o === 'object' && !Array.isArray(o);
+const keysOk = (m, req, opt = []) => plain(m) && req.every(k => Object.hasOwn(m, k)) && Object.keys(m).every(k => req.includes(k) || opt.includes(k));
+const rqOk = n => Number.isInteger(n) && n >= 1 && n <= 0x7fffffff;
+const short = s => typeof s === 'string' && Buffer.byteLength(s) <= 256;
+class Proto extends Error { constructor(code) { super('relay protocol'); this.code = code; } }
+const bad = (code = 4400) => { throw new Proto(code); };
+
+// ---- run text schemas -------------------------------------------------------------------------------------------------
+function tabRec(o) {
+  if (!keysOk(o, ['tabId', 'url', 'title', 'status', 'ep'], ['win', 'opener']) || !isId(o.tabId) || typeof o.url !== 'string' || typeof o.title !== 'string' || !isEp(o.ep)
+    || (o.status !== 'open' && o.status !== 'blocked') || o.ep % 2 !== (o.status === 'blocked' ? 1 : 0) || (o.win !== undefined && !isId(o.win)) || (o.opener !== undefined && !isId(o.opener))) bad();
+  return o;
+}
+const eventRow = o => { if (!keysOk(o, ['tabId', 'ep', 'ev']) || !isId(o.tabId) || !isEp(o.ep) || !plain(o.ev)) bad(); };
+function lists(m) { // tabs and events of a base or snapshot
+  if (!Array.isArray(m.tabs) || !Array.isArray(m.events)) bad();
+  if (m.tabs.length > MAX_TABS || m.events.length > MAX_EVENTS) bad(4413);
+  const ids = new Set(); for (const t of m.tabs) { tabRec(t); if (ids.has(t.tabId)) bad(); ids.add(t.tabId); }
+  m.events.forEach(eventRow);
+}
+
+/** @param {{ stats: object, opts?: object, drop: (c, code, why) => void, fatal?: () => void }} ctx */
+export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
+  const o = { ...RELAY_OPTS, ...opts }, T = opts._test ?? {};
+  for (const k of STATS) stats[k] ??= 0;
+  const now = () => T.now?.() ?? performance.now();
+  const buffered = c => T.buffered?.(c.ws, c.id) ?? c.ws.bufferedAmount;
+  const runs = new Map(), viewers = new Map(), slots = new Map(), queue = [];
+  let vSeq = 0, sidSeq = 0, active = 0, down = false, pumping = false, again = false;
+
+  const send = (c, data, cb) => { try { c.ws.send(data, cb); } catch { cb?.(new Error('send')); } };
+  // A send whose callback matters. `holdSend` (tests) keeps the callback from firing.
+  const sendCb = (c, data, cb) => { const held = T.holdSend?.(c.ws, data, c.id); send(c, data, err => { if (!held) cb(err); }); };
+  const bucket = (cap, rate) => ({ cap, rate, tokens: cap, at: now() });
+  function spend(b, n) {
+    const t = now(); b.tokens = Math.min(b.cap, b.tokens + (t - b.at) * b.rate / 1000); b.at = t;
+    if (b.tokens < n) return false;
+    b.tokens -= n; return true;
+  }
+
+  // ---- to the dashboards ----
+  // Text is never skipped: a viewer that cannot take it is ended. `drain`: blocked/closed must be written within blockDrainMs.
+  function uiText(v, s, drain) {
+    const c = v.c;
+    if (c.dead) return false;
+    if (buffered(c) + Buffer.byteLength(s) > o.textMax) { stats.uiDropped++; drop(c, 4408, 'backlog'); return false; }
+    stats.textOut++;
+    if (!drain) { send(c, s); return true; }
+    const t = setTimeout(() => { v.timers.delete(t); stats.drainKills++; drop(c, 4408, 'drain'); }, o.blockDrainMs); t.unref(); v.timers.add(t);
+    sendCb(c, s, () => { clearTimeout(t); v.timers.delete(t); });
+    return true;
+  }
+  const fan = (r, s, drain) => { for (const l of [...r.links.values()]) if (l.live) uiText(l.v, s, drain); };
+  const info = r => ({ run: r.id, runId: r.runId, label: r.label, interactive: r.interactive });
+
+  // ---- pending frames ----
+  function pendDel(l, tabId) {
+    const e = l.pend.get(tabId); if (!e) return;
+    l.pend.delete(tabId); l.r.pb -= e.n; stats.pendingBytes -= e.n;
+  }
+  const purge = (r, tabId) => { for (const l of r.links.values()) pendDel(l, tabId); };
+  const room = (c, n) => { const b = buffered(c); return n > o.frameHigh ? b === 0 : b + n <= o.frameHigh; }; // a big frame only on an empty socket
+  function out(l, tabId, e) { send(l.v.c, e.buf); stats.framesOut++; l.sent.set(tabId, e.fid); }
+  function offer(l, tabId, e) {
+    if (l.v.c.dead) return;
+    if (room(l.v.c, e.n)) { pendDel(l, tabId); return out(l, tabId, e); }
+    const had = l.pend.has(tabId); pendDel(l, tabId); // the older entry never stays stale
+    if (l.r.pb + e.n > o.runBytes || stats.pendingBytes + e.n > o.hubBytes) { stats.framesBudget++; return; }
+    if (had) stats.framesSkipped++;
+    l.pend.set(tabId, e); l.r.pb += e.n; stats.pendingBytes += e.n;
+  }
+  function flush() {
+    for (const v of [...viewers.values()]) for (const l of [...v.links.values()]) {
+      for (const [tabId, e] of [...l.pend]) {
+        if (v.c.dead) break;
+        const t = l.r.tabs.get(tabId);
+        if (!t || t.blocked || t.ep !== e.ep) { pendDel(l, tabId); stats.privacyDrops++; continue; }
+        if (e.fid <= (l.sent.get(tabId) ?? 0)) { pendDel(l, tabId); stats.framesDropped++; continue; }
+        if (room(v.c, e.n)) { pendDel(l, tabId); out(l, tabId, e); }
+      }
+    }
+  }
+  const flusher = setInterval(flush, o.flushMs); flusher.unref();
+  const uiFrame = (r, ep, seq, tabId, jpeg) => {
+    const rb = Buffer.from(r.id), tb = Buffer.from(tabId), h = Buffer.alloc(3 + rb.length + 8 + tb.length);
+    let p = 0; h[p++] = 3; h[p++] = rb.length; p += rb.copy(h, p); h.writeUInt32BE(ep, p); h.writeUInt32BE(seq, p + 4); p += 8; h[p++] = tb.length; tb.copy(h, p);
+    return Buffer.concat([h, jpeg]);
+  };
+
+  // ---- to the runs ----
+  // kind: 'user' (throttleable input: dropped past userMax), 'cleanup' (release, key up, mouse up: capped per viewer in flight), 'control'.
+  function toRun(r, obj, kind, v) {
+    const c = r.c; if (c.dead) return false;
+    const s = JSON.stringify(obj), n = Buffer.byteLength(s), b = buffered(c);
+    if (kind === 'user') { if (b + n >= o.userMax) return false; }
+    else if (b + n > o.textMax) { stats.runErrors++; drop(c, 4408, 'error'); return false; }
+    if (kind !== 'cleanup') { send(c, s); return true; }
+    if (v.cm + 1 > o.cleanupMsgs || v.cb + n > o.cleanupBytes) { drop(v.c, 4429, 'cleanup'); return false; }
+    v.cm++; v.cb += n;
+    sendCb(c, s, () => { v.cm--; v.cb -= n; });
+    return true;
+  }
+  function sendViewers(r) {
+    if (!r.hello || r.nViewers === viewers.size) return;
+    r.nViewers = viewers.size; toRun(r, { t: 'viewers', n: viewers.size }, 'control');
+  }
+
+  // ---- sync slots: queued -> sent -> receiving -> retired; at most syncSlots sent/receiving hub-wide, one per viewer ----
+  function pump() {
+    if (pumping) { again = true; return; }
+    pumping = true;
+    try {
+      do {
+        again = false;
+        for (const s of [...queue]) {
+          if (active >= o.syncSlots) break;
+          if (s.state === 'queued' && !s.v.syncing) start(s);
+        }
+      } while (again);
+    } finally { pumping = false; }
+  }
+  function start(s) {
+    if (sidSeq >= U32) return fatal();
+    queue.splice(queue.indexOf(s), 1);
+    s.sid = ++sidSeq; s.state = 'sent'; active++; s.v.syncing = s; slots.set(s.sid, s); stats.syncs++;
+    s.timer = setTimeout(() => { // the run owes snapshot, frames and sync-end in one step
+      if (s.state === 'done') return;
+      if (s.orphan) return retire(s);
+      stats.runErrors++; drop(s.r.c, 4408, 'error');
+    }, o.syncMs); s.timer.unref();
+    toRun(s.r, { t: 'sync', sid: s.sid }, 'control');
+  }
+  function retire(s) {
+    if (s.state === 'done') return;
+    const was = s.state; s.state = 'done'; clearTimeout(s.timer);
+    if (was === 'queued') queue.splice(queue.indexOf(s), 1);
+    else { active--; slots.delete(s.sid); if (s.v.syncing === s) s.v.syncing = null; }
+    s.r.slots.delete(s); s.r.orphans.delete(s); s.v.slots.delete(s);
+    if (s.l.slot === s) s.l.slot = null;
+    pump();
+  }
+  function orphan(s) { // its viewer left: still charged until sync-end or deadline, output discarded
+    s.orphan = true; s.v.syncing = null; s.r.orphans.add(s);
+    while (s.r.orphans.size > o.retiredBatches) retire(s.r.orphans.values().next().value); // abandoned: its sid is forgotten
+  }
+  function link(r, v) {
+    const l = { r, v, live: false, pend: new Map(), admit: new Map(), sent: new Map(), slot: null };
+    const s = { l, r, v, state: 'queued', sid: 0, k2: new Set(), timer: null, orphan: false };
+    l.slot = s; r.links.set(v, l); v.links.set(r, l); r.slots.add(s); v.slots.add(s); queue.push(s);
+  }
+
+  // ---- run side ----
+  function runReady(c) {
+    if (down) return;
+    const r = { id: c.conn, c, hello: false, based: false, last: 0, tabs: new Map(), tomb: new Set(), links: new Map(), slots: new Set(), orphans: new Set(), pb: 0, nViewers: -1, gone: false };
+    c.run = r; c.id = c.conn; runs.set(r.id, r);
+    r.timer = setTimeout(() => { if (!r.based) { stats.runErrors++; drop(c, 4408, 'error'); } }, o.helloMs); r.timer.unref(); // no base in time
+  }
+  function endRun(r, why) {
+    if (r.gone) return; r.gone = true; clearTimeout(r.timer); runs.delete(r.id);
+    for (const s of [...r.slots]) retire(s);
+    for (const [v, l] of [...r.links]) { for (const t of [...l.pend.keys()]) pendDel(l, t); v.links.delete(r); }
+    r.links.clear();
+    if (!r.based) return;
+    const msg = JSON.stringify({ t: 'run-removed', run: r.id, why: WHY.has(why) ? why : 'lost' });
+    for (const v of [...viewers.values()]) if (v.seen.delete(r)) uiText(v, msg);
+  }
+  function runMessage(c, data, isBinary) {
+    const r = c.run; if (!r || r.gone) return;
+    try {
+      if (isBinary) return runFrame(r, data);
+      if (data.length > CAP.base) bad(4413);
+      let m; try { m = JSON.parse(data.toString('utf8')); } catch { bad(); }
+      if (!plain(m) || !Object.hasOwn(CAP, m.t)) bad();
+      if (data.length > CAP[m.t]) bad(4413);
+      if (m.t === 'bye') { if (!keysOk(m, ['t', 'reason']) || m.reason !== 'end') bad(); return drop(c, 1000, 'end'); }
+      if (m.t === 'run') return runHello(r, m);
+      if (!r.hello) bad();
+      if (m.t === 'base') return runBase(r, m);
+      if (!r.based) bad();
+      runText[m.t](r, m);
+    } catch (e) {
+      if (!(e instanceof Proto)) throw e;
+      if (e.code !== 4010) stats.runErrors++;
+      drop(c, e.code, 'error');
+    }
+  }
+  function runHello(r, m) {
+    if (r.hello || !keysOk(m, ['t', 'runId', 'label', 'interactive']) || !isId(m.runId) || typeof m.label !== 'string' || typeof m.interactive !== 'boolean') bad();
+    if (Buffer.byteLength(m.label) > 256) bad(4413);
+    r.hello = true; r.runId = m.runId; r.label = m.label; r.interactive = m.interactive; sendViewers(r);
+  }
+  function runBase(r, m) {
+    if (r.based || !keysOk(m, ['t', 'n', 'tabs', 'events']) || m.n !== 0) bad();
+    lists(m);
+    for (const t of m.tabs) r.tabs.set(t.tabId, { blocked: t.status === 'blocked', ep: t.ep });
+    r.based = true; clearTimeout(r.timer);
+    const msg = JSON.stringify({ t: 'run-added', ...info(r) });
+    for (const v of [...viewers.values()]) {
+      if (v.gone) continue;
+      v.seen.add(r); uiText(v, msg);
+      if (!v.gone) link(r, v);
+    }
+    pump();
+  }
+  // Deltas carry n = last + 1. Table rules: a new id enters open at an even ep or blocked at an odd one, ep never goes down.
+  const next = (r, m) => { if (!isEp(m.n) || m.n !== r.last + 1) bad(); };
+  function publish(r, id, blocked, ep) {
+    if (r.tomb.has(id)) bad();
+    const cur = r.tabs.get(id);
+    if (!cur) { if (r.tabs.size >= MAX_TABS) bad(4413); }
+    else if (cur.blocked === blocked ? ep !== cur.ep : ep <= cur.ep) bad();
+    r.tabs.set(id, { blocked, ep });
+  }
+  const runText = {
+    tab(r, m) {
+      if (!keysOk(m, ['t', 'n', 'tab'])) bad();
+      next(r, m); const t = tabRec(m.tab); if (t.status !== 'open') bad();
+      publish(r, t.tabId, false, t.ep); r.last = m.n; fan(r, JSON.stringify({ ...m, run: r.id }));
+    },
+    blocked(r, m) {
+      if (!keysOk(m, ['t', 'n', 'tabId', 'url', 'ep'], ['win', 'opener']) || !isId(m.tabId) || typeof m.url !== 'string' || !isEp(m.ep) || m.ep % 2 !== 1 || (m.win !== undefined && !isId(m.win)) || (m.opener !== undefined && !isId(m.opener))) bad();
+      next(r, m); publish(r, m.tabId, true, m.ep); r.last = m.n;
+      purge(r, m.tabId); fan(r, JSON.stringify({ ...m, run: r.id }), true);
+    },
+    closed(r, m) {
+      if (!keysOk(m, ['t', 'n', 'tabId']) || !isId(m.tabId)) bad();
+      next(r, m); if (!r.tabs.has(m.tabId)) bad(); // never published, or already closed
+      r.last = m.n; r.tabs.delete(m.tabId); r.tomb.add(m.tabId); purge(r, m.tabId);
+      if (r.tomb.size > o.tombstones) bad(4010); // B3 reconnects with a fresh base
+      fan(r, JSON.stringify({ ...m, run: r.id }), true);
+    },
+    event(r, m) {
+      if (!keysOk(m, ['t', 'n', 'tabId', 'ep', 'ev']) || !isId(m.tabId) || !isEp(m.ep) || !plain(m.ev)) bad();
+      next(r, m); const t = r.tabs.get(m.tabId); if (!t) bad(); // unpublished or closed id
+      r.last = m.n;
+      if (t.blocked || t.ep !== m.ep) { stats.privacyDrops++; return; } // a send-time race on the run's side
+      fan(r, JSON.stringify({ ...m, run: r.id }));
+    },
+    snapshot(r, m) {
+      if (!keysOk(m, ['t', 'sid', 'n', 'tabs', 'events']) || !isEp(m.sid) || !isEp(m.n)) bad();
+      lists(m);
+      const s = slots.get(m.sid);
+      if (!s || s.r !== r || s.state !== 'sent') { stats.syncDrops++; return; }
+      if (m.n !== r.last) bad();
+      s.state = 'receiving';
+      if (s.orphan) return;
+      s.l.live = true; uiText(s.v, JSON.stringify({ t: 'snapshot', run: r.id, n: m.n, tabs: m.tabs, events: m.events }));
+    },
+    'sync-end'(r, m) {
+      if (!keysOk(m, ['t', 'sid']) || !isEp(m.sid)) bad();
+      const s = slots.get(m.sid);
+      if (!s || s.r !== r) { stats.syncDrops++; return; }
+      if (s.state === 'sent') bad(); // sync-end without a snapshot
+      retire(s);
+    },
+    took: (r, m) => reply(r, m, 'take-reply', ['t', 'viewer', 'rq', 'tabId', 'ok'], ['lease', 'why']),
+    released: (r, m) => reply(r, m, 'release-reply', ['t', 'viewer', 'rq', 'tabId', 'lease', 'ok'], ['why']),
+    lost: (r, m) => reply(r, m, 'lost', ['t', 'viewer', 'tabId', 'lease', 'why'], []),
+  };
+  // took/released/lost: only to the named viewer, only while it is live for this run and the tab is open. Never fatal.
+  function reply(r, m, t, req, opt) {
+    if (!keysOk(m, req, opt) || typeof m.viewer !== 'string' || !VID.test(m.viewer) || !isId(m.tabId) || (m.rq !== undefined && !rqOk(m.rq)) || (m.lease !== undefined && !isEp(m.lease))
+      || (m.ok !== undefined && typeof m.ok !== 'boolean') || (typeof m.why === 'string' ? !short(m.why) : m.why !== undefined && t !== 'lost') || (t === 'lost' && typeof m.why !== 'string')) bad();
+    const v = viewers.get(m.viewer), tab = r.tabs.get(m.tabId), l = v && r.links.get(v);
+    if (!tab || tab.blocked || !l?.live) { stats.staleReplies++; return; }
+    const { viewer, ...rest } = m;
+    uiText(v, JSON.stringify({ ...rest, t, run: r.id }));
+    return viewer;
+  }
+  function runFrame(r, d) { // [kind u8][ep u32][fid u32][seq u32][sid u32][L u8][tabId][JPEG]
+    if (!r.based || d.length < HEADER + 2) bad();
+    const kind = d[0], ep = d.readUInt32BE(1), fid = d.readUInt32BE(5), seq = d.readUInt32BE(9), sid = d.readUInt32BE(13), L = d[17];
+    if ((kind !== 1 && kind !== 2) || ep > U32 || fid < 1 || fid > U32 || sid > U32 || (kind === 1) !== (sid === 0) || L < 1 || L > 64 || d.length < HEADER + L + 1) bad();
+    const tabId = d.toString('latin1', HEADER, HEADER + L);
+    if (!ID.test(tabId)) bad();
+    const jpeg = d.subarray(HEADER + L);
+    if (jpeg.length > MAX_JPEG) { stats.framesDropped++; return; }
+    stats.framesIn++;
+    let targets;
+    if (kind === 1) targets = [...r.links.values()].filter(l => l.live);
+    else {
+      const s = slots.get(sid);
+      if (!s || s.r !== r || s.state !== 'receiving' || s.k2.has(tabId)) { stats.syncDrops++; return; }
+      s.k2.add(tabId); targets = s.orphan ? [] : [s.l];
+    }
+    const t = r.tabs.get(tabId);
+    if (!t || t.blocked || t.ep !== ep) { stats.privacyDrops++; return; }
+    let buf;
+    for (const l of targets) {
+      if (l.v.c.dead) continue;
+      if (fid <= (l.admit.get(tabId) ?? 0)) { stats.framesDropped++; continue; } // freshness: older than what this viewer already has
+      l.admit.set(tabId, fid);
+      buf ??= uiFrame(r, ep, seq, tabId, jpeg);
+      offer(l, tabId, { buf, n: buf.length, ep, fid });
+    }
+  }
+
+  // ---- viewer side ----
+  function uiReady(c) {
+    if (down) return;
+    if (vSeq >= MAX_ID) return fatal();
+    const v = { id: 'v' + (++vSeq), c, links: new Map(), seen: new Set(), slots: new Set(), timers: new Set(), rq: 0, syncing: null, cm: 0, cb: 0, gone: false,
+      msgB: bucket(o.uiMsgRate, o.uiMsgRate), byteB: bucket(o.uiByteRate, o.uiByteRate), inB: bucket(o.inputRate, o.inputRate) };
+    c.viewer = v; c.id = v.id; viewers.set(v.id, v);
+    const list = [...runs.values()].filter(r => r.based);
+    uiText(v, JSON.stringify({ t: 'runs', list: list.map(info) }));
+    for (const r of list) { if (v.gone) break; v.seen.add(r); link(r, v); }
+    for (const r of [...runs.values()]) sendViewers(r);
+    pump();
+  }
+  function endViewer(v) {
+    if (v.gone) return; v.gone = true; viewers.delete(v.id);
+    for (const t of v.timers) clearTimeout(t);
+    for (const s of [...v.slots]) { if (s.state === 'queued') retire(s); else orphan(s); }
+    for (const [r, l] of [...v.links]) {
+      for (const t of [...l.pend.keys()]) pendDel(l, t);
+      r.links.delete(v); v.links.delete(r);
+      T.trace?.('leave ' + v.id);
+      toRun(r, { t: 'leave', viewer: v.id }, 'control');
+    }
+    for (const r of [...runs.values()]) sendViewers(r);
+  }
+  function uiMessage(c, data, isBinary) {
+    const v = c.viewer; if (!v || v.gone) return;
+    if (isBinary) return drop(c, 4400, 'binary');
+    if (!spend(v.msgB, 1) || !spend(v.byteB, data.length)) return drop(c, 4429, 'rate');
+    if (data.length > UI_CAP) return drop(c, 4413, 'cap');
+    let m; try { m = JSON.parse(data.toString('utf8')); } catch { return drop(c, 4400, 'json'); }
+    const f = plain(m) && uiText_[m.t];
+    if (!f || !f(v, m)) stats.inputsDropped++;
+  }
+  // Each handler returns true when it handled the message (forwarded, answered, or dropped on purpose and counted elsewhere).
+  const target = (v, m) => { const r = typeof m.run === 'string' ? runs.get(m.run) : undefined; return r && r.based ? v.links.get(r) : undefined; };
+  const refuse = (v, l, t, m, why, extra) => uiText(v, JSON.stringify({ t, run: l.r.id, rq: m.rq, tabId: m.tabId, ...extra, ok: false, why }));
+  const uiText_ = {
+    take(v, m) {
+      if (!keysOk(m, ['t', 'run', 'rq', 'tabId', 'ep'], ['w', 'h']) || !rqOk(m.rq) || m.rq <= v.rq || !isId(m.tabId) || !isEp(m.ep)) return false;
+      const size = parseTakeSize(m); if (!size) return false;
+      v.rq = m.rq;
+      const l = target(v, m); if (!l) return false;
+      if (!l.r.interactive) return false; // today's server ignores control on a run that is not interactive
+      if (!l.live) return refuse(v, l, 'take-reply', m, 'sync'), true;
+      if (!spend(v.inB, 1) || !toRun(l.r, { t: 'take', viewer: v.id, rq: m.rq, tabId: m.tabId, ep: m.ep, ...size }, 'user')) return refuse(v, l, 'take-reply', m, 'busy'), true;
+      stats.inputsForwarded++; return true;
+    },
+    release(v, m) {
+      if (!keysOk(m, ['t', 'run', 'rq', 'tabId', 'lease']) || !rqOk(m.rq) || m.rq <= v.rq || !isId(m.tabId) || !isEp(m.lease)) return false;
+      v.rq = m.rq;
+      const l = target(v, m); if (!l || !l.r.interactive) return false;
+      if (!l.live) return refuse(v, l, 'release-reply', m, 'sync', { lease: m.lease }), true;
+      if (toRun(l.r, { t: 'release', viewer: v.id, rq: m.rq, tabId: m.tabId, lease: m.lease }, 'cleanup', v)) stats.inputsForwarded++;
+      return true;
+    },
+    input(v, m) {
+      if (!keysOk(m, ['t', 'run', 'lease', 'm'], ['ep']) || !isEp(m.lease) || (m.ep !== undefined && !isEp(m.ep))) return false;
+      const l = target(v, m); if (!l || !l.r.interactive || !l.live) return false;
+      const i = parseUiInput(m.m, m.ep); if (!i) return false;
+      const up = (i.kind === 'key' || i.kind === 'mouse') && i.action === 'up'; // cleanup: never throttled
+      if (!up && (!spend(v.inB, 1) || !toRun(l.r, { t: 'input', viewer: v.id, lease: m.lease, i }, 'user'))) return stats.inputsThrottled++, true;
+      if (up && !toRun(l.r, { t: 'input', viewer: v.id, lease: m.lease, i }, 'cleanup', v)) return true;
+      stats.inputsForwarded++; return true;
+    },
+  };
+
+  return {
+    runReady, uiReady,
+    message: (c, data, isBinary) => { if (!down) (c.role === 'run' ? runMessage : uiMessage)(c, data, isBinary); },
+    /** The one place a peer's state goes away; idempotent. */
+    end(c, why) { if (c.role === 'run') { if (c.run) endRun(c.run, why); } else if (c.viewer) endViewer(c.viewer); },
+    trace: s => T.trace?.(s),
+    /** The hub is stopping: every run ends with "stop" (run-removed goes to the viewers), nothing is relayed afterwards. */
+    stop() { for (const r of [...runs.values()]) endRun(r, 'stop'); down = true; clearInterval(flusher); },
+    // Test hooks, filled in on the `_test` object the test passed.
+    _hooks() {
+      if (!opts._test) return;
+      opts._test.seedN = (conn, n) => { runs.get(conn).last = n; };
+      opts._test.inject = (viewer, run, tabId, f) => {
+        const l = runs.get(run).links.get(viewers.get(viewer)), buf = uiFrame(runs.get(run), f.ep, f.seq ?? 0, tabId, f.jpeg);
+        pendDel(l, tabId); l.pend.set(tabId, { buf, n: buf.length, ep: f.ep, fid: f.fid }); l.r.pb += buf.length; stats.pendingBytes += buf.length;
+      };
+    },
+  };
+}
