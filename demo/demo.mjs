@@ -69,16 +69,19 @@ export async function scenario(ctx, { durationMs = 60000, interactive = false, l
   // Hub mode: with no e2ebot UI (log-only) nobody can take over, so the 5 minute wait is skipped.
   const logOnly = () => live?.transport === 'hub' && live.hub.state === 'log-only';
   if (!interactive) return;
-  if (logOnly()) return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
-  // The bot tries the human check itself (and fails), then waits up to 5 minutes for a person to pass it.
-  const h = await ctx.newPage(); await h.goto(base + '/test/human');
-  await step('human check', h, async () => { await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go'); });
-  log('[e2ebot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
-  // A switch to log-only during the wait (stop, protocol mismatch) aborts it.
-  let off; const gone = new Promise(r => { off = live?.onState?.(st => { if (st === 'log-only') r('skip'); }); });
-  const ok = await Promise.race([h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false), gone]);
-  off?.();
-  if (ok === 'skip') return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
-  log('[e2ebot] demo: human check ' + (ok ? 'passed' : 'not passed'));
-  if (ok) await sleep(5000); // leave the welcome page on screen for a moment
+  // Subscribe to the state BEFORE the setup, check it again after subscribing: a stop during the setup is never missed.
+  let off, h, stopped = false, wake; const gone = new Promise(r => { wake = r; });
+  off = live?.onState?.(st => { if (st === 'log-only') { stopped = true; wake('skip'); } });
+  try {
+    if (stopped || logOnly()) return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
+    // The bot tries the human check itself (and fails), then waits up to 5 minutes for a person to pass it.
+    h = await ctx.newPage(); await h.goto(base + '/test/human');
+    await step('human check', h, async () => { await h.fill('#name', 'bot'); await h.click('#human'); await h.click('#go'); });
+    if (stopped || logOnly()) return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
+    log('[e2ebot] demo: take control of the "Sign up" tab in the dashboard and pass the human check (5 min)');
+    const ok = await Promise.race([h.locator('#ok').waitFor({ timeout: 300000 }).then(() => true, () => false), gone]); // a stop (log-only) aborts the wait
+    if (ok === 'skip') return log('[e2ebot] demo: human check skipped (no e2ebot UI)');
+    log('[e2ebot] demo: human check ' + (ok ? 'passed' : 'not passed'));
+    if (ok) await sleep(5000); // leave the welcome page on screen for a moment
+  } finally { off?.(); if (stopped) await h?.close().catch(() => {}); } // the losing wait ends with its page
 }

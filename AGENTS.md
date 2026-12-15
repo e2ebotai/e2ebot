@@ -54,7 +54,7 @@ npx e2ebot watch [--port <n>] [--no-open]            # runs index page of 0.7 (h
 - `--interactive` (or `E2EBOT_INTERACTIVE=1`) lets the person drive a tab from the e2ebot UI (human checks, forms).
   Use it only when the person asked to take over. `demo` turns it on by default (and ends with a 5 minute human check):
   pass `--no-interactive` (or set `E2EBOT_INTERACTIVE=0`) for an unattended demo. `open` and `run` stay opt-in. There is no control link: any authenticated UI can take a tab
-  (one holder at a time, a second take gets `busy`). With `--no-ui` or `CI` the demo skips its human check.
+  (one holder at a time, a second take gets `busy`). With `--no-ui`, or `CI` without `E2EBOT_UI=1` / `E2EBOT_OPEN=1`, the demo skips its human check.
   Wait for the effect of their action in the script (`page.waitForURL`, `locator.waitFor`); the JSONL log shows `node:input` events (`take`, `release`,
   `click`, `text`, `key`, `reload`; kind only).
 - `--profile <dir>` (or `E2EBOT_PROFILE`) keeps cookies and logins in that folder between runs (first page reused).

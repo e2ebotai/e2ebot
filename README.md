@@ -93,7 +93,7 @@ Some pages need a person: a "prove you are human" check, a consent wall, a form 
 (`--no-interactive` turns it off). The UI takes a tab (a lease), and its clicks, scrolls and typing go to that headless
 tab as trusted input (`isTrusted`, through a dedicated CDP session, cross-origin iframes included). There is no
 control link. Your script waits for the result as usual, e.g. `await page.waitForURL('**/welcome', { timeout: 0 })`.
-`npx e2ebot demo` ends with such a check. With no e2ebot UI (`--no-ui`, `CI`) the demo skips that wait.
+`npx e2ebot demo` ends with such a check. With no e2ebot UI (`--no-ui`, or `CI` without the opt-ins `E2EBOT_UI=1` or `E2EBOT_OPEN=1`) the demo skips that wait.
 
 - One viewer holds a tab at a time. A second take gets `busy` until the first lease ends. Every lease ends with a
   cleanup of held keys and buttons, so a released tab never keeps a button down.
@@ -131,7 +131,7 @@ use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 
 - The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
-- Off when `CI` is set, unless `E2EBOT=1` (then the run keeps only its JSONL log) or `E2EBOT_UI=1`. `E2EBOT=0` turns it off everywhere. `ui: false` (or `register: false`) keeps only the JSONL log.
+- Off when `CI` is set, unless `E2EBOT_UI=1` or `E2EBOT_OPEN=1` (`E2EBOT=1` turns the fixture on, but under `CI` the run then keeps only its JSONL log). `enabled: false` in the fixture options wins over `E2EBOT=1`. `E2EBOT=0` turns it off everywhere. `ui: false` (or `register: false`) keeps only the JSONL log.
 - Every parallel worker is one run of the hub, labelled `<label> · w<N>`. There is no port option: `port` disables the fixture for the worker with a warning.
 - With `E2EBOT_LOG` / `logFile`, worker 0 keeps the file name; worker N writes `<name>.w<N><ext>` (`run.jsonl` becomes `run.w2.jsonl`).
 - `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs.

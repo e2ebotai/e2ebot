@@ -49,6 +49,7 @@ Every run streams to one local hub, which the first run starts and which ends by
 
 function fail(msg) { console.error('e2ebot: ' + msg + '\nRun "npx e2ebot --help" for usage.'); process.exit(2); }
 
+const PORT_GONE = '--port was removed in 0.8: runs connect to the e2ebot hub';
 function parse(argv) {
   const o = { block: [], positionals: [], rest: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -64,7 +65,11 @@ function parse(argv) {
       return argv[++i];
     };
     if (k === '--block') { const r = splitList(val()); if (!r.length) fail('--block needs at least one rule'); o.block.push(...r); }
-    else if (k === '--port') { try { o.port = parsePort(val()); } catch (e) { fail(e.message.replace('e2ebot: ', '')); } }
+    else if (k === '--port') {
+      if (!isLegacyLive() && ['demo', 'open', 'run'].includes(o.positionals[0])) fail(PORT_GONE); // rejected before its value is parsed
+      try { o.port = parsePort(val()); } catch (e) { o.portBad = e.message.replace('e2ebot: ', ''); o.portSeen = true; }
+      o.portSeen = true;
+    }
     else if (k === '--no-ui' && inline === undefined) o.ui = false;
     else if (k === '--state-dir') o.stateDir = val();
     else if (k === '--replaces') o.replaces = val();
@@ -92,7 +97,8 @@ if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
 // --port stays for `watch` and the internal hub command only. Script args are never parsed (parse() stops at them).
-if (!isLegacyLive() && ['demo', 'open', 'run'].includes(cmd) && (o.port !== undefined || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail('--port was removed in 0.8: runs connect to the e2ebot hub');
+if (!isLegacyLive() && ['demo', 'open', 'run'].includes(cmd) && (o.portSeen || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail(PORT_GONE);
+if (o.portBad) fail(o.portBad);
 // ---- watch: one page for every run --------------------------------------------------------------------------------
 const originsOf = () => { try { return parseOrigins(envOptions(process.env, { skipPort: true }).origins ?? DEFAULT_ORIGIN); } catch (e) { return fail(e.message.replace('e2ebot: ', '')); } };
 const wait = ms => new Promise(r => setTimeout(r, ms));

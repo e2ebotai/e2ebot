@@ -22,7 +22,7 @@ export const fixtures = {
   e2ebotLive: [async ({ e2ebot, e2eBot }, use, workerInfo) => {
     const opt = mergeFixtureOptions(e2ebot, e2eBot);
     const env = withLegacyEnv();
-    const on = env.E2EBOT === '1' || (env.E2EBOT !== '0' && opt?.enabled !== false && (!env.CI || process.env.E2EBOT_UI === '1'));
+    const on = opt?.enabled !== false && (env.E2EBOT === '1' || (env.E2EBOT !== '0' && (!env.CI || process.env.E2EBOT_UI === '1' || process.env.E2EBOT_OPEN === '1'))); // enabled: false wins over E2EBOT=1
     if (!on) return use(null);
     let o, live;
     try {

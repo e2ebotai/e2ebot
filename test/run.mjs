@@ -24,6 +24,8 @@ import { createHubClient, cutJson } from '../src/hub-client.mjs';
 import { createControl } from '../src/run-control.mjs';
 import { createRunState } from '../src/run-state.mjs';
 import { showDashboard } from '../src/dashboard.mjs';
+import * as demoMod from '../demo/demo.mjs';
+import { fixtures as e2eFixtures } from '../src/test.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
@@ -1388,7 +1390,7 @@ test('CLI: help, version, errors', async () => {
 test('CLI (hub mode): --port, E2EBOT_PORT and E2E_BOT_PORT exit 2 before any browser starts; a script arg named --port is still the script\'s', async () => {
   const hub = { E2EBOT_LEGACY_LIVE: '', E2EBOT_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-cliport-')) };
   const script = path.join(hub.E2EBOT_STATE_DIR, 's.mjs'); fs.writeFileSync(script, 'export default async ({ args }) => { console.log("ARGS " + JSON.stringify(args)); };\n');
-  for (const [args, env] of [[['run', '--port', '1', script], {}], [['open', '--port=0', 'http://127.0.0.1:1/'], {}], [['demo', '--port', '3000'], {}], [['run', script], { E2EBOT_PORT: '1' }], [['run', script], { E2E_BOT_PORT: '1' }]]) {
+  for (const [args, env] of [[['run', '--port', '1', script], {}], [['open', '--port=0', 'http://127.0.0.1:1/'], {}], [['demo', '--port', '3000'], {}], [['demo', '--port', '70000'], {}], [['demo', '--port'], {}], [['run', '--port=', script], {}], [['run', script], { E2EBOT_PORT: '1' }], [['run', script], { E2E_BOT_PORT: '1' }]]) {
     const r = await cli(args, { ...hub, ...env }); assert.equal(r.status, 2, args.join(' ') + JSON.stringify(env)); assert.match(r.stderr, /--port was removed in 0\.8/);
   }
   const ok = await cli(['run', '--no-ui', script, '--port', '1'], hub); assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /ARGS \["--port","1"\]/);
@@ -4101,3 +4103,56 @@ test('b3 #17 frame() works without a token for a synchronous producer; showDashb
   live.frame('tab1', Buffer.alloc(10, 1), null); await until(() => u.frames.length === 1, 3000, 'a frame without a token'); stop(u);
   let called = 0; const l2 = { transport: 'hub', closed: false, waitViewer: () => { called++; return Promise.resolve(false); }, dashboardUrl: 'http://x' }; await showDashboard(l2, { log: () => { called++; } }); assert.equal(called, 0);
 }, { idleMs: 60000 }));
+
+
+// ---- B3 commit B: precedence, demo stop, hub gaps ---------------------------------------------------------------------
+const withEnv = async (env, fn) => { const keys = ['E2EBOT', 'CI', 'E2EBOT_UI', 'E2EBOT_OPEN', 'E2E_BOT', 'E2E_BOT_LIVE'], old = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k]; Object.assign(process.env, env); try { return await fn(); } finally { for (const k of keys) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } } };
+const fixtureOn = (opt, env) => withEnv(env, async () => { let on = null; await e2eFixtures.e2ebotLive[0]({ e2ebot: { ui: false, open: false, ...opt }, e2eBot: undefined }, async v => { on = v !== null; return undefined; }, { parallelIndex: 0 }); return on; });
+test('b3 #18 fixture rules: enabled:false wins over E2EBOT=1; E2EBOT=0 off; CI off unless E2EBOT_UI=1 or E2EBOT_OPEN=1', async () => {
+  assert.equal(await fixtureOn({ enabled: false }, { E2EBOT: '1' }), false, 'enabled:false beats E2EBOT=1');
+  assert.equal(await fixtureOn({}, { E2EBOT: '1' }), true); assert.equal(await fixtureOn({}, { E2EBOT: '0' }), false); assert.equal(await fixtureOn({}, {}), true);
+  assert.equal(await fixtureOn({}, { CI: '1' }), false); assert.equal(await fixtureOn({}, { CI: '1', E2EBOT_UI: '1' }), true); assert.equal(await fixtureOn({}, { CI: '1', E2EBOT_OPEN: '1' }), true);
+  assert.equal(await fixtureOn({}, { CI: '1', E2EBOT: '1' }), true, 'E2EBOT=1 under CI');
+});
+
+test('b3 #19 demo: a stop (log-only) during the human-check setup aborts the wait and disposes the listener and the page', async () => {
+  await demoMod.start(); const cbs = new Set(); let closed = 0; let state = 'connected';
+  const live = { transport: 'hub', hub: { get state() { return state; } }, onState: cb => { cbs.add(cb); return () => cbs.delete(cb); } };
+  const mkPage = () => { const pg = new Proxy({}, { get: (_, k) => {
+    if (k === 'isClosed') return () => false; if (k === 'close') return async () => { closed++; };
+    if (k === 'locator') return () => ({ waitFor: () => new Promise(() => {}) }); // never resolves: only the stop ends the wait
+    if (k === 'fill') return async sel => { if (sel === '#name') { state = 'log-only'; for (const cb of [...cbs]) cb('log-only'); } };
+    if (k === 'keyboard') return { type: async () => {} }; if (k === 'then') return undefined; return async () => {}; } }); return pg; };
+  const ctx = { newPage: async () => mkPage(), browser: () => ({ isConnected: () => true }) }; const lines = [];
+  try {
+    const t0 = Date.now(); await demoMod.scenario(ctx, { durationMs: 0, interactive: true, live, firstPage: mkPage(), log: l => lines.push(l) });
+    assert.ok(Date.now() - t0 < 60000, 'did not wait 5 min'); assert.ok(lines.some(l => /human check skipped/.test(l)), lines.join('|')); assert.equal(cbs.size, 0, 'listener disposed'); assert.ok(closed >= 1, 'the losing wait ended with its page');
+  } finally { await demoMod.stop(); }
+});
+
+test('b3 known gaps: two concurrent starters (one wins); --replaces of a stopped generation exits 76; stopped.json keeps 16 entries in order', async () => {
+  const dir = hubDir(); try {
+    const rs = await Promise.allSettled([startHub({ dir, port: 0 }), startHub({ dir, port: 0 })]);
+    assert.deepEqual(rs.map(r => r.status).sort(), ['fulfilled', 'rejected']); assert.ok(rs.find(r => r.status === 'rejected').reason instanceof HubBusyError);
+    const hub = rs.find(r => r.status === 'fulfilled').value; const gens = Array.from({ length: 16 }, (_, i) => String(i).padStart(2, '0').repeat(16));
+    writePrivateJson(path.join(dir, 'stopped.json'), { list: gens.map((g, i) => ({ generation: g, ts: i + 1 })) });
+    const k = await connectHub({ dir, role: 'ctl', path: '/ctl' }); k.ws.send('{"t":"stop","reason":"cli"}'); await hub.closed;
+    const list = readPrivateJson(path.join(dir, 'stopped.json'), 4096, { private: true }).list; assert.equal(list.length, 16, 'capped at 16'); assert.deepEqual(list.map(e => e.generation), [...gens.slice(1), hub.generation], 'oldest dropped, order kept');
+    await assert.rejects(startHub({ dir, port: 0, replaces: hub.generation }), /stopped on purpose/);
+    const r = await exec([BIN, '__hub-serve', '--state-dir', dir, '--replaces', hub.generation], { env: { E2EBOT_HUB_PORT: '0' } }); assert.equal(r.status, 76, r.stderr);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('b3 known gaps: an over-budget hello, delta or base ends the run socket with 4413 (the hub stays up)', () => relayHub(async (hub, dir) => {
+  const big = 'x'.repeat(17 * 1024);
+  const hello = await fakeRun(hub, dir, { hello: false }); hello.send({ t: 'run', runId: hello.runId, label: 'y'.repeat(300), interactive: true });
+  assert.equal(await within(hello.closed, 3000, 'hello over budget'), 4413);
+  const delta = await fakeRun(hub, dir); await until(() => true, 10, ''); delta.delta({ t: 'event', tabId: 't1', ep: 0, ev: { type: 'x', big } });
+  assert.equal(await within(delta.closed, 3000, 'delta over budget'), 4413);
+  const base = await fakeRun(hub, dir, { hello: false }); base.send({ t: 'run', runId: base.runId, label: 'b', interactive: true });
+  base.send({ t: 'base', n: 0, tabs: [], events: Array.from({ length: 301 }, () => ({ type: 'x' })) });
+  assert.equal(await within(base.closed, 3000, 'base over budget'), 4413);
+  const ok = await fakeRun(hub, dir); ok.tab('t1'); await sleep(100); assert.equal(ok.ws.readyState, WebSocket.OPEN, 'a fresh run still connects');
+  ok.ws.close();
+}, {}));

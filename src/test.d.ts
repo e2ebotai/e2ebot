@@ -4,7 +4,7 @@ import type { LiveServer, LiveViewOptions } from './index.js';
 export { expect } from '@playwright/test';
 
 export interface E2ebotOptions extends Omit<LiveViewOptions, 'log' | 'runId' | 'signal'> {
-  /** false turns the live view off (E2EBOT=1 forces it on, E2EBOT=0 off). */
+  /** false turns the live view off and wins over E2EBOT=1 (E2EBOT=1 otherwise forces it on, E2EBOT=0 off). */
   enabled?: boolean;
   // Every parallel worker streams. `label` is the run name without the ' · w<N>' suffix the worker adds; `logFile` gets '.w<N>' before its extension for workers above 0.
 }
