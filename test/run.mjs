@@ -17,7 +17,7 @@ import { connectHub, HubProtoError, authMac, clientAuth, checkAuth, serverProof,
 import { lockName, hubNodeOk, acquireHubLock } from '../src/hub-lock.mjs';
 import { writePrivateJson, readPrivateJson, trustedDir } from '../src/state-files.mjs';
 import crypto from 'node:crypto';
-import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
+import { defaultLabel, cleanLabel } from '../src/state-files.mjs';
 import { createHubClient, cutJson } from '../src/hub-client.mjs';
 import { createControl } from '../src/run-control.mjs';
 import { createRunState } from '../src/run-state.mjs';
@@ -29,7 +29,6 @@ process.env.E2EBOT_OPEN = '0';
 const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-state-')); process.env.E2EBOT_STATE_DIR = STATE; // never the real ~/.e2ebot
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
-const ORIGIN = 'https://e2ebot.ai';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (fn, ms = 8000, what = 'condition') => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return; await sleep(50); } throw new Error('timeout: ' + what); };
 
@@ -1710,65 +1709,8 @@ test('dashboard: a snapshot with a duplicate tabId is rejected, the retry with a
   } finally { await ctx.close(); for (const c of wss.clients) c.terminate(); await new Promise(r => wss.close(r)); dash.close(); }
 });
 
-// ---- run registry, index server, port fallback --------------------------------------------------------------------
-const withState = async fn => {
-  const prev = process.env.E2EBOT_STATE_DIR; const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-st-'));
-  process.env.E2EBOT_STATE_DIR = dir;
-  try { return await fn(dir); } finally { process.env.E2EBOT_STATE_DIR = prev; fs.rmSync(dir, { recursive: true, force: true }); }
-};
-const rec = (over = {}) => ({ runId: 'run-abc-123456', port: 9001, label: 'l', origins: [ORIGIN], ...over });
+// ---- labels ---
 const mode = f => fs.statSync(f).mode & 0o777;
-const quiet = async fn => { const errs = []; const orig = console.error; console.error = m => errs.push(String(m)); try { await fn(); } finally { console.error = orig; } return errs; };
-
-test('registry: write, read, remove; modes 0600 and 0700; remove is idempotent', () => withState(dir => {
-  assert.equal(stateDir(), dir);
-  const reg = registerRun(rec());
-  const f = path.join(dir, 'runs', 'run-abc-123456.json');
-  assert.equal(mode(f), 0o600); assert.equal(mode(path.join(dir, 'runs')), 0o700);
-  const j = JSON.parse(fs.readFileSync(f, 'utf8'));
-  assert.deepEqual({ ...j, startedAt: 0 }, { v: 1, runId: 'run-abc-123456', pid: process.pid, port: 9001, label: 'l', origins: [ORIGIN], startedAt: 0 });
-  assert.equal(readRuns().length, 1);
-  assert.deepEqual(fs.readdirSync(path.join(dir, 'runs')), ['run-abc-123456.json'], 'no temp file left');
-  const n = process.listenerCount('exit');
-  reg.remove(); reg.remove();
-  assert.equal(readRuns().length, 0); assert.equal(process.listenerCount('exit'), n - 1);
-}));
-
-test('registry: a symlinked or non-directory runs dir is refused (fail closed)', () => withState(async dir => {
-  const real = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-real-'));
-  try {
-    fs.symlinkSync(real, path.join(dir, 'runs'));
-    await quiet(() => { registerRun(rec()); assert.deepEqual(readRuns(), []); });
-    assert.deepEqual(fs.readdirSync(real), [], 'nothing written through the symlink');
-  } finally { fs.rmSync(real, { recursive: true, force: true }); }
-  fs.rmSync(path.join(dir, 'runs'));
-  fs.writeFileSync(path.join(dir, 'runs'), 'x'); // not a directory
-  await quiet(() => { assert.deepEqual(readRuns(), []); registerRun(rec()).remove(); });
-}));
-
-test('registry: a state dir owned by another user is refused', { skip: typeof process.getuid !== 'function' || process.getuid() === 0 }, () => withState(async () => {
-  const orig = process.getuid; process.getuid = () => orig.call(process) + 1; // every dir now looks foreign
-  try { await quiet(() => { registerRun(rec()); assert.deepEqual(readRuns(), []); }); assert.ok(!fs.existsSync(path.join(stateDir(), 'runs')), 'nothing registered'); } finally { process.getuid = orig; }
-}));
-
-test('registry: invalid and dead-pid files are dropped', () => withState(dir => {
-  registerRun(rec());
-  const d = path.join(dir, 'runs');
-  const put = (name, o) => fs.writeFileSync(path.join(d, name), typeof o === 'string' ? o : JSON.stringify(o), { mode: 0o600 });
-  const good = { v: 1, runId: 'run-x', pid: process.pid, port: 1, label: '', origins: [], startedAt: 1 };
-  put('run-x.json', { ...good, port: 70000 }); put('run-y.json', { ...good, runId: 'run-y', label: 'a'.repeat(121) });
-  put('run-z.json', '{nope'); put('run-w.json', { ...good, runId: 'bad id' }); put('run-v.json', { ...good, runId: 'run-v', origins: [1] });
-  put('run-big.json', { ...good, runId: 'run-big', label: 'x'.repeat(5000) });
-  put('run-nopid.json', { ...good, runId: 'run-nopid', pid: 0 });
-  const dead = spawn(process.execPath, ['-e', '']); // its pid is gone once it exits
-  return new Promise(res => dead.on('exit', () => {
-    put('run-dead.json', { ...good, runId: 'run-dead', pid: dead.pid });
-    assert.deepEqual(readRuns().map(r => r.runId), ['run-abc-123456']);
-    assert.ok(!fs.existsSync(path.join(d, 'run-dead.json')), 'dead pid file unlinked');
-    res();
-  }));
-}));
-
 test('cleanLabel strips control characters, trims and caps', () => {
   assert.equal(cleanLabel('  a\u0000b\n c '), 'ab c');
   assert.equal(cleanLabel('x'.repeat(300)).length, 120);
@@ -1793,160 +1735,6 @@ test('defaultLabel: repo branch, worktree, detached HEAD, no repo, never throws'
     assert.equal(defaultLabel(repo), 'shop');
     assert.equal(defaultLabel(path.join(root, 'missing')), 'missing');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-const connect = (port, { origin = ORIGIN, host, peek = false } = {}) => new Promise(res => {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/runs${peek ? '?peek=1' : ''}`, { ...(origin && { origin }), ...(host && { headers: { host } }) }); ws.msgs = [];
-  ws.on('message', d => ws.msgs.push(JSON.parse(d.toString()))); ws.on('open', () => res(ws)); ws.on('unexpected-response', (q, r) => res(r.statusCode)); ws.on('error', () => {});
-});
-
-test('runs index: Origin/Host checks, list on connect, updates, origin filtering, /status, idle exit', () => withState(async () => {
-  const OTHER = 'https://other.test'; let idled = false;
-  const idx = createRunsIndex({ port: 0, origins: [ORIGIN, OTHER], idleMs: 1500, pollMs: 100, onIdle: () => { idled = true; } });
-  const port = await idx.listen();
-  try {
-    assert.equal(await connect(port, { origin: 'https://evil.test' }), 403);
-    assert.equal(await connect(port, { origin: null }), 403);
-    assert.equal(await connect(port, { host: 'evil.test' }), 403);
-    const get = p => new Promise(r => http.get({ host: '127.0.0.1', port, path: p }, x => { let b = ''; x.on('data', d => { b += d; }).on('end', () => r([x.statusCode, b])); }));
-    assert.deepEqual(await get('/nope'), [404, '']);
-    const a = registerRun(rec({ runId: 'run-a', port: 9001, origins: [ORIGIN] }));
-    await sleep(10); const b = registerRun(rec({ runId: 'run-b', port: 9002, origins: [OTHER] }));
-    const v = await connect(port); const w = await connect(port, { origin: OTHER });
-    await until(() => v.msgs.length && w.msgs.length);
-    assert.deepEqual(v.msgs[0].runs.map(r => [r.runId, r.port, r.label]), [['run-a', 9001, 'l']]); assert.equal(v.msgs[0].type, 'runs');
-    assert.deepEqual(Object.keys(v.msgs[0].runs[0]).sort(), ['label', 'port', 'runId', 'startedAt']);
-    assert.deepEqual(w.msgs[0].runs.map(r => r.runId), ['run-b']);
-    const c = registerRun(rec({ runId: 'run-c', port: 9003, origins: [ORIGIN, OTHER] }));
-    await until(() => v.msgs.length === 2 && w.msgs.length === 2);
-    assert.deepEqual(v.msgs[1].runs.map(r => r.runId), ['run-a', 'run-c']); assert.deepEqual(w.msgs[1].runs.map(r => r.runId), ['run-b', 'run-c']);
-    b.remove(); await until(() => w.msgs.length === 3); assert.equal(v.msgs.length, 2, 'an unchanged list is not resent');
-    assert.deepEqual(w.msgs[2].runs.map(r => r.runId), ['run-c']);
-    const [code, body] = await get('/status'); assert.equal(code, 200);
-    const j = JSON.parse(body);
-    assert.deepEqual(j, { app: 'e2ebot-runs', version: JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version, runs: 2, viewers: 2, stateHash: stateHash(), origins: [ORIGIN, OTHER] });
-    // A peek socket (banner of the single-run page) gets the list but is not a viewer and keeps nothing alive.
-    const pk = await connect(port, { peek: true }); await until(() => pk.msgs.length, 3000, 'peek list');
-    assert.deepEqual(pk.msgs[0].runs.map(r => r.runId), ['run-a', 'run-c']);
-    assert.equal(JSON.parse((await get('/status'))[1]).viewers, 2, 'a peek socket is not a viewer');
-    a.remove(); c.remove(); w.close(); v.terminate();
-    await until(() => idled, 8000, 'idle exit with only a peek socket open');
-    assert.equal(pk.readyState, WebSocket.OPEN, 'the peek socket was still open'); pk.close();
-  } finally { await idx.close(); }
-}));
-
-test('runs index: listen rejects with EADDRINUSE', async () => {
-  const hold = http.createServer(); await new Promise(r => hold.listen(0, '127.0.0.1', r));
-  try { await assert.rejects(createRunsIndex({ port: hold.address().port }).listen(), { code: 'EADDRINUSE' }); } finally { await new Promise(r => hold.close(r)); }
-});
-
-test('registry: an unsafe run id is not registered (no file outside the runs dir, no file at all)', () => withState(async dir => {
-  const out = path.join(dir, 'x.json'); fs.writeFileSync(out, 'keep');
-  for (const id of ['../x', '..', '.', '.hidden', '.tmp-1-aaaaaaaaaaaaaaaa', 'a/b', 'a'.repeat(65), '']) {
-    const errs = await quiet(() => { registerRun(rec({ runId: id })).remove(); });
-    assert.ok(errs.length <= 1, id);
-  }
-  assert.equal(fs.readFileSync(out, 'utf8'), 'keep'); assert.deepEqual(fs.readdirSync(dir), ['x.json'], 'nothing registered');
-}));
-
-test('registry: a duplicate run id does not overwrite, and the first record survives the second run ending', () => withState(async dir => {
-  const f = path.join(dir, 'runs', 'run-dup-1.json');
-  const a = registerRun(rec({ runId: 'run-dup-1', port: 9001 }));
-  const before = fs.readFileSync(f, 'utf8');
-  const errs = await quiet(() => { registerRun(rec({ runId: 'run-dup-1', port: 9002 })).remove(); });
-  assert.ok(errs.length <= 1); if (errs.length) assert.match(errs[0], /already registered|disabled/);
-  assert.equal(fs.readFileSync(f, 'utf8'), before); assert.deepEqual(fs.readdirSync(path.join(dir, 'runs')), ['run-dup-1.json'], 'no temp left');
-  a.remove(); assert.ok(!fs.existsSync(f));
-}));
-
-test('registry: remove leaves a file that holds another pid', () => withState(dir => {
-  const f = path.join(dir, 'runs', 'run-own-1.json');
-  const a = registerRun(rec({ runId: 'run-own-1' }));
-  const j = JSON.parse(fs.readFileSync(f, 'utf8')); fs.writeFileSync(f, JSON.stringify({ ...j, pid: process.pid + 1 }), { mode: 0o600 });
-  a.remove(); assert.ok(fs.existsSync(f), 'foreign record kept');
-}));
-
-test('registry: reader ignores a symlink record and an oversized record', () => withState(dir => {
-  registerRun(rec()); const d = path.join(dir, 'runs');
-  const good = { v: 1, runId: 'run-sym', pid: process.pid, port: 1, label: '', origins: [], startedAt: 1 };
-  const target = path.join(dir, 'target.json'); fs.writeFileSync(target, JSON.stringify(good), { mode: 0o600 });
-  fs.symlinkSync(target, path.join(d, 'run-sym.json'));
-  fs.writeFileSync(path.join(d, 'run-big2.json'), JSON.stringify({ ...good, runId: 'run-big2', pad: 'y'.repeat(5000) }), { mode: 0o600 });
-  assert.deepEqual(readRuns().map(r => r.runId), ['run-abc-123456']);
-  assert.ok(fs.existsSync(target));
-}));
-
-test('registry: ids with dots are listed; temp names never match a valid id; a leading dot is refused', () => withState(async dir => {
-  const reg = registerRun(rec({ runId: 'build.42' }));
-  assert.deepEqual(readRuns().map(r => r.runId), ['build.42']);
-  const d = path.join(dir, 'runs'); const old = path.join(d, '.tmp-1-0123456789abcdef'); fs.writeFileSync(old, '{}');
-  const t = new Date(Date.now() - 120000); fs.utimesSync(old, t, t);
-  const other = path.join(d, '.tmp-notours'); fs.writeFileSync(other, '{}'); fs.utimesSync(other, t, t);
-  readRuns();
-  assert.ok(!fs.existsSync(old), 'exact temp format reaped'); assert.ok(fs.existsSync(other), 'other dot files untouched');
-  const errs = await quiet(() => { registerRun(rec({ runId: '.tmp-1-0123456789abcdef' })).remove(); });
-  assert.ok(errs.length <= 1); assert.ok(!fs.existsSync(path.join(d, '.tmp-1-0123456789abcdef.json')));
-  reg.remove(); assert.deepEqual(readRuns(), []);
-}));
-
-test('registry: a FIFO record is ignored without blocking', { skip: process.platform === 'win32' }, () => withState(dir => {
-  registerRun(rec()); const d = path.join(dir, 'runs');
-  execFileSync('mkfifo', [path.join(d, 'run-fifo.json')]);
-  assert.deepEqual(readRuns().map(r => r.runId), ['run-abc-123456']);
-}));
-
-test('runs index: the list is capped at 200 runs, most recent kept', () => withState(async dir => {
-  registerRun(rec({ runId: 'run-first' })); const d = path.join(dir, 'runs');
-  for (let i = 0; i < 205; i++) {
-    const id = 'run-n' + i;
-    fs.writeFileSync(path.join(d, id + '.json'), JSON.stringify({ v: 1, runId: id, pid: process.pid, port: 9000, label: '', origins: [ORIGIN], startedAt: Date.now() + 1000 + i }), { mode: 0o600 });
-  }
-  const idx = createRunsIndex({ port: 0, origins: [ORIGIN], pollMs: 100 });
-  const port = await idx.listen();
-  try {
-    const v = await connect(port); await until(() => v.msgs.length);
-    const ids = v.msgs[0].runs.map(r => r.runId);
-    assert.equal(ids.length, 200); assert.ok(!ids.includes('run-first') && ids.includes('run-n204'));
-    v.terminate();
-  } finally { await idx.close(); }
-}));
-
-test('registry: old temp files are reaped, fresh ones kept', () => withState(dir => {
-  registerRun(rec()); const d = path.join(dir, 'runs');
-  const oldF = path.join(d, '.tmp-1-aaaaaaaaaaaaaaaa'), newF = path.join(d, '.tmp-1-bbbbbbbbbbbbbbbb');
-  fs.writeFileSync(oldF, '{}'); fs.writeFileSync(newF, '{}');
-  const t = new Date(Date.now() - 120000); fs.utimesSync(oldF, t, t);
-  readRuns();
-  assert.ok(!fs.existsSync(oldF), 'old temp removed'); assert.ok(fs.existsSync(newF), 'fresh temp kept');
-}));
-
-test('runs index: a viewer that misses a pong is terminated; /status has stateHash and origins and resets the idle timer', () => withState(async () => {
-  let idled = false;
-  const idx = createRunsIndex({ port: 0, origins: [ORIGIN], idleMs: 1200, pollMs: 100, pingMs: 200, onIdle: () => { idled = true; } });
-  const port = await idx.listen();
-  try {
-    const ws = await connect(port); let closed = false; ws.on('close', () => { closed = true; });
-    ws._receiver.removeAllListeners('ping'); // never answers pings: half-open
-    await until(() => closed, 4000, 'viewer terminated');
-    const get = () => new Promise(r => http.get({ host: '127.0.0.1', port, path: '/status' }, x => { let b = ''; x.on('data', d => { b += d; }).on('end', () => r(JSON.parse(b))); }));
-    const j = await get();
-    assert.equal(j.stateHash, stateHash()); assert.match(j.stateHash, /^[0-9a-f]{12}$/); assert.deepEqual(j.origins, [ORIGIN]);
-    for (let i = 0; i < 6; i++) { await sleep(300); await get(); } // 1.8 s of polling: longer than idleMs
-    assert.ok(!idled, 'status requests reset the idle timer');
-    await until(() => idled, 5000, 'idle exit');
-  } finally { await idx.close(); }
-}));
-
-test('fixture: register:false streams but writes no record', async () => {
-  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-')), st = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-fx-'));
-  try {
-    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { open: false, register: false } } };`);
-    fs.writeFileSync(path.join(dir, 't.spec.mjs'), `import fs from 'node:fs'; import { test, expect } from 'e2ebot/test';
-test('t', async ({ e2ebotLive }) => { const d = process.env.E2EBOT_STATE_DIR + '/runs'; console.log('LIVE=' + !!e2ebotLive + ' RECORDS=' + (fs.existsSync(d) ? fs.readdirSync(d).length : 0)); expect(1).toBe(1); });`);
-    const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
-    const r = await exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '', E2EBOT_STATE_DIR: st, E2EBOT_HUB_PORT: '0' } });
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /LIVE=true RECORDS=0/);
-  } finally { await cliOut(['stop'], cliHub(st)).catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(st, { recursive: true, force: true }); }
 });
 
 // ---- hub ---------------------------------------------------------------------------------------------------------
@@ -2302,18 +2090,6 @@ test('hub: a lock file left at mode 000 is repaired; a symlink is not', { skip: 
     await assert.rejects(startHub({ dir, port: 0 }), e => !(e instanceof HubBusyError)); assert.equal(mode(path.join(dir, 'target')), 0, 'the link target is untouched');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
-
-test('registry: a 0755 state dir stays 0755 (only runs/ is chmodded)', { skip: process.platform === 'win32' }, () => withState(async dir => {
-  fs.chmodSync(dir, 0o755); registerRun(rec()); assert.equal(readRuns().length, 1);
-  assert.equal(mode(dir), 0o755); assert.equal(mode(path.join(dir, 'runs')), 0o700);
-}));
-
-test('registry: a valid 0644 record is read like a 0600 one', { skip: process.platform === 'win32' }, () => withState(async dir => {
-  registerRun(rec()); const d = path.join(dir, 'runs');
-  const r2 = { v: 1, runId: 'run-two', pid: process.pid, port: 2, label: '', origins: [], startedAt: 2 };
-  fs.writeFileSync(path.join(d, 'run-two.json'), JSON.stringify(r2), { mode: 0o644 }); fs.chmodSync(path.join(d, 'run-two.json'), 0o644);
-  assert.deepEqual(readRuns().map(r => r.runId).sort(), ['run-abc-123456', 'run-two']);
-}));
 
 test('readPrivateJson: a swap between lstat and open is refused, the control record is read', { skip: process.platform === 'win32' && 'needs symlinks and FIFOs' }, () => {
   const base = hubDir();

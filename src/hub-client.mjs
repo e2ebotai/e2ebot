@@ -8,11 +8,10 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { connectHub, HubProtoError, HUB_RANGE } from './hub-auth.mjs';
 import { readStopped } from './hub.mjs';
-import { trustedDir, stateDir } from './state-files.mjs';
+import { trustedDir, stateDir, cleanLabel, defaultLabel } from './state-files.mjs';
 import { createRunState } from './run-state.mjs';
 import { createControl } from './run-control.mjs';
 import { checkRelayInput, parseTakeSize, TAB_ID, isEp } from './relay-input.mjs';
-import { cleanLabel, defaultLabel } from './runs.mjs';
 
 const KIB = 1024, MIB = 1 << 20, U32 = 0xfffffffe;
 const TEXT_MAX = 8 * MIB + 64 * KIB, FRAME_HIGH = 256 * KIB, PENDING_MAX = 4 * MIB, MAX_JPEG = 4 * MIB, SNAP_MAX = 4 * MIB;

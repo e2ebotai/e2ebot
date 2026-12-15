@@ -10,7 +10,7 @@ import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { withLegacyEnv, mergeFixtureOptions } from './legacy-env.mjs';
 import { createLive, attachLive, mergeOptions, liveOpts } from './index.mjs';
-import { defaultLabel } from './runs.mjs';
+import { defaultLabel } from './state-files.mjs';
 
 const log = m => console.log('[e2ebot] ' + m);
 // Worker N > 0 writes <base>.w<N><ext> (run.jsonl -> run.w2.jsonl).

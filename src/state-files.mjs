@@ -1,12 +1,11 @@
 // File-safety helpers for the state dir (~/.e2ebot): small JSON files that are never trusted blindly (no symlinks, our
-// own uid, size caps) and the trusted directory of the hub. Shared by the run registry and the hub.
+// own uid, size caps) and the trusted directory of the hub. Shared by the hub and the run side.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const stateDir = () => process.env.E2EBOT_STATE_DIR || path.join(os.homedir(), '.e2ebot');
-export const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 export const ours = st => typeof process.getuid !== 'function' || st.uid === process.getuid();
 
 const bad = (dir, why) => new Error(`e2ebot: hub state dir ${dir} ${why} (set E2EBOT_STATE_DIR to a private directory of yours)`);
@@ -110,4 +109,38 @@ export function writePrivateJson(file, obj) {
     } finally { fs.closeSync(fd); }
     fs.renameSync(tmp, file);
   } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
+}
+
+const MAX_LABEL = 120;
+
+/** Strips control characters, trims, caps at 120 characters. */
+export const cleanLabel = s => String(s ?? '').replace(/[\p{Cc}\u2028\u2029]/gu, '').trim().slice(0, MAX_LABEL);
+
+/** `<folder>` plus ` · <branch>` when the folder is in a git checkout. Reads .git files only; never throws. */
+export function defaultLabel(cwd = process.cwd()) {
+  let base = '';
+  try {
+    base = path.basename(cwd);
+    let dir = path.resolve(cwd);
+    for (;;) {
+      const g = path.join(dir, '.git');
+      let st = null; try { st = fs.lstatSync(g); } catch {}
+      if (st) {
+        let gitdir = g;
+        if (st.isFile()) {
+          const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(g, 'utf8'));
+          if (!m) break;
+          gitdir = path.resolve(dir, m[1].trim());
+        }
+        const head = fs.readFileSync(path.join(gitdir, 'HEAD'), 'utf8').trim();
+        const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+        const branch = ref ? ref[1] : /^[0-9a-f]{40,64}$/i.test(head) ? head.slice(0, 7) : '';
+        return cleanLabel(branch ? `${base} · ${branch}` : base);
+      }
+      const up = path.dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  } catch {}
+  return cleanLabel(base);
 }

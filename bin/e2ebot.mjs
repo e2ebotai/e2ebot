@@ -10,7 +10,6 @@ import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 import { withLegacyEnv } from '../src/legacy-env.mjs';
 import { installChromium } from '../src/app-window.mjs';
-import { createRunsIndex, RUNS_PORT } from '../src/runs.mjs'; // removed with the runs index in C3
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -96,7 +95,7 @@ const o = parse(process.argv.slice(2));
 if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
-if (cmd && !['demo', 'open', 'run', 'watch', 'stop', '__runs-serve', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (cmd && !['demo', 'open', 'run', 'watch', 'stop', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if ((cmd === 'watch' || cmd === 'stop') && pos.length) fail(`${cmd} takes no arguments`);
 if (cmd === 'stop' && (o.positionals.length > 1 || o.port !== undefined || o.portSeen || ['block', 'ui', 'open', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined && !(Array.isArray(o[k]) && !o[k].length)))) fail('stop takes no options');
@@ -123,12 +122,6 @@ if (cmd === '__hub-serve') {
     if (e instanceof HubRefusedError) { console.error('[e2ebot] ' + e.message); process.exit(76); }
     console.error('e2ebot: ' + e.message); process.exit(1);
   }
-} else if (cmd === '__runs-serve') {
-  const idle = Number(process.env.E2EBOT_RUNS_IDLE_MS);
-  const index = createRunsIndex({ port: Number(pos[0]) || RUNS_PORT, ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
-  const stop = () => index.close().finally(() => process.exit(0));
-  process.on('SIGINT', stop); process.on('SIGTERM', stop);
-  try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
 } else if (cmd === 'stop') {
   const dir = trustedDir(stateDir());
   let k = null; try { k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); } catch {}
@@ -170,7 +163,6 @@ if (cmd === '__hub-serve') {
   } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
   process.exit(0);
 }
-if (cmd === '__runs-serve') await new Promise(() => {}); // the server keeps the process alive
 // Options here plus E2EBOT_* (validated now, so a bad env value fails before anything starts).
 let opts; try { opts = mergeOptions({ port: o.port, open: o.open, ui: o.ui, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
 const interactive = cmd === 'demo' ? opts.interactive ?? true : opts.interactive; // demo: on unless turned off explicitly
