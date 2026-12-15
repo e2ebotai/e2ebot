@@ -208,7 +208,7 @@ try {
   viewStart = liveView(context, { ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
-  if (!view.live.closed) autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m)) });
+  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m)) });
 
   if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
   else if (cmd === 'open') {
@@ -216,7 +216,9 @@ try {
       const failed = await (await (i === 0 ? firstPage() : context.newPage())).goto(url).then(() => null, e => e);
       console.log('[e2ebot] ' + (failed ? `could not load ${url}: ${failed.message.split('\n')[0]}` : `loaded ${url}`));
     }
-    console.log(`[e2ebot] streaming ${context.pages().length} tab(s); press Ctrl-C to stop`);
+    await Promise.race([auto?.done, wait(15000)]);
+    const n = context.pages().length;
+    console.log(`[e2ebot] streaming ${n} ${n === 1 ? 'tab' : 'tabs'}; press Ctrl-C to stop`);
     await new Promise(() => {});
   } else {
     console.log(`[e2ebot] running ${pos[0]}`);

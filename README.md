@@ -11,7 +11,7 @@ machine: the hub listens on `127.0.0.1` only.
 npx e2ebot demo
 ```
 
-A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects to the hub. `demo`, `open` and `run` then open the e2ebot window when no
+A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects to the hub. `demo`, `open` and `run` then open the e2ebot window when no
 UI is open (see below); the library and the Playwright Test fixtures never do. The hub ends by itself after 10 minutes with no runs and no viewers.
 
 ## Upgrading from 0.7 or earlier

@@ -23,10 +23,12 @@ export async function showWindow(dir, say = console.log) {
 /**
  * For a CLI run: once, when the run first connects, print what happens to the window. With `link` (no window wanted) it
  * only prints a hint. Else it waits for a viewer (a UI is already open: do nothing) and, with none, shows the window.
- * Never throws and never delays the caller. Returns a function that stops listening.
+ * Never throws and never delays the caller. Returns a function that stops listening; its `done` promise settles once
+ * the window line is printed.
  */
 export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' + m), viewerMs = 1500 }) {
-  let done = false;
+  let done = false, settle;
+  const printed = new Promise(r => { settle = r; });
   const go = () => {
     if (done) return; done = true;
     (async () => {
@@ -38,9 +40,9 @@ export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' 
         else if (r?.url) say(`could not open the e2ebot window: ${r.why}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
         else say('could not open the e2ebot window: no answer from the hub');
       } catch (e) { say(`could not open the e2ebot window: ${String(e?.message || e).split('\n')[0]}`); }
-    })();
+    })().finally(settle);
   };
-  if (live.hub.state === 'connected') { go(); return () => {}; }
+  if (live.hub.state === 'connected') { go(); return Object.assign(() => {}, { done: printed }); }
   const off = live.onState(s => { if (s === 'connected') { off(); go(); } });
-  return off;
+  return Object.assign(() => off(), { done: printed });
 }

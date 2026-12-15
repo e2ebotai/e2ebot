@@ -83,7 +83,7 @@ function cli(args, { env = {}, label } = {}) {
   h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
   h.closed = new Promise(r => proc.on('close', (code, sig) => r(h.exit || { code, sig }))); // 'close': stdout and stderr are fully drained
   const got = d => { h.out += d; }; proc.stdout.on('data', got); proc.stderr.on('data', got);
-  h.port = waitFor(() => { const m = h.out.match(/streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/); return m && +m[1]; }, 60000, 100);
+  h.port = waitFor(() => { const m = h.out.match(/connected to the e2ebot hub on 127\.0\.0\.1:(\d+)/); return m && +m[1]; }, 60000, 100);
   return h;
 }
 async function stop(h, sig = 'SIGINT') {
@@ -584,11 +584,11 @@ async function scenarioHub() {
     th = spawn(process.execPath, [path.join(REPO, 'test/hub-trace.mjs'), dir, trace1], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: 'ignore' });
     await waitFor(() => hubInfo(dir), 20000, 100);
     h = cli(['open', '--interactive', '--block', '/login', P('/click'), P('/login')], { env: { ...HUB_ENV(dir), E2EBOT_LOG: logf, E2EBOT_LABEL: 'hubcase' } });
-    const line = await waitFor(() => h.out.match(/(run-\S+) streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/), 60000, 100);
+    const line = await waitFor(() => h.out.match(/connected to the e2ebot hub on 127\.0\.0\.1:(\d+) as .* \((run-\S+)\)/), 60000, 100);
     check('j hub: the run prints its run id and the hub port', !!line, h.out.slice(-300));
     check('j hub: no legacy lines (live view, runs index, control link)', !/live view on|runs index|control link/.test(h.out), h.out.slice(-300));
     ui = hubInfo(dir);
-    check('j hub: ui.json names a live hub pid and the printed port', !!ui && alive(ui.pid) && line && +line[2] === ui.port, JSON.stringify(ui && { pid: ui.pid, port: ui.port }));
+    check('j hub: ui.json names a live hub pid and the printed port', !!ui && alive(ui.pid) && line && +line[1] === ui.port, JSON.stringify(ui && { pid: ui.pid, port: ui.port }));
     u = await uiClient(dir);
     const runs = await u.wait(m => m.t === 'runs');
     check('j hub: the UI lists the run with its label', runs?.list?.[0]?.label === 'hubcase' && runs.list[0].interactive === true, JSON.stringify(runs));
@@ -648,7 +648,7 @@ async function scenarioHub() {
     check('j hub: hub SIGKILL: the run prints that the UI is lost and keeps running', !!await waitFor(() => /e2ebot UI lost; reconnecting/.test(h.out), 15000, 100) && !h.exit, h.out.slice(-300));
     const again = await waitFor(() => { const n = hubInfo(dir); return n && n.pid !== ui.pid && alive(n.pid) && n; }, 30000, 200); // the run starts a new hub (it replaces the lost one)
     check('j hub: the run reconnects to a new hub', !!again, h.out.slice(-300));
-    const onNew = again && await waitFor(() => h.out.includes(`streaming to the e2ebot UI on 127.0.0.1:${again.port}`), 30000, 200);
+    const onNew = again && await waitFor(() => h.out.includes(`connected to the e2ebot hub on 127.0.0.1:${again.port} `), 30000, 200);
     check('j hub: the new hub has a new generation and the run streams to it', !!again && again.generation !== ui.generation && !!onNew, JSON.stringify(again && { g0: ui.generation, g1: again.generation }) + h.out.slice(-200));
     u.ws.terminate(); u = await uiClient(dir);
     const runs2 = await u.wait(m => m.t === 'runs' && m.list?.some(r => r.label === 'hubcase'), 20000);
@@ -668,7 +668,7 @@ async function scenarioHub() {
   const dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
   const h2 = cli(['open', P('/static')], { env: HUB_ENV(dir2) });
   try {
-    await waitFor(() => /streaming to the e2ebot UI/.test(h2.out), 60000, 100);
+    await waitFor(() => /connected to the e2ebot hub/.test(h2.out), 60000, 100);
     const i2 = hubInfo(dir2);
     check('j hub: a second state dir gets its own hub', !!i2 && alive(i2.pid) && i2.pid !== ui?.pid, JSON.stringify(i2 && i2.pid));
     check('j hub: stop through /ctl ends the hub process and closes its port', !!i2 && await hubStop(dir2) && !await portOpen(i2.port), 'pids ' + hubPids(dir2));
@@ -698,7 +698,7 @@ async function scenarioHub() {
   fs.writeFileSync(grow, `export default async ({ page }) => { await page.goto(${JSON.stringify(P('/slow'))}); for (let i = 0; i < 40; i++) { await page.evaluate(n => console.log('tick' + n), i); await new Promise(r => setTimeout(r, 250)); } };\n`);
   const h5 = cli(['run', grow], { env: { ...HUB_ENV(dir5), E2EBOT_LOG: log5 } });
   try {
-    await waitFor(() => /streaming to the e2ebot UI/.test(h5.out), 60000, 100);
+    await waitFor(() => /connected to the e2ebot hub/.test(h5.out), 60000, 100);
     const size = () => { try { return fs.statSync(log5).size; } catch { return 0; } };
     check('j hub case 5: the JSONL grows while the hub is up', !!await waitFor(() => size() > 200, 15000, 100), 'size ' + size());
     const i5 = hubInfo(dir5); check('j hub case 5: the hub stops through /ctl', await hubStop(dir5) && !!i5 && !await portOpen(i5.port), 'pids ' + hubPids(dir5));
@@ -713,7 +713,7 @@ async function scenarioHub() {
   const dir6 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), h6 = cli(['open', ...Array(8).fill(P('/slow'))], { env: HUB_ENV(dir6) });
   let u6, d6;
   try {
-    await waitFor(() => /streaming to the e2ebot UI/.test(h6.out), 60000, 100); u6 = await uiClient(dir6);
+    await waitFor(() => /connected to the e2ebot hub/.test(h6.out), 60000, 100); u6 = await uiClient(dir6);
     await waitFor(() => Object.keys(u6.frames).length >= 8, 30000, 200); const t0 = Date.now(); await sleep(10000); const t1 = Date.now();
     const rows = Object.entries(u6.frames).map(([id, f]) => { const ts = f.ts.filter(t => t >= t0 && t <= t1); return { id, n: ts.length, head: ts.length ? ts[0] - t0 : 99999, tail: ts.length ? t1 - ts.at(-1) : 99999, gap: ts.length > 1 ? Math.max(...ts.slice(1).map((t, i) => t - ts[i])) : 99999 }; }); // both edges of the window are measured
     check('j hub 8 tabs: all 8 tabs stream', rows.length === 8, JSON.stringify(rows));
@@ -772,7 +772,7 @@ async function scenarioAutoOpen() {
     h1 = cli(['open', P('/static')], { env: { ...HUB_ENV(dir), E2EBOT_OPEN: '1', E2EBOT_LABEL: 'autoopen-one' } });
     check('k auto-open: the first run prints that it opened the window', !!await waitFor(() => /\[e2ebot\] opened the e2ebot window/.test(h1.out), 60000, 100), h1.out.slice(-300));
     check('k auto-open: the window shows the run card', !!await waitFor(() => text().includes('autoopen-one'), 30000, 200), text().slice(0, 300));
-    check('k auto-open: open prints loaded <url> and the tab count', h1.out.includes(`loaded ${P('/static')}`) && /streaming 1 tab\(s\); press Ctrl-C to stop/.test(h1.out), h1.out.slice(-300));
+    check('k auto-open: open prints loaded <url>, then the window line, then the tab count', h1.out.includes(`loaded ${P('/static')}`) && /streaming 1 tab; press Ctrl-C to stop/.test(h1.out) && h1.out.indexOf('opened the e2ebot window') < h1.out.indexOf('streaming 1 tab'), h1.out.slice(-300));
     h2 = cli(['open', P('/static')], { env: { ...HUB_ENV(dir), E2EBOT_OPEN: '1', E2EBOT_LABEL: 'autoopen-two' } });
     check('k auto-open: a second run prints that the window is already open', !!await waitFor(() => /the e2ebot window is already open: the run shows there/.test(h2.out), 60000, 100), h2.out.slice(-300));
     check('k auto-open: no second window was launched; the window shows both runs', launches() === 1 && !!await waitFor(() => text().includes('autoopen-two'), 30000, 200), `launches ${launches()} ` + text().slice(0, 300));

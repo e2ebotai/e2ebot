@@ -1486,8 +1486,8 @@ test('CLI demo: streams, keeps the login tab dark, SIGINT ends the run (run-remo
   let out = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { out += d; });
   const views = new Set();
   try {
-  await until(() => /streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/.test(out), 30000, 'hub line');
-  const port = +out.match(/streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/)[1];
+  await until(() => /connected to the e2ebot hub on 127\.0\.0\.1:(\d+)/.test(out), 30000, 'hub line');
+  const port = +out.match(/connected to the e2ebot hub on 127\.0\.0\.1:(\d+)/)[1];
   const v = await viewer({ hub: { port }, dir, views }, null);
   await until(() => v.msgs.some(m => m.type === 'blocked'), 20000, 'login tab blocked');
   await sleep(3000);

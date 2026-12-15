@@ -350,8 +350,9 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     // The adoption commits only when the base write completed (its callback): a failed write leaves the lost generation (and its stop marker) in force.
     cn.wrote = new Promise(res => { if (!sendBase(cn, err => res(!err)) || cn.lost) { loss(cn, 'base'); res(false); } }).then(ok => {
       if (!ok || cn.lost || conn !== cn) { loss(cn, 'base'); return false; }
-      cn.based = true; lostGen = null; setState('connected'); drive.backoff = 0;
-      log(`${runId} streaming to the e2ebot UI on 127.0.0.1:${info.port}`);
+      cn.based = true; lostGen = null; drive.backoff = 0;
+      log(`connected to the e2ebot hub on 127.0.0.1:${info.port} as "${String(label).slice(0, 80)}" (${runId})`);
+      setState('connected');
       return true;
     });
     return cn;
