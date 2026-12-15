@@ -54,7 +54,7 @@ Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a dep
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
 | `--no-open` | `E2EBOT_OPEN=0` | Accepted and ignored: a run never opens a window. |
-| `--no-ui` | `E2EBOT_UI=0` | Do not stream to the e2ebot UI: the run keeps only its JSONL log. `E2EBOT_UI=1` streams even under `CI`. Under `CI` the default is off, unless `E2EBOT_OPEN=1`. |
+| `--no-ui` | `E2EBOT_UI=0` | Do not stream to the e2ebot UI: the run keeps only its JSONL log. `E2EBOT_UI=1` streams even under `CI`. Under `CI` the default is off, unless `E2EBOT_OPEN=1` (a run that is enabled by other means). |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
 | `--interactive` | `E2EBOT_INTERACTIVE=1` | Let the person take control of a tab from the e2ebot UI (see below). On by default for `demo`; `--no-interactive` or `E2EBOT_INTERACTIVE=0` (also `false`, `no`, `off`) turns it off. `open` and `run` stay opt-in. |
@@ -131,7 +131,7 @@ use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 
 - The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
-- Off when `CI` is set, unless `E2EBOT_UI=1` or `E2EBOT_OPEN=1` (`E2EBOT=1` turns the fixture on, but under `CI` the run then keeps only its JSONL log). `enabled: false` in the fixture options wins over `E2EBOT=1`. `E2EBOT=0` turns it off everywhere. `ui: false` (or `register: false`) keeps only the JSONL log.
+- Off when `CI` is set, unless `E2EBOT=1` or `E2EBOT_UI=1`. `E2EBOT_OPEN=1` does not turn the fixture on: it only lets a run that is on stream under `CI`. `E2EBOT=1` alone under `CI` keeps only the JSONL log; add `E2EBOT_OPEN=1` or use `E2EBOT_UI=1` to stream. `enabled: false` in the fixture options wins over `E2EBOT=1`. `E2EBOT=0` turns it off everywhere. `ui: false` (or `register: false`) keeps only the JSONL log.
 - Every parallel worker is one run of the hub, labelled `<label> · w<N>`. There is no port option: `port` disables the fixture for the worker with a warning.
 - With `E2EBOT_LOG` / `logFile`, worker 0 keeps the file name; worker N writes `<name>.w<N><ext>` (`run.jsonl` becomes `run.w2.jsonl`).
 - `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs.

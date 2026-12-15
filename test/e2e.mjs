@@ -665,7 +665,9 @@ async function scenarioRuns() {
       const free2 = await new Promise(r => { const x = http.createServer(); x.listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => r(p)); }); });
       const g = cli(['open', '--port', '0', '--no-open', P('/slow')], { env: { E2EBOT_RUNS_IDLE_MS: '5000', E2EBOT_INDEX_PORT: String(free2), E2EBOT_LABEL: 'gamma' } });
       const pg = await g.port;
-      check('i runs: a run starts the runs index when none listens', !!pg && new RegExp(`runs index started on port ${free2} \\(pid \\d+\\)`).test(g.out), g.out.slice(-300));
+      const re2 = new RegExp(`runs index started on port ${free2} \\(pid \\d+\\)`); // the index starts asynchronously: wait for its line
+      const started = !!pg && await waitFor(() => re2.test(g.out), 10000);
+      check('i runs: a run starts the runs index when none listens', started, g.out.slice(-300));
       const sg = await waitFor(async () => { const x = await getStatus(free2); return x?.runs === 1 && x; }, 10000);
       check('i runs: that index lists the run and allows the dashboard origin', !!sg && sg.origins?.includes(SITE_ORIGIN), JSON.stringify(sg));
       const exg = await stop(g);
@@ -697,14 +699,16 @@ async function uiClient(dir) {
   const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
   const t = await new Promise(r => { k.ws.once('message', d => r(JSON.parse(d.toString()))); k.ws.send('{"t":"ticket"}'); });
   const port = k.info.port; k.ws.close();
-  const u = { msgs: [], bins: 0, rq: 0, frames: {} }; // frames[tabId]: { n, seq, ep, ts[] } decoded from the binary header (3, run id, ep, seq, tab id)
+  const u = { msgs: [], bins: 0, rq: 0, frames: {}, byRun: {} }; // frames[tabId]: { n, seq, ep, ts[] } decoded from the binary header (3, run id, ep, seq, tab id)
   u.ws = new WS(`ws://127.0.0.1:${port}/ui`, { headers: { Origin: `http://127.0.0.1:${port}` } });
   u.ws.on('open', () => u.ws.send(JSON.stringify({ t: 'ticket', v: t.v })));
-  u.ws.on('message', (d, bin) => { if (bin) { u.bins++; const b = Buffer.from(d); if (b[0] === 3) { let q = 2 + b[1]; const ep = b.readUInt32BE(q), seq = b.readUInt32BE(q + 4), tl = b[q + 8]; q += 9; const f = u.frames[b.toString('utf8', q, q + tl)] ??= { n: 0, seq: 0, ep: 0, ts: [] }; f.n++; f.seq = seq; f.ep = ep; f.ts.push(Date.now()); } } else u.msgs.push(JSON.parse(d.toString())); });
+  u.ws.on('message', (d, bin) => { if (bin) { u.bins++; const b = Buffer.from(d); if (b[0] === 3) { u.byRun[b.toString('latin1', 2, 2 + b[1])] = (u.byRun[b.toString('latin1', 2, 2 + b[1])] ?? 0) + 1; let q = 2 + b[1]; const ep = b.readUInt32BE(q), seq = b.readUInt32BE(q + 4), tl = b[q + 8]; q += 9; const f = u.frames[b.toString('utf8', q, q + tl)] ??= { n: 0, seq: 0, ep: 0, ts: [] }; f.n++; f.seq = seq; f.ep = ep; f.ts.push(Date.now()); } } else u.msgs.push(JSON.parse(d.toString())); });
   u.wait = (fn, ms = 20000) => waitFor(() => u.msgs.find(fn), ms, 100);
   u.send = m => u.ws.send(JSON.stringify(m));
   return u;
 }
+const reap = dir => { for (const pid of hubPids(dir)) { try { process.kill(pid, 'SIGKILL'); } catch {} } }; // a case's own cleanup: only hubs of its own state dir
+const traceOf = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
 async function hubStop(dir) { // the CLI's own stop path: /ctl stop
   const { connectHub } = await import(pathToFileURL(path.join(REPO, 'src/hub-auth.mjs')).href);
   const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }).catch(() => null);
@@ -714,10 +718,10 @@ async function hubStop(dir) { // the CLI's own stop path: /ctl stop
 async function scenarioHub() {
   section('j', 'hub mode: runs stream through the hub (take, input, block, hub loss, stop, exit codes, demo --no-ui)');
   if (!fs.existsSync(path.join(REPO, 'src/hub.mjs'))) return na('this checkout has no hub (before 0.8)');
-  const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')); const logf = path.join(dir, 'run.jsonl');
+  const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')); const logf = path.join(dir, 'run.jsonl'), trace1 = path.join(dir, 'trace.txt');
   let u, h, ui;
   try {
-    h = cli(['open', '--interactive', '--block', '/login', P('/click'), P('/login')], { hub: true, env: { ...HUB_ENV(dir), E2EBOT_LOG: logf, E2EBOT_LABEL: 'hubcase' } });
+    h = cli(['open', '--interactive', '--block', '/login', P('/click'), P('/login')], { hub: true, env: { ...HUB_ENV(dir), E2EBOT_LOG: logf, E2EBOT_LABEL: 'hubcase', E2EBOT_HUB_TRACE: trace1 } });
     const line = await waitFor(() => h.out.match(/(run-\S+) streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/), 60000, 100);
     check('j hub: the run prints its run id and the hub port', !!line, h.out.slice(-300));
     check('j hub: no legacy lines (live view, runs index, control link)', !/live view on|runs index|control link/.test(h.out), h.out.slice(-300));
@@ -746,7 +750,8 @@ async function scenarioHub() {
         check('j hub: release is acknowledged with an explicit released ok:true', rr?.ok === true, JSON.stringify(rr));
       }
     }
-    check('j hub: the run never sent a show message (the UI saw none)', !u.msgs.some(m => m.t === 'show'), '');
+    { const tr = traceOf(trace1), inbound = tr.filter(l => /^in (run|ctl) /.test(l));
+      check('j hub: the run never sent a show message (the hub saw none inbound on /run or /ctl, and the UI none)', inbound.length > 0 && !inbound.some(l => / show$/.test(l)) && !u.msgs.some(m => m.t === 'show'), 'inbound ' + inbound.length + ' ' + inbound.filter(l => / show$/.test(l)).join('|')); }
     const log = fs.existsSync(logf) ? fs.readFileSync(logf, 'utf8') : '';
     check('j hub: the JSONL log has no text of the blocked tab', !log.includes('secret-login-log'), '');
     const inp = log.split('\n').filter(l => l.includes('node:input')).length;
@@ -765,7 +770,7 @@ async function scenarioHub() {
     check('j hub: SIGINT exits 130 without a forced kill; the hub (detached, not its child) is the only thing left', ex?.code === 130 && !h.forced && h.leftover.every(p => hubPids(dir).includes(p)), JSON.stringify(ex) + ' ' + h.leftover);
     check('j hub: stop through /ctl ends the new hub and closes its port', await hubStop(dir) && !!again && !await portOpen(again.port), 'pids ' + hubPids(dir));
     check('j hub case 1: no survivor of its state dir', hubPids(dir).length === 0 && h.leftover.every(p => !alive(p) || hubPids(dir).includes(p)), '');
-  } finally { u?.ws?.terminate(); if (h) await stop(h).catch(() => {}); }
+  } finally { u?.ws?.terminate(); if (h) await stop(h).catch(() => {}); reap(dir); }
   // stop through /ctl: a new run starts a new hub; the stop ends it and the port closes
   const dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
   const h2 = cli(['open', P('/static')], { hub: true, env: HUB_ENV(dir2) });
@@ -777,7 +782,7 @@ async function scenarioHub() {
     check('j hub: stop leaves a stopped.json marker', fs.existsSync(path.join(dir2, 'stopped.json')), '');
     const x2 = await stop(h2); // the run has no hub now: it keeps its JSONL log and ends on SIGINT
     check('j hub case 2: no survivor and no forced kill', !h2.forced && x2?.code === 130 && hubPids(dir2).length === 0 && h2.leftover.length === 0, JSON.stringify(x2) + ' ' + h2.leftover);
-  } finally { await stop(h2).catch(() => {}); }
+  } finally { await stop(h2).catch(() => {}); reap(dir2); }
   // run: exit 0 and 1 are the script's, the hub outlives the run and stays until stopped
   const dir3 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
   const okS = path.join(RUN, 'ok-hub.mjs'), badS = path.join(RUN, 'bad-hub.mjs');
@@ -801,23 +806,25 @@ async function scenarioHub() {
     const size = () => { try { return fs.statSync(log5).size; } catch { return 0; } };
     check('j hub case 5: the JSONL grows while the hub is up', !!await waitFor(() => size() > 200, 15000, 100), 'size ' + size());
     const i5 = hubInfo(dir5); check('j hub case 5: the hub stops through /ctl', await hubStop(dir5) && !!i5 && !await portOpen(i5.port), 'pids ' + hubPids(dir5));
-    await waitFor(() => /keeps only its JSONL log|UI lost/.test(h5.out), 20000, 100); const s0 = size(); await sleep(1500);
+    const lo = await waitFor(() => h5.out.includes('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log\n'), 20000, 100); const s0 = size(); await sleep(2500);
+    check('j hub case 5: after the stop the run prints the exact log-only line (not a loss line)', !!lo && !/UI lost; reconnecting/.test(h5.out), h5.out.slice(-300));
+    check('j hub case 5: no replacement hub starts while the run lives', hubPids(dir5).length === 0 && !hubInfo(dir5)?.pid, 'pids ' + hubPids(dir5) + ' ' + JSON.stringify(hubInfo(dir5)));
     check('j hub case 5: after the stop the JSONL keeps growing (log-only)', size() > s0 && !h5.exit, `size ${s0} -> ${size()} ` + h5.out.slice(-200));
     const x5 = await Promise.race([h5.exited, sleep(30000).then(() => null)]);
-    check('j hub case 5: the script ends with exit 0, no survivor, no forced kill', x5?.code === 0 && hubPids(dir5).length === 0, JSON.stringify(x5) + h5.out.slice(-200));
-  } finally { await stop(h5).catch(() => {}); }
+    check('j hub case 5: the script ends with exit 0, no survivor, no forced kill', x5?.code === 0 && hubPids(dir5).length === 0 && !hubInfo(dir5)?.pid, JSON.stringify(x5) + h5.out.slice(-200));
+  } finally { await stop(h5).catch(() => {}); reap(dir5); }
   // 8 tabs: every tab keeps a frame floor and a bounded gap
   const dir6 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), h6 = cli(['open', ...Array(8).fill(P('/slow'))], { hub: true, env: HUB_ENV(dir6) });
   let u6;
   try {
     await waitFor(() => /streaming to the e2ebot UI/.test(h6.out), 60000, 100); u6 = await uiClient(dir6);
-    await waitFor(() => Object.keys(u6.frames).length >= 8, 30000, 200); const t0 = Date.now(); await sleep(8000);
+    await waitFor(() => Object.keys(u6.frames).length >= 8, 30000, 200); const t0 = Date.now(); await sleep(10000);
     const rows = Object.entries(u6.frames).map(([id, f]) => { const ts = f.ts.filter(t => t >= t0); return { id, n: ts.length, gap: ts.length > 1 ? Math.max(...ts.slice(1).map((t, i) => t - ts[i])) : 99999 }; });
     check('j hub 8 tabs: all 8 tabs stream', rows.length === 8, JSON.stringify(rows));
-    check('j hub 8 tabs: each tab has >= 8 frames in 8 s and a max gap < 3 s', rows.every(r => r.n >= 8 && r.gap < 3000), JSON.stringify(rows));
+    check('j hub 8 tabs: each tab has >= 2 frames/s (20 in 10 s) and a max gap <= 2 s', rows.every(r => r.n >= 20 && r.gap <= 2000), JSON.stringify(rows));
     u6.ws.terminate(); const x6 = await stop(h6);
     check('j hub case 6: SIGINT exits 130 without a forced kill; hub stops, no survivor', x6?.code === 130 && !h6.forced && await hubStop(dir6) && hubPids(dir6).length === 0, JSON.stringify(x6));
-  } finally { u6?.ws?.terminate(); await stop(h6).catch(() => {}); }
+  } finally { u6?.ws?.terminate(); await stop(h6).catch(() => {}); reap(dir6); }
   // Playwright Test fixture: two workers stream two runs to one hub
   const dir7 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), pwDir = fs.mkdtempSync(path.join(REPO, 'test/.tmp-e2e-')); let pw7, u7;
   try {
@@ -830,17 +837,18 @@ async function scenarioHub() {
     const ids7 = () => new Set(u7.msgs.flatMap(m => m.t === 'runs' ? m.list.map(r => r.run) : m.t === 'run-added' ? [m.run] : []));
     const two = u7 && await waitFor(() => ids7().size >= 2, 40000, 200);
     check('j hub fixture: two workers appear as two runs of one hub', !!two, JSON.stringify([...(u7 ? ids7() : [])]));
-    check('j hub fixture: frames arrive from the workers', !!await waitFor(() => u7.bins > 0, 20000, 100), 'bins ' + u7?.bins);
+    check('j hub fixture: frames arrive from both workers (each run id at least 1 frame)', !!await waitFor(() => [...ids7()].length >= 2 && [...ids7()].every(r => (u7.byRun[r] ?? 0) >= 1), 30000, 100), JSON.stringify({ ids: [...(u7 ? ids7() : [])], byRun: u7?.byRun }));
     const x7 = await Promise.race([pwDone, sleep(90000).then(() => null)]);
     check('j hub fixture: the Playwright run passes without a forced kill', x7?.code === 0, JSON.stringify(x7));
     check('j hub fixture: hub stops and no survivor of its state dir', await hubStop(dir7) && hubPids(dir7).length === 0 && !(up && await portOpen(up.port)), 'pids ' + hubPids(dir7));
-  } finally { u7?.ws?.terminate(); try { pw7?.kill('SIGKILL'); } catch {} fs.rmSync(pwDir, { recursive: true, force: true }); }
+  } finally { u7?.ws?.terminate(); try { pw7?.kill('SIGKILL'); } catch {} fs.rmSync(pwDir, { recursive: true, force: true }); reap(dir7); }
   // demo --no-ui: log only, no human check wait, exits by itself
   const dir4 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
   const dm = cli(['demo', '--no-ui'], { hub: true, env: HUB_ENV(dir4) }), xd = await Promise.race([dm.exited, sleep(150000).then(() => null)]);
   check('j hub: demo --no-ui finishes by itself with exit 0', xd?.code === 0 && /human check skipped/.test(dm.out), JSON.stringify(xd) + dm.out.slice(-300));
   check('j hub: demo --no-ui starts no hub', hubPids(dir4).length === 0 && !hubInfo(dir4), 'pids ' + hubPids(dir4));
   if (!xd) await stop(dm).catch(() => {});
+  reap(dir4);
   for (const d of [dir, dir2, dir3, dir4, dir5, dir6, dir7]) for (const pid of hubPids(d)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
   check('j hub: no __hub-serve process of this section is left', [dir, dir2, dir3, dir4, dir5, dir6, dir7].every(d => hubPids(d).length === 0), '');
 }

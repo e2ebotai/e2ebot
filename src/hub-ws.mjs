@@ -186,6 +186,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     ws.on('message', (data, isBinary) => {
       if (down || c.dead || ws.readyState !== WebSocket.OPEN) return;
       if (!c.authed) return preAuth(c, data, isBinary);
+      if (test?.trace && role !== 'ui') { let t = '?'; if (!isBinary) try { t = JSON.parse(data.toString('utf8')).t; } catch {} test.trace('in ' + role + ' ' + c.id + ' ' + (isBinary ? 'binary' : t)); }
       if (role === 'ctl') return ctlCommand(c, data);
       relay.message(c, data, isBinary);
     });

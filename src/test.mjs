@@ -2,7 +2,7 @@
 // or merge `fixtures` into your own test: `base.extend(fixtures)` / `mergeTests(...)`.
 // Options: `use: { e2ebot: { block, ui, values, fullUrls, logFile, interactive, label } }` in playwright.config, plus the
 // E2EBOT_* environment variables (config options win; block rules from both are combined).
-// Off when CI is set, unless E2EBOT=1 or E2EBOT_UI=1; E2EBOT=0 turns it off everywhere.
+// Off when CI is set, unless E2EBOT=1 or E2EBOT_UI=1 (E2EBOT_OPEN=1 does not enable it; it only lets an enabled run stream under CI); E2EBOT=0 turns it off everywhere.
 // Every parallel worker is one run of the e2ebot hub (the first worker starts the hub when none runs), all shown in the UI.
 // `ui: false` (or `register: false`, or E2EBOT_UI=0) keeps only the JSONL log: nothing streams.
 // Extra options: `label` (default: folder + git branch, then ' · w<N>'); E2EBOT_LABEL.
@@ -22,7 +22,7 @@ export const fixtures = {
   e2ebotLive: [async ({ e2ebot, e2eBot }, use, workerInfo) => {
     const opt = mergeFixtureOptions(e2ebot, e2eBot);
     const env = withLegacyEnv();
-    const on = opt?.enabled !== false && (env.E2EBOT === '1' || (env.E2EBOT !== '0' && (!env.CI || process.env.E2EBOT_UI === '1' || process.env.E2EBOT_OPEN === '1'))); // enabled: false wins over E2EBOT=1
+    const on = opt?.enabled !== false && (env.E2EBOT === '1' || (env.E2EBOT !== '0' && (!env.CI || process.env.E2EBOT_UI === '1'))); // enabled: false wins over E2EBOT=1
     if (!on) return use(null);
     let o, live;
     try {

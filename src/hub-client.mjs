@@ -20,6 +20,7 @@ const MAX_TABS = 256, MAX_ROWS = 300, HEADER = 18, TAB_CAP = 16 * KIB, EVENT_CAP
 const VID = /^v[0-9]{1,9}$/, BYE = new Set(['end', 'lost', 'error', 'resync', 'stop', 'close']);
 const BIN = fileURLToPath(new URL('../bin/e2ebot.mjs', import.meta.url));
 const rqOk = n => Number.isInteger(n) && n >= 1 && n <= 0x7fffffff;
+const isByeStop = d => { try { const m = JSON.parse(String(d)); return !!m && m.t === 'bye' && m.reason === 'stop' && Object.keys(m).length === 2; } catch { return false; } };
 const exact = (m, req, opt = []) => !!m && typeof m === 'object' && !Array.isArray(m) && req.every(k => Object.hasOwn(m, k)) && Object.keys(m).every(k => req.includes(k) || opt.includes(k));
 
 /** `ui` option rules (spec 2.2): `register: false` wins, then `ui`, then E2EBOT_UI, then CI (unless E2EBOT_OPEN=1), else on. */
@@ -63,7 +64,8 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   let realDir = null, warnedIds = false, viewersN = 0, cleanup = Promise.resolve();
   const life = new AbortController(); let attemptAbort = null;
   const stateCbs = new Set(), viewerCbs = new Set(), waiters = new Set(); let watched = false;
-  const idMap = new Map(), used = { tab: new Set(), win: new Set() }; let connSeq = 0, lastCn = null;
+  const idMap = new Map(), used = { tab: new Set(), win: new Set() }; const buffered = cn => T0.buffered?.(cn) ?? cn.ws.bufferedAmount; // T0.buffered: tests only (a deterministic send backlog)
+  let connSeq = 0, lastCn = null; // lastCn: tests only (T0.keepConn), never kept otherwise
   const timers = new Set();
   const sleep = ms => new Promise(r => {
     const end = () => { clearTimeout(t); timers.delete(t); life.signal.removeEventListener('abort', end); r(); };
@@ -77,6 +79,10 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   // ---- ids --------------------------------------------------------------------------------------------------------
   // One allocator reserves every wire id (a literal or a generated one), so two caller ids never share a wire id.
   const fresh = kind => { let m; do m = kind === 'win' ? st.newWinId() : st.newTabId(); while (used[kind].has(m)); used[kind].add(m); return m; };
+  // A public allocator id is an identity mapping: open(thatId) keeps it, an opener or win given as that id resolves to it.
+  const issued = kind => { const m = fresh(kind); idMap.set(kind + ':' + m, m); return m; };
+  // Events of the control and audit code already carry the canonical wire id: they are never mapped again.
+  const wireEvent = (tabId, ev) => { const p = conn && entry(conn, tabId); st.event(tabId, ev, { conn: conn?.id, ep: p?.ep }); };
   const mapId = (id, kind = 'tab') => {
     if (id === undefined || id === null) return id;
     const key = kind + ':' + String(id), literal = typeof id === 'string' && TAB_ID.test(id);
@@ -106,7 +112,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   const control = createControl({
     st, interactive, stats, conn: () => conn, fact: factOf,
     reply: (cn, m) => { if (conn === cn) sendText(cn, m, 0); }, down: () => closed,
-    event: (tabId, ev) => live.event(tabId, ev), record: o => st.log(JSON.stringify(o)),
+    event: (tabId, ev) => wireEvent(tabId, ev), record: o => st.log(JSON.stringify(o)),
     present: (cn, viewer) => cn.viewers.has(viewer),
     nextLease: cn => { if (cn.lease >= U32 - 1) { loss(cn, 'counter'); return 0; } return ++cn.lease; },
   });
@@ -122,7 +128,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       m.n = ++cn.n;
     }
     const s = JSON.stringify(m), bytes = Buffer.byteLength(s);
-    if (cn.ws.bufferedAmount + bytes > TEXT_MAX) { loss(cn, 'backlog'); return false; } // text is never skipped: terminate, then reconnect
+    if (buffered(cn) + bytes > TEXT_MAX) { loss(cn, 'backlog'); return false; } // text is never skipped: terminate, then reconnect
     rawSend(cn, s); return true;
   }
   const winOpener = t => ({ ...(t.win ? { win: t.win } : {}), ...(t.opener ? { opener: t.opener } : {}) });
@@ -164,7 +170,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   };
   function dropPend(tabId, cn = conn) { const e = cn?.pend.get(tabId); if (e) { cn.pend.delete(tabId); cn.pendBytes -= e.n; } }
   function pushFrame(cn, tabId, p, buf, fid) {
-    const n = buf.length, b = cn.ws.bufferedAmount;
+    const n = buf.length, b = buffered(cn);
     if (n > FRAME_HIGH) { if (b === 0) { rawSend(cn, buf); p.sent = fid; stats.framesSent++; dropPend(tabId, cn); } else stats.framesSkipped++; return; } // a big frame waits for nothing
     if (b + n <= FRAME_HIGH) { rawSend(cn, buf); p.sent = fid; stats.framesSent++; dropPend(tabId, cn); return; }
     const had = cn.pend.get(tabId); dropPend(tabId, cn);
@@ -176,7 +182,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     for (const [tabId, e] of [...cn.pend]) {
       const p = cn.pub.get(tabId);
       if (!p?.published || p.blocked || p.ep !== e.ep || e.fid <= p.sent) { dropPend(tabId, cn); continue; }
-      if (cn.ws.bufferedAmount + e.n <= FRAME_HIGH) { dropPend(tabId, cn); rawSend(cn, e.buf); p.sent = e.fid; stats.framesSent++; }
+      if (buffered(cn) + e.n <= FRAME_HIGH) { dropPend(tabId, cn); rawSend(cn, e.buf); p.sent = e.fid; stats.framesSent++; }
     }
   }
 
@@ -213,7 +219,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       if (cn.lost) return;
       if (!p.published || p.blocked || !l || l.token.conn !== cn.id || l.token.ep !== p.ep) continue; // only a current cast
       const size = l.jpeg.length + HEADER + id.length;
-      if (cn.ws.bufferedAmount + size > FRAME_HIGH) continue; // optional: a frame that does not fit the remaining budget is skipped
+      if (buffered(cn) + size > FRAME_HIGH) continue; // optional: a frame that does not fit the remaining budget is skipped
       rawSend(cn, frameBuf(2, p.ep, l.fid, l.seq, sid, id, l.jpeg));
     }
     sendText(cn, { t: 'sync-end', sid }, 256);
@@ -264,6 +270,8 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     for (const w of [...waiters]) w();
     if (!quiet) console.error(`[e2ebot] e2ebot UI ${why}; this run keeps only its JSONL log`);
   }
+  /** The frame teardown shared by loss and close: pending and last frames, run-state frames and view maps. */
+  function dropFrames(cn) { cn.pend.clear(); cn.pendBytes = 0; cn.last.clear(); st.clearFrames(); }
   /** The one terminal handler of a connection (idempotent). */
   function loss(cn, cause, code) {
     if (cn.lost) return; cn.lost = true;
@@ -271,17 +279,17 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     const wasCurrent = conn === cn;
     try { cn.ws.terminate(); } catch {}
     if (!wasCurrent) return;
-    conn = null; cn.pend.clear(); cn.pendBytes = 0; cn.last.clear();
+    conn = null; dropFrames(cn);
     setViewers(0);
     cleanup = control.revokeAll('lost').catch(() => {});
-    st.clearFrames();
-    lostGen = cn.generation;
+    if (cn.based || lostGen === null) lostGen = cn.generation; // a failed base to a new generation never replaces the generation that was really lost
     if (closed) return;
     if (cn.byeStop || cause === 'stop' || readStopped(realDir).has(lostGen)) return logOnly('stopped');
     if (code === 4400 || code === 4413) return logOnly(`rejected a message (${code})`);
     setState('connecting');
     log('e2ebot UI lost; reconnecting (the JSONL log goes on)');
-    drive(T.backoffMs); // no immediate rediscovery after a loss
+    // 4010 (the hub closed it for a new base), counter exhaustion and a text backlog rediscover at once; every other loss backs off (spec 1.2).
+    drive(code === 4010 || cause === 'counter' || cause === 'backlog' ? 0 : T.backoffMs);
   }
 
   // ---- connect and the retry loop ---------------------------------------------------------------------------------
@@ -308,17 +316,21 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       const r = await connectHub({ dir: realDir, role: 'run', path: '/run', signal: ac.signal, onMessage: (d, b) => (cn ? onMessage(cn, d, b) : early.push([d, b])) });
       if (closed || loopId !== id || attemptAbort !== ac || ac.signal.aborted) { r.ws.terminate(); return false; } // not current any more
       if (lostGen && readStopped(realDir).has(lostGen)) { r.ws.terminate(); logOnly('stopped'); return false; }
-      cn = adopt(r); if (!cn) return false;
+      cn = adopt(r);
+      if (!cn.based) { // a failed adoption (loss() ran): a queued `bye stop` still stops this run
+        if (!closed && early.some(([d, b]) => !b && isByeStop(d))) logOnly('stopped');
+        return false;
+      }
       for (const [d, b] of early.splice(0)) onMessage(cn, d, b);
-      return true;
+      return !cn.lost; // a terminal message that came with the proof ended this connection: the active driver goes on, no false success
     } catch (e) {
       if (e instanceof HubProtoError) { const [a, b] = e.serverRange ?? ['?', '?']; logOnly(`speaks protocol ${a}-${b}, this run ${HUB_RANGE[0]}-${HUB_RANGE[1]}`); }
       return false;
     }
   }
   function adopt({ ws, conn: wire, info }) {
-    const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, id: ++connSeq, viewers: new Set(), order: 0, ready: false, lost: false, seen: Date.now(), byeStop: false };
-    conn = cn; lastCn = cn; setViewers(0);
+    const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, id: ++connSeq, viewers: new Set(), order: 0, ready: false, lost: false, based: false, seen: Date.now(), byeStop: false };
+    conn = cn; if (T0.keepConn) lastCn = cn; setViewers(0);
     ws.on('close', code => loss(cn, 'close', code)); ws.on('error', () => loss(cn, 'error'));
     ws.on('ping', () => { cn.seen = Date.now(); }); ws.on('pong', () => { cn.seen = Date.now(); });
     cn.ping = setInterval(() => { try { ws.ping(); } catch {} }, T.pingMs); cn.ping.unref?.();
@@ -328,8 +340,8 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     rawSend(cn, JSON.stringify(hello));
     cn.ready = true;
     T0.beforeBase?.(cn); // test hook
-    if (!sendBase(cn) || cn.lost) { loss(cn, 'base'); return null; } // a failed adoption stays in the retry loop
-    lostGen = null; setState('connected'); drive.backoff = 0;
+    if (!sendBase(cn) || cn.lost) { loss(cn, 'base'); return cn; } // a failed adoption (cn.based false) stays in the retry loop
+    cn.based = true; lostGen = null; setState('connected'); drive.backoff = 0;
     log(`${runId} streaming to the e2ebot UI on 127.0.0.1:${info.port}`);
     return cn;
   }
@@ -376,14 +388,14 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       drive();
       return null;
     },
-    newTabId: () => fresh('tab'),
-    newWinId: () => fresh('win'),
+    newTabId: () => issued('tab'),
+    newWinId: () => issued('win'),
     open(tabId, o = {}) {
       tabId = mapId(tabId); if (conn) entry(conn, tabId);
       st.open(tabId, { win: mapId(o.win, 'win'), opener: mapId(o.opener) });
     },
     update(tabId, patch) { tabId = mapId(tabId); if (conn) entry(conn, tabId); st.update(tabId, patch); },
-    event(tabId, ev) { tabId = mapId(tabId); const p = conn && entry(conn, tabId); st.event(tabId, ev, { conn: conn?.id, ep: p?.ep }); },
+    event(tabId, ev) { wireEvent(mapId(tabId), ev); },
     block(tabId, on, url) {
       tabId = mapId(tabId);
       if (conn && !closed && !st.gone.has(tabId)) {
@@ -421,11 +433,11 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
         for (const t of timers) clearTimeout(t);
         for (const p of child.procs) p.off?.('exit', p._onExit);
         child.procs.clear();
-        await Promise.race([Promise.all([cleanup, control.revokeAll('close', 2000)]), new Promise(r => setTimeout(r, 2200).unref?.())]);
+        await Promise.all([cleanup, control.revokeAll('close', 2000)]); // both are bounded inside revokeAll: nothing races the post-prepare sweep
         for (const w of [...waiters]) w.cancel();
         const cn = conn;
         if (cn) {
-          conn = null; clearInterval(cn.ping); clearInterval(cn.flusher); clearInterval(cn.watch); cn.lost = true;
+          conn = null; clearInterval(cn.ping); clearInterval(cn.flusher); clearInterval(cn.watch); cn.lost = true; dropFrames(cn);
           await new Promise(r => {
             const t = setTimeout(r, 1000); t.unref?.();
             try { cn.ws.send(JSON.stringify({ t: 'bye', reason: 'end' }), () => { clearTimeout(t); r(); }); } catch { clearTimeout(t); r(); }

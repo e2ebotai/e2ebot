@@ -231,7 +231,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     let url; if (!b) try { url = clean(rec.page.url()); } catch {} // unblock: the header leaves the blocked URL at once
     rec.blocked = b; rec.epoch++; live.block(rec.tabId, b, b ? blockedAt(rec) : url);
     if (!b) rec.unblockedAt = Date.now(); // after the run processed the unblock: tap events captured before it are dropped (3.3 c)
-    if (b) { rec.hadBlock = true; if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {}); }
+    if (b) { rec.hadBlock = true; retireCast(rec); if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {}); }
     else { pubMeta(rec); cast(rec); }
   };
   // Unblock only once nothing blocked is committed or pending: a navigation away from a login page lifts the block
@@ -296,6 +296,23 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const p = rec.chain.then(run); rec.chain = p.catch(() => {}); return p;
   };
   const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return true; } }; // unknown: assume shown, it must paint
+  // Every cast owns one frame listener whose closure holds that cast: a retired cast (restart, connection change, block) delivers nothing, whatever the timestamp of a late frame.
+  const retireCast = rec => { const c = rec.cast; if (!c) return; c.retired = true; c.off?.(); c.off = null; };
+  const castListener = (rec, cdp, c) => {
+    let last = 0;
+    const onFrame = fm => {
+      if (c.retired || c !== rec.cast || rec.cdp !== cdp) return; // a frame of a retired cast
+      if (rec.liveGen !== rec.epoch || !watching()) return; // from before the last block/unblock
+      const ts = fm.metadata?.timestamp; if (!(typeof ts === 'number' && ts * 1000 >= c.since)) return; // painted before this cast started (or unknown)
+      rec.lastAny = Date.now(); if (rec.lastAny - last < (rec.castOpts ? 33 : 100)) return; /* 10 fps; ~30 while a person controls the tab with a size */ last = rec.lastAny;
+      // Geometry for remote input: the frame shows the whole viewport (deviceWidth × deviceHeight CSS px) only
+      // without a top offset or pinch zoom; otherwise input on it is dropped.
+      const md = fm.metadata || {};
+      const view = !md.offsetTop && (md.pageScaleFactor ?? 1) === 1 && md.deviceWidth > 0 && md.deviceHeight > 0 ? { w: md.deviceWidth, h: md.deviceHeight } : null;
+      send(rec, fm.data, rec.epoch, view, c);
+    };
+    cdp.on('Page.screencastFrame', onFrame); c.off = () => { try { cdp.off('Page.screencastFrame', onFrame); } catch {} };
+  };
   async function cast(rec) {
     const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
     rec.casting = true; rec.castDead = null;
@@ -327,7 +344,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
         const vg = rec.vgen;
         // The cast is an immutable identity (token of the connection and epoch, the earliest paint it may show): its frames carry it, any frame of an older cast is dropped.
-        rec.cast = { token: live.castToken?.(rec.tabId) ?? null, since: since || Date.now() - CAST_SLACK, cdp };
+        retireCast(rec); rec.cast = { token: live.castToken?.(rec.tabId) ?? null, since: since || Date.now() - CAST_SLACK, cdp, retired: false }; castListener(rec, cdp, rec.cast);
         let started;
         try { started = await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST, () => rec.cdp === cdp && visible(rec) && rec.epoch === g && rec.vgen === vg && watching()); } catch (e) {
           if (dead(e), rec.castDead) return;
@@ -492,19 +509,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (rec.closed) { await (rec.adopt ? rec.adopt(cdp) : Promise.race([cdp.detach().catch(() => {}), sleep(2000)])); return; }
         rec.setupCdp = cdp; // visible to dispose() while the setup commands run (cast() and the fallback use only rec.cdp)
         if (detached) { dispose(rec); return; }
-        let last = 0;
-        cdp.on('Page.screencastFrame', fm => {
-          cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
-          if (rec.liveGen !== rec.epoch || !watching()) return; // from before the last block/unblock
-          const c = rec.cast; if (!c || c.cdp !== cdp) return; // no cast of this session
-          const ts = fm.metadata?.timestamp; if (!(typeof ts === 'number' && ts * 1000 >= c.since)) return; // painted before this cast started (or unknown)
-          rec.lastAny = Date.now(); if (rec.lastAny - last < (rec.castOpts ? 33 : 100)) return; /* 10 fps; ~30 while a person controls the tab with a size */ last = rec.lastAny;
-          // Geometry for remote input: the frame shows the whole viewport (deviceWidth × deviceHeight CSS px) only
-          // without a top offset or pinch zoom; otherwise input on it is dropped.
-          const md = fm.metadata || {};
-          const view = !md.offsetTop && (md.pageScaleFactor ?? 1) === 1 && md.deviceWidth > 0 && md.deviceHeight > 0 ? { w: md.deviceWidth, h: md.deviceHeight } : null;
-          send(rec, fm.data, rec.epoch, view, c);
-        });
+        cdp.on('Page.screencastFrame', fm => { cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {}); }); // acks only: frames are delivered by the listener of the current cast
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
           if (detached || rec.closed) { cdp.removeAllListeners?.(); if (!rec.closed) dispose(rec); return; } // dispose() detaches rec.setupCdp: no further command
@@ -543,7 +548,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   // Frames are dropped when captured under an older epoch, or while the tab or any of its frames is blocked or has a
   // blocked navigation in flight.
   function send(rec, b64, g, view, cast) {
-    if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch || !cast || cast !== rec.cast) return; // a retired cast is dropped
+    if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch || !cast || cast.retired || cast !== rec.cast) return; // a retired cast is dropped
     if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
     if (live.castToken) { // hub mode: this cast belongs to the connection and privacy epoch of its token
       const cur = live.castToken(rec.tabId);
@@ -574,24 +579,26 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     return { key, text: key, windowsVirtualKeyCode: key.charCodeAt(0) <= 127 ? c : 0 };
   };
   const BTN = { left: 1, right: 2, middle: 4, none: 0 };
-  const newIn = () => ({ cdp: null, held: new Map(), inflight: new Set(), creating: null, unavailable: false, gen: 0 });
+  const newIn = () => ({ cdp: null, held: new Map(), flights: new WeakMap(), creating: null, unavailable: false, gen: 0 });
+  // Commands not yet settled, per session: an old round never waits on (or clears) the operations of a replacement session.
+  const flight = (i, cdp) => { let f = i.flights.get(cdp); if (!f) i.flights.set(cdp, f = new Set()); return f; };
   const modifiers = i => { let m = 0; for (const h of i.held.values()) if (h.key in MOD) m |= MOD[h.key]; return m; };
   const buttons = i => { let m = 0; for (const h of i.held.values()) if (h.button) m |= BTN[h.button]; return m; };
   // Issues one command; it stays in inflight until it settles. Returns { p, entry } (p never rejects: { ok }).
   const issue = (i, cdp, method, params) => {
     const sent = cdp.send(method, params); const op = sent.then(() => true, () => false);
-    i.inflight.add(op); op.then(() => i.inflight.delete(op)); return op;
+    const f = flight(i, cdp); f.add(op); op.then(() => f.delete(op)); return op;
   };
-  async function session(rec) {
-    const i = rec.in ||= newIn();
-    if (i.unavailable || detached || rec.closed || rec.page.isClosed()) return null;
+  // `recovery`: the replacement session of a cleanup that must still send the ups while the tab is being disposed.
+  async function session(rec, { i = rec.in ||= newIn(), recovery = false } = {}) {
+    if (i.unavailable || (!recovery && (detached || rec.closed)) || rec.page.isClosed()) return null;
     if (i.cdp) return i.cdp;
     const g = i.gen; // a session that arrives after its generation was invalidated (a timeout, a release) is detached at once
     i.creating ||= (async () => {
       let cdp = null;
       try {
         cdp = await ctx.newCDPSession(rec.page);
-        if (detached || rec.closed || i.gen !== g) { await within(cdp.detach().catch(() => {})); return null; } // disposal ended meanwhile: detached at once
+        if ((!recovery && (detached || rec.closed)) || i.gen !== g || i.unavailable) { await within(cdp.detach().catch(() => {})); return null; } // its generation was invalidated (timeout, unavailable, disposal): detached at once, never installed
         i.cdp = cdp; return cdp;
       } catch { if (cdp) await within(cdp.detach().catch(() => {})); return null; }
     })().finally(() => { i.creating = null; });
@@ -607,14 +614,17 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       if (!h.button && !params.key) { i.held.delete(k); continue; }
       ups.push(issue(i, cdp, h.button ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent', params).then(ok => { if (ok && afterSettle && i.held.get(k) === h) i.held.delete(k); return ok; }));
     }
-    const fence = issue(i, cdp, 'Runtime.evaluate', { expression: '0', returnByValue: true });
-    const res = await Promise.all([...ups, fence]);
-    while (i.inflight.size) await Promise.all([...i.inflight]);
+    const fence = issue(i, cdp, 'Runtime.evaluate', { expression: '0', returnByValue: true }), all = [...ups, fence];
+    // A rejected up or fence ends the round at once ('failed'): recovery does not wait for the other operations or the deadline.
+    const res = await Promise.race([Promise.all(all), new Promise(r => { for (const p of all) p.then(ok => { if (!ok) r(false); }); })]);
+    if (res === false) return 'failed';
+    const f = flight(i, cdp); while (f.size) await Promise.all([...f]);
     return res.every(Boolean) ? i.held.size === 0 : 'failed'; // 'failed': an up or the fence was rejected, this session is not trusted
   }
   async function cleanup(rec) {
-    const i = rec.in; if (!i || !i.cdp) { if (i?.held.size) i.held.clear(); return true; }
-    if (i.cleaning) return i.cleaning; // one owner: a handler removal, a revoke and a dispose join the same cleanup
+    const i = rec.in;
+    if (i?.cleaning) return i.cleaning; // one barrier: a handler removal, a revoke and a dispose join the same promise (also while a recovery has no session)
+    if (!i || !i.cdp) { if (i?.held.size) i.held.clear(); return true; }
     return i.cleaning = (async () => {
       const cdp = i.cdp, pin = { cancelled: false }; // pinned to this session object, cancelled when it times out
       const clean = (async () => {
@@ -635,15 +645,16 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const deadline = Date.now() + INPUT_TIMEOUT, left = () => Math.max(1, deadline - Date.now()); // one deadline for detach, creation and fence
     const old = i.cdp; i.cdp = null; i.gen++;
     if (old) { old.removeAllListeners?.(); await within(old.detach().catch(() => {}), left()); }
-    const held = [...i.held.values()]; i.held.clear(); i.inflight.clear();
-    if (detached || rec.closed) return false;
-    const cdp = await within(session(rec), left());
+    const held = [...i.held.values()]; i.held.clear();
+    // Recovery runs even while the tab is being disposed: the ups must still reach a session before it is detached.
+    const cdp = await within(session(rec, { i, recovery: true }), left());
+    if (cdp === TIMEOUT) i.gen++; // a session that arrives after the deadline is detached, never installed
     let ok = false;
     if (cdp && cdp !== TIMEOUT) {
       for (const h of held) i.held.set(h.button ? 'b:' + h.button : 'k:' + h.key, { ...h, settled: true });
       ok = await within(round(rec, i, cdp), left()) === true;
     }
-    if (!ok) { i.unavailable = true; i.held.clear(); log(`${rec.tabId}: input reset failed; this tab is view-only`); emitNode(rec, 'input', { kind: 'unavailable' }); const c = i.cdp; i.cdp = null; if (c) within(c.detach().catch(() => {})); }
+    if (!ok) { i.unavailable = true; i.gen++; i.held.clear(); log(`${rec.tabId}: input reset failed; this tab is view-only`); emitNode(rec, 'input', { kind: 'unavailable' }); const c = i.cdp; i.cdp = null; if (c) within(c.detach().catch(() => {})); }
     return ok;
   }
   // The first session of a lease is created within the input timeout: otherwise the take fails 'unavailable' (never a permanent busy).
@@ -700,7 +711,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           p.then(() => { h.settled = true; }); await p; return;
         }
         const h = i.held.get(key); if (!h) return; // its down was dropped
-        if (!h.settled) { await Promise.all([...i.inflight]); if (!ok()) return; }
+        if (!h.settled) { await Promise.all([...flight(i, cdp)]); if (!ok()) return; }
         const afterSettle = h.settled;
         const ok2 = await mouse('mouseReleased', { button: ev.button, clickCount: ev.clicks, buttons: 0 });
         if (ok2 && afterSettle && i.held.get(key) === h) i.held.delete(key);
@@ -712,7 +723,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         const kp = keyParams(ev.key), key = 'k:' + ev.key;
         if (ev.action === 'up') {
           const h = i.held.get(key); if (!h) return;
-          if (!h.settled) { await Promise.all([...i.inflight]); if (!ok()) return; }
+          if (!h.settled) { await Promise.all([...flight(i, cdp)]); if (!ok()) return; }
           const afterSettle = h.settled;
           const ok2 = kp ? await go('Input.dispatchKeyEvent', { type: 'keyUp', ...kp, modifiers: modifiers(i) }) : true;
           if (ok2 && afterSettle && i.held.get(key) === h) i.held.delete(key);
@@ -745,8 +756,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     // Not through the chain (a command that never settles would hold it): stop and detach are best effort, each bounded.
     const inp = rec.in; rec.in = null;
     rec.gone = (async () => {
-      if (inp?.cdp) { // the lease is revoked by closeTab; the cleanup round of the input session ends first (bounded), then it is detached
-        rec.in = inp; await within(cleanup(rec)).catch(() => {}); rec.in = null;
+      if (inp?.cdp || inp?.cleaning) { // the lease is revoked by closeTab; the cleanup barrier (a running one is joined, not repeated) ends first (bounded), then the session is detached
+        rec.in = inp; await within(cleanup(rec), 2 * INPUT_TIMEOUT).catch(() => {}); rec.in = null;
         inp.cdp?.removeAllListeners?.(); await within(inp.cdp?.detach().catch(() => {}));
       }
       if (cdp) {

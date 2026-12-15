@@ -24,7 +24,7 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   const o = {};
   if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = isLegacyLive() ? parsePort(env.E2EBOT_PORT) : portGone();
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
-  if (isLegacyLive() && env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
+  if (env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
   if (rawEnv.E2EBOT_LABEL) o.label = rawEnv.E2EBOT_LABEL;
   if (env.E2EBOT_OPEN === '0' || env.CI) o.open = false;
@@ -34,10 +34,8 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
   else if (off(env.E2EBOT_INTERACTIVE)) o.interactive = false; // an explicit "no": the demo then stays view only
   if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
-  if (isLegacyLive()) {
-    if (rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
-    else if (env.CI) o.indexPort = 0; // CI: no background index
-  }
+  if (rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
+  else if (isLegacyLive() && env.CI) o.indexPort = 0; // CI: no background index
   return o;
 }
 

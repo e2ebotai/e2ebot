@@ -117,6 +117,7 @@ Run `git config core.hooksPath .githooks` once per clone to enable the pre-commi
 natively when installed, else from pinned Docker images.
 
 Rules:
+- `E2EBOT_HUB_TRACE=<file>` is for tests only: the hub appends one line per inbound `/run` and `/ctl` message (its type, never the content). `test/e2e.mjs` uses it.
 - Tests run headless (`launchChromium()`) and never open the person's browser: `open: false` in the library,
   `--no-open` or `E2EBOT_OPEN=0` for the CLI.
 - This package is independent of any user project: no project-specific hosts, users or credentials in code, tests,

@@ -165,14 +165,13 @@ export function createControl({ st, interactive, stats, conn, fact, reply, event
     take, release, input, revoke,
     /** `leave {viewer}`: ends every lease the viewer holds. */
     revokeViewer(cn, viewer) { for (const [tabId, c] of tabsCtl) if (c.conn === cn && c.owner === viewer) revoke(tabId, 'leave'); },
-    /** Connection loss or close: every lease dies; resolves when the cleanup rounds ended (at most `ms`). */
+    /** Connection loss or close: every lease dies; resolves when the cleanup rounds ended. The first sweep and the wait for a pending prepare share `ms`; the sweep after that prepare gets its own `ms`, so it is never cut off by the caller. */
     async revokeAll(why, ms = 2500) {
-      const bs = []; for (const [tabId, c] of tabsCtl) if (c.owner || c.barrier || st.hasHandler(tabId)) bs.push(revoke(tabId, why));
-      await bounded(Promise.all(bs), ms);
+      const end = Date.now() + ms, sweep = budget => { const bs = []; for (const [tabId, c] of tabsCtl) if (c.owner || c.barrier || st.hasHandler(tabId)) bs.push(revoke(tabId, why)); return bounded(Promise.all(bs), budget); };
+      await sweep(ms);
       if (pendingPrepares.size) { // a take that was preparing when the close began: sweep once it settled
-        await bounded(Promise.allSettled([...pendingPrepares]), ms);
-        const more = []; for (const [tabId, c] of tabsCtl) if (c.owner || c.barrier || st.hasHandler(tabId)) more.push(revoke(tabId, why));
-        await bounded(Promise.all(more), ms);
+        await bounded(Promise.allSettled([...pendingPrepares]), Math.max(0, end - Date.now()));
+        await sweep(ms);
       }
     },
     ownerOf: tabId => tabsCtl.get(tabId)?.owner ?? null,
