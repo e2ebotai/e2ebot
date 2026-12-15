@@ -7,6 +7,7 @@ an agent needs: part 1 for any project that uses the CLI, part 2 for working on 
 ## 1. Using the CLI from an agent
 
 ```bash
+npx e2ebot [--no-open] [--port <n>]                  # open the UI window (or print a single-use link with --no-open)
 npx e2ebot demo [options]                            # built-in demo, ~60 s, then exits
 npx e2ebot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
 npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
@@ -34,7 +35,8 @@ npx e2ebot watch [--port <n>] [--no-open]            # runs index page of 0.7 (h
   prints `e2ebot UI <why>; this run keeps only its JSONL log` on stderr when the UI is gone for good.
 - Set `E2EBOT_LABEL` (e.g. the task name) in each session so the person can tell the runs apart. The default label is
   the folder name plus the git branch.
-- The person watches all runs in the e2ebot UI. Start it only when asked.
+- The person watches all runs in the e2ebot UI. Start it only when asked. Bare `npx e2ebot` raises the UI window on the
+  person's screen: always pass `--no-open` (it prints a single-use link and exits 0) unless the person asked for the window.
 
 - Block pages that show secrets (login, MFA, payment): `--block https://login.example.com/,/login`. A rule is a URL
   prefix (an origin alone covers that whole origin), or `/path`: a case-insensitive path prefix on any host
@@ -79,8 +81,7 @@ npx e2ebot watch [--port <n>] [--no-open]            # runs index page of 0.7 (h
   `jq -c 'select(.type == "event" and (.ev.type == "error" or (.ev.type | tostring | startswith("node:http"))))'`)
   instead of reading it whole. Warnings about the log file (not writable, falling behind) go to stderr.
 
-**Exit codes**: `0` done; `1` the script or the runner failed (stack on stderr); `2` bad usage (message on stderr;
-no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHUP/SIGINT/SIGTERM.
+**Exit codes**: `0` done; `1` the script or the runner failed (stack on stderr); `2` bad usage (message on stderr); `129`/`130`/`143` stopped by SIGHUP/SIGINT/SIGTERM.
 
 **Do not**
 - run a `run` script you did not write or review;
@@ -93,7 +94,7 @@ no command at all prints the help on stdout); `129`/`130`/`143` stopped by SIGHU
 | Path | What |
 |---|---|
 | `bin/e2ebot.mjs` | CLI (argument parsing, `demo`/`open`/`run`/`watch`, internal `__hub-serve`, shutdown) |
-| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `live-server.mjs` (`createLive`; the 0.7 per-run server until phase C), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/local` and the banner of `/`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `live-server.mjs` (`createLive`; the 0.7 per-run server until phase C), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `runs.mjs` (run registry in `~/.e2ebot/runs/`, index server for `/local` and the banner of `/`), `dashboard.mjs`, `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
 | `src/ui/` | static dashboard (served by the package, deployed to https://e2ebot.ai): `index.html` (`/`, one run), `local.html` (`/local`, every run of this computer) (English by default, Portuguese when the browser's first preferred language is `pt*`) |
 | `site/` | Cloudflare Pages only: `_headers` (CSP), `404.html` |

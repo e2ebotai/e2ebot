@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { stateDir, trustedDir, readPrivateJson, writePrivateJson } from './state-files.mjs';
 import { acquireHubLock, HubBusyError } from './hub-lock.mjs';
 import { idleClock } from './single-instance.mjs';
+import { createAppWindow } from './app-window.mjs';
 import { APP, HUB_PROTO, readHubInfo } from './hub-auth.mjs';
 import { createSockets, MAX_CONNECTIONS } from './hub-ws.mjs';
 import { RELAY_OPTS, checkRelayLimits } from './hub-relay.mjs';
@@ -88,8 +89,8 @@ function rawCheck(req, port) {
 
 const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
 
-/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_genKey`, `_afterLock`, `_afterSockets`, `_inCleanup` and `_test` are test hooks. */
-export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _genKey, _afterLock, _afterSockets, _inCleanup, _test, ...rest } = {}) {
+/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_genKey`, `_afterLock`, `_afterSockets`, `_inCleanup`, `_test` and `_window` (`{ headless, openUrl, launch }` of the app window) are test hooks. */
+export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _genKey, _afterLock, _afterSockets, _inCleanup, _test, _window, ...rest } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));
   const relay = Object.fromEntries(Object.keys(RELAY_OPTS).filter(k => rest[k] !== undefined).map(k => [k, posInt(k, rest[k])]));
@@ -102,7 +103,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
   const info = path.join(real, 'ui.json');
   // Held until close(): only the holder writes or removes ui.json, so one found now is stale and is overwritten.
   const lock = await acquireHubLock(real);
-  let server, bound, close, sockets, idle;
+  let server, bound, close, sockets, idle, window;
   const conns = new Set(); // every accepted TCP socket, upgraded or rejected ones included
   try {
     _afterLock?.();
@@ -110,7 +111,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
     sockets = createSockets({
       key, generation, port: () => bound, test: _test, idle: (idle = idleClock(idleMs)), ...timing, relay, stats,
       rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound), _test),
-      onStop: () => appendStopped(real, generation, _writeMarker ?? writePrivateJson), stop: () => close('stop'), fatal: () => close('close'),
+      onStop: () => appendStopped(real, generation, _writeMarker ?? writePrivateJson), stop: () => close('stop'), fatal: () => close('close'), show: focus => window.show(focus),
     });
     _afterSockets?.();
     const reply = (res, code, type, body, extra) => res.writeHead(code, { ...securityHeaders(bound), ...extra, ...(type && { 'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : '') }) }).end(body);
@@ -147,6 +148,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
     const listen = p => new Promise((res, rej) => { const onErr = e => rej(e); server.once('error', onErr); server.listen(p, '127.0.0.1', () => { server.off('error', onErr); res(); }); });
     try { await listen(port); } catch (e) { if (e.code !== 'EADDRINUSE') throw e; await listen(0); }
     bound = server.address().port;
+    window = createAppWindow({ dir: real, origin: 'http://127.0.0.1:' + bound, mintTicket: sockets.mintTicket, ..._window });
     writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: key.toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
   } catch (e) {
     // The lock is released even when another cleanup step throws.
@@ -160,6 +162,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
   // Order: refuse upgrades and say goodbye, terminate what is left after the grace, close HTTP, then ui.json, then the lock.
   close = (reason = 'close') => closing ??= (async () => {
     clearInterval(timer);
+    await Promise.race([window.close(), new Promise(r => setTimeout(r, 5000).unref())]);
     await sockets.shutdown(reason);
     for (const c of conns) c.destroy(); // survivors after the grace (a rejected upgrade whose peer does not read, ...)
     await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections(); });
@@ -169,5 +172,5 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
   })();
   timer = setInterval(() => { if (idle.expired(sockets.isActive())) close(); }, checkMs);
   timer.unref();
-  return { port: bound, generation, close, closed, stats };
+  return { port: bound, generation, close, closed, stats, window };
 }

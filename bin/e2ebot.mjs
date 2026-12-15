@@ -2,16 +2,23 @@
 // e2ebot CLI: watch headless Chromium tabs live at https://e2ebot.ai.
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { liveView, launchChromium, launchPersistentChromium, mergeOptions, isLegacyLive, envOptions, splitList, parsePort, parseOrigins, openUrl, DEFAULT_ORIGIN } from '../src/index.mjs';
 import { focusChromeTab } from '../src/dashboard.mjs';
-import { startHub, HubBusyError, HubRefusedError } from '../src/hub.mjs';
+import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
+import { connectHub } from '../src/hub-auth.mjs';
+import { spawnDetached } from '../src/single-instance.mjs';
+import { stateDir, trustedDir } from '../src/state-files.mjs';
+import { withLegacyEnv } from '../src/legacy-env.mjs';
+import { installChromium } from '../src/app-window.mjs';
 import { createRunsIndex, ensureRunsIndex, indexStatus, RUNS_PORT } from '../src/runs.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
 
 Usage:
+  npx e2ebot [--no-open] [--port <n>]       Open the e2ebot UI window (starts the hub when none runs), or bring the open one
+                                            to the front. With --no-open (E2EBOT_OPEN=0, CI) print a single-use link instead.
   npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
   npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
   npx e2ebot run [options] <script.mjs> [script args...]
@@ -90,8 +97,7 @@ const o = parse(process.argv.slice(2));
 if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
-if (!cmd) { console.log(HELP); process.exit(2); }
-if (!['demo', 'open', 'run', 'watch', '__runs-serve', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (cmd && !['demo', 'open', 'run', 'watch', '__runs-serve', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'watch' && pos.length) fail('watch takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
@@ -125,6 +131,34 @@ if (cmd === '__hub-serve') {
   const stop = () => index.close().finally(() => process.exit(0));
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
+} else if (!cmd) {
+  // ---- bare command: the UI window of the hub --------------------------------------------------------------------------
+  if (o.block.length || ['ui', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined)) fail('with no command only --no-open and --port are accepted');
+  let link; try { link = mergeOptions({ open: o.open }).open === false; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+  const dir = trustedDir(stateDir(), { create: true });
+  const open = () => connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
+  const ask = async (m, ms) => { // one short /ctl socket per question (it lives 10 s)
+    const k = await open();
+    try { return await new Promise(res => { const t = setTimeout(res, ms); k.ws.once('message', d => { clearTimeout(t); res(JSON.parse(d.toString())); }); k.ws.send(JSON.stringify(m)); }); } finally { k.ws.close(); }
+  };
+  try {
+    try { (await open()).ws.close(); } catch {
+      spawnDetached(fileURLToPath(import.meta.url), ['__hub-serve', '--state-dir', dir, ...(o.port !== undefined ? ['--port', String(o.port)] : [])], process.env);
+      let up = false;
+      for (const t = Date.now(); !up && Date.now() - t < 5000; ) { await wait(200); up = await open().then(k => { k.ws.close(); return true; }, () => false); }
+      if (!up) { console.error('e2ebot: the hub did not start'); process.exit(1); }
+    }
+    const info = readHubInfo(dir);
+    if (link) console.log(`[e2ebot] UI link (single use, 60 s): http://127.0.0.1:${info.port}/#t=${(await ask({ t: 'ticket' }, 9000)).v}`);
+    else {
+      if (!withLegacyEnv().E2EBOT_CHROME_EXE && !fs.existsSync((await import('playwright-core')).chromium.executablePath())) await installChromium().catch(e => console.log('[e2ebot] ' + e.message.split('\n')[0]));
+      const r = await ask({ t: 'show', focus: true }, 9000);
+      if (!r) console.log('[e2ebot] the UI window is still starting');
+      else if (r.state === 'open') console.log(`[e2ebot] UI window open (hub http://127.0.0.1:${info.port}, pid ${info.pid})`);
+      else console.log(`[e2ebot] could not open the UI window: ${r.why}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
+    }
+  } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
+  process.exit(0);
 } else if (cmd === 'watch') {
   let envIndex; try { envIndex = envOptions(process.env, { skipPort: true }).indexPort; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
   const port = o.port ?? (envIndex || RUNS_PORT);

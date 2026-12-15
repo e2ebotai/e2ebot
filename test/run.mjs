@@ -1499,7 +1499,7 @@ test('CLI: help, version, errors', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   let r = await cli(['--help']); assert.equal(r.status, 0); assert.match(r.stdout, /Usage:/);
   r = await cli(['-v']); assert.equal(r.status, 0); assert.equal(r.stdout.trim(), pkg.version);
-  r = await cli([]); assert.equal(r.status, 2);
+  r = await cli(['--values']); assert.equal(r.status, 2); assert.match(r.stderr, /only --no-open and --port/); // bare command: any other option
   for (const [args, re] of [[['nope'], /unknown command/], [['demo', '--bogus'], /unknown option/], [['demo', 'x'], /no arguments/],
     [['open'], /at least one URL/], [['open', 'not a url'], /not a URL/], [['run'], /needs a script/], [['run', 'missing.mjs'], /not readable/],
     [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /invalid port/], [['demo', '--port'], /needs a value/], [['demo', '--port='], /needs a value/],
@@ -2838,9 +2838,8 @@ test('hub ui: two redemptions of one ticket at once make one session; the ninth 
 }, { idleMs: 60000 }));
 
 // ---- ctl commands, shutdown, heartbeat, idle ----
-test('hub ctl: show is unsupported, other commands close 4400, a ctl socket lives at most ctlMs', () => hubWith(async (hub, dir) => {
-  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); const got = []; k.ws.on('message', d => got.push(JSON.parse(d.toString())));
-  k.ws.send('{"t":"show","focus":true}'); await until(() => got.length, 2000, 'show reply'); assert.deepEqual(got[0], { t: 'show', state: 'unsupported' });
+test('hub ctl: other commands close 4400, a ctl socket lives at most ctlMs', () => hubWith(async (hub, dir) => {
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
   for (const m of ['{"t":"ticket","x":1}', '{"t":"show"}', '{"t":"stop"}', '{"t":"stop","reason":"x"}', '{"t":"nope"}', 'not json']) {
     const c = await connectHub({ dir, role: 'ctl', path: '/ctl' }); const closed = new Promise(r => c.ws.on('close', r)); c.ws.send(m); assert.equal(await closed, 4400, m);
   }
@@ -4919,4 +4918,74 @@ hubTest('B4 T23: a paste is split in chunks of at most 2,048 units without cutti
   assert.equal(texts().map(m => m.i.text).join(''), t); for (const m of texts()) { assert.ok(m.i.text.length <= 2048); assert.ok(!/[\ud800-\udbff]$/.test(m.i.text) && !/^[\udc00-\udfff]/.test(m.i.text)); assert.ok(JSON.stringify(m).length <= 16384); }
   const n = texts().length; const big = await paste(2048 * 40); await until(() => texts().length >= n + 32, 4000, '32 chunks'); await sleep(300); assert.equal(texts().length, n + 32); assert.equal(texts().slice(n).map(m => m.i.text).join(''), big.slice(0, 2048 * 32 - (texts().slice(n).join('').length ? 0 : 0)).slice(0, texts().slice(n).map(m => m.i.text).join('').length));
   await p.waitForFunction(() => document.querySelector('.logs').textContent.includes('Paste too large'));
+});
+
+// ---- app window (B5): the hub's window in headless Chromium; openUrl is always a stub ---------------------------------
+const winTest = (name, fn, { launchFn, headless = true } = {}) => test('app window ' + name, async () => {
+  const dir = hubDir(), opened = [], calls = [];
+  // No executablePath: Playwright's headless shell runs, so a machine without the full Chromium build still tests the window.
+  const launch = launchFn ?? ((profile, { executablePath, ...opts }) => launchPersistentChromium(profile, { ...opts, args: [...opts.args, '--use-mock-keychain'] }));
+  const hub = await startHub({ dir, port: 0, _window: { headless, openUrl: u => opened.push(u), launch: (p, o) => { calls.push(o.channel); return launch(p, o); } } });
+  try { await fn({ hub, dir, opened, calls, origin: 'http://127.0.0.1:' + hub.port }); }
+  finally { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+const showOf = async (hub, dir, focus = true) => {
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
+  const m = new Promise(r => k.ws.once('message', d => r(JSON.parse(d.toString()))));
+  k.ws.send(JSON.stringify({ t: 'show', focus })); const r = await m; k.ws.close(); return r;
+};
+
+winTest('W1: show opens the page with the ticket; the page keeps a session', async ({ hub, dir, origin }) => {
+  assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
+  const p = hub.window.page; await until(async () => p.url() === origin + '/', 5000, 'url');
+  await until(async () => (await p.evaluate(() => sessionStorage.getItem('e2ebot.session')))?.length === 43, 5000, 'session');
+});
+
+winTest('W2: a closed window is launched again by the next show', async ({ hub, dir, calls }) => {
+  await showOf(hub, dir); const first = hub.window.page; await first.close();
+  await until(() => hub.window.page === null, 5000, 'page null');
+  assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
+  assert.ok(hub.window.page && hub.window.page !== first); assert.equal(calls.length, 2);
+});
+
+winTest('W3: concurrent shows make one launch and one page', async ({ hub, dir, calls }) => {
+  const r = await Promise.all([showOf(hub, dir), showOf(hub, dir)]); r.push(await showOf(hub, dir, false));
+  for (const x of r) assert.deepEqual(x, { t: 'show', state: 'open' });
+  assert.equal(calls.length, 1); assert.equal(hub.window.page.context().pages().length, 1);
+});
+
+winTest('W4: a popup to an external URL goes to openUrl and its page closes', async ({ hub, dir, opened }) => {
+  await showOf(hub, dir); const p = hub.window.page;
+  await p.evaluate(() => { window.open('https://example.invalid/p'); });
+  await until(() => opened.includes('https://example.invalid/p'), 5000, 'opened'); await until(() => p.context().pages().length === 1, 5000, 'one page');
+});
+
+winTest('W5: an external navigation and an external fetch are aborted', async ({ hub, dir, opened, origin }) => {
+  await showOf(hub, dir); const p = hub.window.page; await until(async () => p.url() === origin + '/', 5000, 'url');
+  await p.evaluate(() => { location.href = 'https://example.invalid/n'; });
+  await until(() => opened.includes('https://example.invalid/n'), 5000, 'opened'); await sleep(500);
+  assert.ok(p.url().startsWith(origin)); const n = opened.length;
+  assert.equal(await p.evaluate(() => fetch('https://example.invalid/f').then(() => 'ok', () => 'rejected')), 'rejected');
+  assert.equal(opened.length, n);
+});
+
+winTest('W6: every launch attempt fails: failed reply with a link that redeems', async ({ hub, dir, calls, origin }) => {
+  const r = await showOf(hub, dir);
+  assert.deepEqual(calls, [undefined, 'chrome', 'msedge']);
+  assert.deepEqual({ t: r.t, state: r.state, why: r.why }, { t: 'show', state: 'failed', why: 'no browser' });
+  assert.match(r.url, new RegExp('^' + origin + '/#t=[A-Za-z0-9_-]{22}$'));
+  const u = await wsUi(hub, { t: 'ticket', v: r.url.split('#t=')[1] }); assert.equal((await u.next()).t, 'session');
+}, { launchFn: async () => { throw new Error('no browser'); } });
+
+test('app window W7: bare CLI with --no-open prints a link that redeems, then stop', async () => {
+  const dir = hubDir(), env = { ...process.env, E2EBOT_STATE_DIR: dir, E2EBOT_HUB_PORT: '0', E2EBOT_OPEN: '0' };
+  const out = await new Promise((res, rej) => { const c = spawn(process.execPath, [BIN, '--no-open'], { env }); let b = ''; c.stdout.on('data', d => { b += d; }); c.on('exit', code => res({ code, b })); setTimeout(() => { c.kill(); rej(new Error('bare CLI took over 10 s')); }, 10000).unref(); });
+  try {
+    assert.equal(out.code, 0, out.b); const m = /UI link \(single use, 60 s\): http:\/\/127\.0\.0\.1:(\d+)\/#t=([A-Za-z0-9_-]{22})/.exec(out.b); assert.ok(m, out.b);
+    const u = await wsUi({ port: Number(m[1]) }, { t: 'ticket', v: m[2] }); assert.equal((await u.next()).t, 'session');
+  } finally {
+    const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }).catch(() => null);
+    if (k) { const bye = new Promise(r => k.ws.once('message', r)); k.ws.send('{"t":"stop","reason":"cli"}'); await bye; await until(() => !fs.existsSync(path.join(dir, 'ui.json')), 5000, 'hub gone'); }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,12 +1,11 @@
 // Library entry: liveView() for any Playwright BrowserContext, plus the building blocks.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
 import { createLive, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN } from './live-server.mjs';
 import { attachLive, blockMatcher, cleanUrl } from './attach.mjs';
 import { showDashboard, openUrl } from './dashboard.mjs';
 import { withLegacyEnv } from './legacy-env.mjs';
+import { installChromium } from './app-window.mjs';
 import { ensureRunsIndex, RUNS_PORT } from './runs.mjs';
 
 export { createLive, attachLive, showDashboard, openUrl, blockMatcher, cleanUrl, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN };
@@ -128,19 +127,6 @@ export async function liveView(context, opts = {}) {
       return { live, attachment, attach, close };
     } finally { if (fire) s.removeEventListener('abort', fire); }
   } catch (e) { await close(); throw e; }
-}
-
-// The Chromium build matching the installed playwright-core: installed once (~150 MB) when missing.
-async function installChromium() {
-  const req = createRequire(import.meta.url);
-  const pkgDir = path.dirname(req.resolve('playwright-core/package.json'));
-  const cli = path.join(pkgDir, 'cli.js');
-  console.log('[e2ebot] Chromium not found: installing it once (playwright install chromium)…');
-  const child = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
-  const kill = () => { try { child.kill(); } catch {} }; // do not leave the download running if we exit first
-  process.once('exit', kill);
-  const code = await new Promise((res, rej) => child.on('error', rej).on('exit', res)).finally(() => process.off('exit', kill));
-  if (code !== 0) throw new Error(`playwright install chromium failed (exit ${code}). On Linux you may also need: npx playwright-core install-deps chromium`);
 }
 
 /**

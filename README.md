@@ -33,11 +33,18 @@ Video frames need Chromium (CDP screencast). Firefox and WebKit contexts stream 
 ## CLI
 
 ```text
+npx e2ebot [--no-open] [--port <n>]       Open the e2ebot UI window, or bring the open one to the front.
 npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
 npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
 npx e2ebot run [options] <script.mjs> [script args...]
 npx e2ebot watch [--port <n>] [--no-open] Runs index page of 0.7 (https://e2ebot.ai/local).
 ```
+
+`npx e2ebot` with no command starts the hub when none runs, then opens the UI window (a Chromium app window with no tabs
+and no address bar, from Playwright's Chromium, installed once when missing; Chrome, then Edge, when that fails) or brings
+the open one to the front, and returns at once. Only this command raises the window; a run never does. With `--no-open`
+(`E2EBOT_OPEN=0`, or `CI`) it prints a single-use link (60 s) instead. If the window cannot open, it prints that link too.
+`--port` applies only to a hub it starts.
 
 A `run` script default-exports an async function. It runs as ordinary Node code with your user's privileges: only run
 scripts you trust.

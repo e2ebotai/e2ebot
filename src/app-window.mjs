@@ -1,0 +1,87 @@
+// The hub's App Mode window: one Chromium app window (no tabs, no address bar) that shows the UI served by this hub.
+// The hub owns it: it launches it, holds the context and closes it. Nothing outside the hub origin loads in it.
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { launchPersistentChromium } from './index.mjs';
+import { openUrl as defaultOpenUrl } from './dashboard.mjs';
+import { withLegacyEnv } from './legacy-env.mjs';
+
+// The Chromium build matching the installed playwright-core: installed once (~150 MB) when missing.
+export async function installChromium() {
+  const req = createRequire(import.meta.url);
+  const pkgDir = path.dirname(req.resolve('playwright-core/package.json'));
+  const cli = path.join(pkgDir, 'cli.js');
+  console.log('[e2ebot] Chromium not found: installing it once (playwright install chromium)…');
+  const child = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: 'inherit' });
+  const kill = () => { try { child.kill(); } catch {} }; // do not leave the download running if we exit first
+  process.once('exit', kill);
+  const code = await new Promise((res, rej) => child.on('error', rej).on('exit', res)).finally(() => process.off('exit', kill));
+  if (code !== 0) throw new Error(`playwright install chromium failed (exit ${code}). On Linux you may also need: npx playwright-core install-deps chromium`);
+}
+
+const CHANNELS = [undefined, 'chrome', 'msedge'];
+const TERMINAL = 'hub-auth'; // the dashboard's state when its view expired
+
+/** `show(focus)` opens the window (or reuses it) and resolves `{ state: 'open' }` or `{ state: 'failed', why, url }`. */
+export function createAppWindow({ dir, origin, mintTicket, openUrl = defaultOpenUrl, headless = false, launch = launchPersistentChromium }) {
+  let cur = null, live = null, closing = Promise.resolve(); // cur: the launch promise; live: { ctx, page, drop } of the open window
+  const link = () => origin + '/#t=' + mintTicket();
+
+  async function attempt(channel) {
+    const { chromium } = await import('playwright-core');
+    const exe = withLegacyEnv().E2EBOT_CHROME_EXE || chromium.executablePath();
+    const ctx = await launch(path.join(dir, channel ? 'ui-profile-' + channel : 'ui-profile'), {
+      headless, viewport: null, chromiumSandbox: true, acceptDownloads: false, serviceWorkers: 'block', ignoreDefaultArgs: ['--enable-automation'],
+      handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, args: ['--app=data:text/html,', '--window-size=1280,900'],
+      ...(channel ? { channel } : { executablePath: exe }),
+    });
+    try {
+      const page = ctx.pages()[0] ?? await ctx.newPage();
+      const me = { ctx, page, drop: () => { if (live !== me) return closing; live = null; cur = null; return closing = ctx.close().catch(() => {}); } };
+      await ctx.route('**/*', route => {
+        const req = route.request(), url = req.url();
+        if (url.startsWith(origin + '/')) return route.continue();
+        const nav = req.isNavigationRequest() && (() => { try { return !req.frame().parentFrame(); } catch { return true; } })(); // a popup's request has no frame yet
+        if (!nav) return route.abort();
+        if (/^https?:/.test(url)) openUrl(url);
+        return route.fulfill({ status: 204 }); // no navigation happens: the page keeps its document
+      });
+      ctx.on('page', async p => { // a popup is closed after its first request went through the route above
+        if (p === page) return;
+        await p.waitForLoadState('domcontentloaded').catch(() => {});
+        p.close().catch(() => {}); page.bringToFront().catch(() => {});
+      });
+      for (const p of ctx.pages()) if (p !== page) p.close().catch(() => {});
+      page.on('close', me.drop); ctx.on('close', me.drop);
+      live = me;
+      await page.goto(origin + '/#t=' + mintTicket());
+      return me;
+    } catch (e) { await ctx.close().catch(() => {}); throw e; }
+  }
+
+  async function start() {
+    await closing;
+    let last;
+    for (const channel of CHANNELS) { try { return await attempt(channel); } catch (e) { last = e; } }
+    throw last;
+  }
+
+  return {
+    get page() { return live?.page ?? null; },
+    async show(focus) {
+      try {
+        const fresh = !cur;
+        cur ??= start().catch(e => { cur = null; throw e; });
+        const w = await cur;
+        if (!fresh) { // reuse: a view that ended gets a new ticket; any other window only comes to the front
+          const dead = await w.page.evaluate(t => globalThis.document.body?.dataset.state === t, TERMINAL).catch(() => true);
+          if (dead) await w.page.goto(link());
+          else if (focus) await w.page.bringToFront();
+        }
+        return { state: 'open' };
+      } catch (e) { return { state: 'failed', why: String(e?.message ?? e).split('\n')[0].slice(0, 200), url: link() }; }
+    },
+    async close() { try { await cur; } catch {} await live?.drop(); await closing; },
+  };
+}

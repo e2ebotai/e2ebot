@@ -23,7 +23,7 @@ const kindOf = d => { const t = parse(d)?.t; return typeof t === 'string' && KIN
 const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
 
 /** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), `test` (hooks) and timing options. */
-export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, fatal = stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {}, test }) {
+export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, fatal = stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {}, test, show }) {
   const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
   const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
   const retiring = new Set(), tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
@@ -119,16 +119,21 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     relay.uiReady(c);
   }
 
-  function ctlCommand(c, data) {
+  function mintTicket() {
+    const v = rand(16), now = performance.now();
+    tickets.set(dg(v), now + ticketMs);
+    while (tickets.size > MAX_TICKETS) tickets.delete(tickets.keys().next().value);
+    hold = Math.max(hold, now + ticketMs); idle.touch(); // a ticket in flight keeps the hub alive until it expires
+    return v;
+  }
+
+  async function ctlCommand(c, data) {
     const m = parse(data);
-    if (exact(m, 't') && m.t === 'ticket') {
-      const v = rand(16), now = performance.now();
-      tickets.set(dg(v), now + ticketMs);
-      while (tickets.size > MAX_TICKETS) tickets.delete(tickets.keys().next().value);
-      hold = Math.max(hold, now + ticketMs); idle.touch(); // a ticket in flight keeps the hub alive until it expires
-      return send(c, { t: 'ticket', v, ttl: Math.round(ticketMs / 1000) });
+    if (exact(m, 't') && m.t === 'ticket') { const v = mintTicket(); return send(c, { t: 'ticket', v, ttl: Math.round(ticketMs / 1000) }); }
+    if (exact(m, 't', 'focus') && m.t === 'show' && typeof m.focus === 'boolean') {
+      const r = await show(m.focus);
+      return c.ws.readyState === 1 ? send(c, { t: 'show', ...r }) : undefined;
     }
-    if (exact(m, 't', 'focus') && m.t === 'show' && typeof m.focus === 'boolean') return send(c, { t: 'show', state: 'unsupported' });
     if (exact(m, 't', 'reason') && m.t === 'stop' && m.reason === 'cli') {
       try { onStop(); } catch (e) { console.error('[e2ebot] hub: could not write the stop marker: ' + e.message); return send(c, { t: 'error', why: 'marker' }); } // the hub keeps running
       send(c, { t: 'bye' });
@@ -209,5 +214,5 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     for (const c of all) c.ws.terminate();
   }
 
-  return { upgrade, shutdown, isActive: () => authed.run > 0 || authed.ui > 0 || performance.now() < hold };
+  return { upgrade, shutdown, mintTicket, isActive: () => authed.run > 0 || authed.ui > 0 || performance.now() < hold };
 }
