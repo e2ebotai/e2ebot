@@ -10,18 +10,17 @@ WRANGLER=wrangler@4.172.0
 cd "$(dirname "$0")/.."
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-cp src/ui/index.html src/ui/local.html src/ui/dashboard.js src/ui/dashboard.css site/404.html site/_headers "$out/"
-for page in index.html local.html; do
-  for f in dashboard.js dashboard.css; do
-    v=$(shasum "src/ui/$f" | cut -c1-8)
-    sed -i.bak "s#\"$f\"#\"$f?v=$v\"#" "$out/$page"
-  done
-  rm -f "$out/$page.bak"
-  if ! { grep -q 'dashboard.js?v=' "$out/$page" && grep -q 'dashboard.css?v=' "$out/$page"; }; then
-    echo "cache-bust failed: $page" >&2
-    exit 1
-  fi
+cp src/ui/index.html src/ui/dashboard.js src/ui/dashboard.css site/404.html site/_headers "$out/"
+page=index.html
+for f in dashboard.js dashboard.css; do
+  v=$(shasum "src/ui/$f" | cut -c1-8)
+  sed -i.bak "s#\"$f\"#\"$f?v=$v\"#" "$out/$page"
 done
+rm -f "$out/$page.bak"
+if ! { grep -q 'dashboard.js?v=' "$out/$page" && grep -q 'dashboard.css?v=' "$out/$page"; }; then
+  echo "cache-bust failed: $page" >&2
+  exit 1
+fi
 if [ -n "${DRY_RUN:-}" ]; then
   echo "staged: $out"
   (cd "$out" && find . -type f | sort | xargs shasum)
