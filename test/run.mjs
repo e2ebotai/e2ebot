@@ -4777,6 +4777,12 @@ const tclick = p => p.locator(tile).first().click();
   h.raw({ t: 'closed', run: r.conn, n: 101, tabId: 't1' }); await p.waitForFunction(() => document.querySelector('.tile.closed') || !document.querySelector('.tile')); await sweep();
 }, { _test: h }); }
 
+hubTest('B4 T9b: a blocked tab that closes keeps its blocked label', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [tabRec('t1', 0, { url: 'https://app.test/SECRET-URL', title: 'SECRET-TITLE' })], frames: sid => [jframe(2, 0, 1, 1, sid, 't1', jp.red)] });
+  const p = await (await page()).open(); await p.waitForSelector('.tile'); r.block('t1', 1, 'https://app.test/login'); await p.waitForSelector('.tile.blocked');
+  r.delta({ t: 'closed', tabId: 't1' }); await p.waitForSelector('.tile.closed'); assert.equal(await p.locator('.tile.closed .ttl').textContent(), 'https://app.test/login');
+});
+
 { const h = uiHook(); hubTest('B4 T10: a frame or event of another epoch never decodes or prints', async ({ hub, dir, page, jp }) => {
   const r = await hubRun(hub, dir, { tabs: [tabRec('t1', 4)] }); const p = await (await page()).open(); await p.waitForSelector('.tile'); const cib = () => p.evaluate(() => window.__rec.cib);
   const fr = (ep, tag) => { h.raw(uiFrame(r.conn, ep, 1, 't1', jp.red)); h.raw({ t: 'event', run: r.conn, n: ++T10n, tabId: 't1', ep, ev: { type: tag } }); }; let T10n = 0;
@@ -4809,6 +4815,14 @@ hubTest('B4 T13: while a decode is held only the latest frame waits', async ({ h
   for (let i = 2; i <= 9; i++) r.live('t1', 0, i, jp.red); r.live('t1', 0, 10, jp.blue); await sleep(400);
   await p.evaluate(() => { window.__rec.hold = false; window.__rec.release(); }); await p.waitForFunction(() => window.__rec.cib === 2); await sleep(300);
   assert.equal(await p.evaluate(() => window.__rec.cib), 2); assert.ok(isBlue(await p.pixel(tile)));
+});
+hubTest('B4 T13b: a run removed while a decode is held drops its queued frame', async ({ hub, dir, page, jp }) => {
+  const r = await hubRun(hub, dir, { tabs: [T1] }); const p = await (await page()).open(); await p.waitForSelector('.tile');
+  await p.evaluate(() => { window.__rec.hold = true; }); r.live('t1', 0, 1, jp.red); await p.waitForFunction(() => window.__rec.held.length === 1);
+  r.live('t1', 0, 2, jp.blue); await sleep(400);
+  r.send({ t: 'bye', reason: 'end' }); await p.waitState('hub-none');
+  await p.evaluate(() => { window.__rec.hold = false; window.__rec.release(); }); await sleep(300);
+  assert.equal(await p.evaluate(() => window.__rec.cib), 1);
 });
 
 // Takes the tile: click the button, answer the take with a lease.
@@ -4843,7 +4857,7 @@ hubTest('B4 T16: a takeOk that comes after the give back is released with its ow
 
 hubTest('B4 T17: the second take waits for the release of the first, whose takeOk came late', async ({ hub, dir, page }) => {
   const a = await hubRun(hub, dir, { tabs: [T1], label: 'AA' }), b = await hubRun(hub, dir, { tabs: [tabRec('t2')], label: 'BB' }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
-  await take(p, 'AA'); await until(() => a.of('take').length === 1, 3000, 'take A'); await take(p, 'BB'); await sleep(200); assert.equal(b.of('take').length, 0, 'B waits');
+  await take(p, 'AA'); await until(() => a.of('take').length === 1, 3000, 'take A'); await p.locator('section.run', { hasText: 'BB' }).locator('button.take').click({ timeout: 1000 }); await sleep(200); assert.equal(b.of('take').length, 0, 'B waits');
   a.reply(a.of('take')[0], { lease: 1 }); await until(() => a.of('release').length === 1, 3000, 'release A'); assert.equal(a.of('release')[0].lease, 1); await sleep(300); assert.equal(b.of('take').length, 0, 'B waits for the release');
   a.reply(a.of('release')[0]); await until(() => b.of('take').length === 1, 3000, 'take B'); assert.deepEqual((await p.out()).filter(x => x.t === 'take' || x.t === 'release').map(x => x.t), ['take', 'release', 'take']);
 });

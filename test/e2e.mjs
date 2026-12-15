@@ -226,7 +226,7 @@ async function scenarioOpen() {
   if (!check('b open: live port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await openDash(port, 'open', h);
   check('b open: dashboard connected', d.connected);
-  const ok = await waitFor(async () => { const s = await snap(d.page); const hm = byUrl(s, '/home'); return s.length === 2 && hm.length && painted(hm[0]) && hm[0].log.some(l => /clicked-b/.test(l)) && s; }, 25000);
+  const ok = await waitFor(async () => { const s = await snap(d.page); const hm = byUrl(s, '/home'); return s.length === 2 && hm.length && painted(hm[0]) && hm[0].log.some(l => /clicked-b/.test(l)) && s.some(c => c.cls.includes('blocked')) && s; }, 25000);
   const s = ok || await snap(d.page);
   const home = byUrl(s, '/home')[0], login = s.find(c => c.cls.includes('blocked'));
   check('b open: 2 tabs', s.length === 2, s.map(c => c.head).join(' | '));

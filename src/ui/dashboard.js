@@ -162,7 +162,7 @@ function headWin(w) {
 const head = c => {
   const w = c.w, host = hostOf(c.url), blocked = c.status === 'blocked';
   c.fav.textContent = host ? host[0].toUpperCase() : '·';
-  c.ttl.textContent = blocked ? (HUB ? c.url || T.blocked : (host || c.tabId) + ' · ' + T.blocked) : c.title || host || c.tabId; c.tile.title = c.ttl.textContent;
+  c.ttl.textContent = blocked ? (HUB ? c.url || T.blocked : (host || c.tabId) + ' · ' + T.blocked) : c.status === 'closed' && c.lbl ? c.lbl : c.title || host || c.tabId; c.tile.title = c.ttl.textContent;
   c.tile.classList.toggle('blocked', blocked); c.tile.classList.toggle('closed', c.status === 'closed');
   c.tile.setAttribute('aria-disabled', c.status === 'closed'); c.tile.tabIndex = c.status === 'closed' ? -1 : 0;
   if (blocked) { c.next = null; c.gen++; c.cv.classList.add('noframe'); c.cv.width = 0; }
@@ -201,7 +201,7 @@ function successor(w, c) {
 }
 function closeCard(conn, tabId) {
   const c = conn.cards.get(tabId); if (!c || c.status === 'closed') return;
-  const w = c.w; c.status = 'closed'; c.next = null; c.gen++; head(c);
+  const w = c.w; if (HUB && c.status === 'blocked') c.lbl = c.url; c.status = 'closed'; c.next = null; c.gen++; head(c);
   if (w.active === c) { const n = successor(w, c); if (n) activate(w, n); }
   setTimeout(() => {
     if (conn.cards.get(tabId) !== c) return;
@@ -291,9 +291,10 @@ function ctlUi(w) {
 }
 // The controlled window's active tile fills the area under the header; everything else is hidden (CSS, by these classes).
 function ctlLayout() {
-  const ws = allWins(), any = ws.some(w => w.ctl), tiles = [];
-  for (const w of ws) if (w.ctl && !w.el.classList.contains('ctl')) w.sl = w.tiles.scrollLeft; // the hidden tiles shrink the row: keep its scroll for give back
-  for (const w of ws) { if (!w.ctl && w.el.classList.contains('ctl') && w.sl !== undefined) tiles.push(w); w.el.classList.toggle('ctl', !!w.ctl); }
+  const big = w => w.ctl && (!HUB || hub.held?.card.w === w); // hub: a pending take keeps the other runs reachable
+  const ws = allWins(), any = ws.some(big), tiles = [];
+  for (const w of ws) if (big(w) && !w.el.classList.contains('ctl')) w.sl = w.tiles.scrollLeft; // the hidden tiles shrink the row: keep its scroll for give back
+  for (const w of ws) { if (!big(w) && w.el.classList.contains('ctl') && w.sl !== undefined) tiles.push(w); w.el.classList.toggle('ctl', !!big(w)); }
   document.body.classList.toggle('has-ctl', any);
   for (const w of tiles) { w.tiles.scrollLeft = w.sl; w.sl = undefined; showTile(w, w.active); } // control may have followed a popup // after the layout is back (the row is shown again)
 }
@@ -666,7 +667,7 @@ const MSG = {
   'run-added': (S, m) => { addRun(S, m); setState('live'); },
   'run-removed': (S, m) => {
     const cn = runOf(S, m); if (!cn) return;
-    for (const c of [...cn.cards.values()]) endControl(c);
+    for (const c of [...cn.cards.values()]) { endControl(c); c.next = null; }
     reset(cn); cn.section.remove(); S.conns.delete(m.run); layout(); if (!S.conns.size) setState('hub-none');
   },
   snapshot: (S, m) => {
@@ -768,8 +769,8 @@ function endControl(c) { // the run already ended the lease: nothing is sent
 // Shows the state of the three records: which window is in control and which tab it owns.
 function ctlRefresh() {
   for (const w of allWins()) {
-    const ctl = hub.want?.card.w === w || hub.held?.card.w === w, own = hub.held?.card.w === w ? hub.held.card : null, lay = w.ctl !== ctl;
-    w.ctl = ctl;
+    const ctl = hub.want?.card.w === w || hub.held?.card.w === w, own = hub.held?.card.w === w ? hub.held.card : null, lay = w.ctl !== ctl || (w.big !== !!own);
+    w.ctl = ctl; w.big = !!own;
     if (w.owned && w.owned !== own) lose(w); else if (own && w.owned !== own) { w.owned = own; w.kb.focus({ preventScroll: true }); }
     ctlUi(w); if (lay) ctlLayout();
   }
