@@ -46,7 +46,6 @@
     "bin",
     "src",
     "demo",
-    "site",
     "README.md",
     "AGENTS.md",
     "LICENSE"
@@ -80,7 +79,6 @@
     "demo": "node bin/e2ebot.mjs demo",
     "test": "node --test-force-exit test/run.mjs",
     "e2e": "node test/e2e.mjs",
-    "site": "node scripts/serve-site.mjs",
     "deploy:site": "scripts/deploy-site.sh",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc -p .",

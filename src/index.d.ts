@@ -132,8 +132,6 @@ export interface LiveView {
 export function liveView(context: BrowserContextLike | null, opts?: LiveViewOptions): Promise<LiveView>;
 export function createLive(opts?: LiveServerOptions): LiveServer;
 export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promise<Attachment>;
-/** @deprecated Does nothing in hub mode (a run never opens a window). */
-export function showDashboard(live: LiveServer, opts?: { waitMs?: number; log?: (msg: string) => void; signal?: AbortSignal }): Promise<void>;
 export function openUrl(url: string, log?: (msg: string) => void): void;
 export function launchChromium(opts?: LaunchOptions): Promise<Browser>;
 /**

@@ -3,11 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { attachLive, blockMatcher, cleanUrl } from './attach.mjs';
 import { createHubClient, resolveUi } from './hub-client.mjs';
-import { showDashboard, openUrl } from './dashboard.mjs';
 import { withLegacyEnv } from './legacy-env.mjs';
-import { installChromium } from './app-window.mjs';
+import { installChromium, openUrl } from './app-window.mjs';
 
-export { attachLive, showDashboard, openUrl, blockMatcher, cleanUrl };
+export { attachLive, openUrl, blockMatcher, cleanUrl };
 
 /** Validates a TCP port (0 to 65535); `undefined` and `null` give `fallback`. */
 export function parsePort(v, fallback = 0) {

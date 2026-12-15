@@ -4,7 +4,6 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { launchPersistentChromium } from './index.mjs';
-import { openUrl as defaultOpenUrl } from './dashboard.mjs';
 import { withLegacyEnv } from './legacy-env.mjs';
 
 // The Chromium build matching the installed playwright-core: installed once (~150 MB) when missing.
@@ -20,11 +19,24 @@ export async function installChromium() {
   if (code !== 0) throw new Error(`playwright install chromium failed (exit ${code}). On Linux you may also need: npx playwright-core install-deps chromium`);
 }
 
+const httpUrl = url => { const u = new URL(url); if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('not an http(s) URL: ' + url); return u.href; };
+
+/** Opens an http(s) URL in the person's default browser. Never throws; failures go to `log`. */
+export function openUrl(url, log = console.log) {
+  let href; try { href = httpUrl(url); } catch (e) { return log('open dashboard failed: ' + e.message); }
+  // No shell anywhere: the URL is a single argv entry. On Windows, rundll32 avoids cmd.exe metacharacter parsing.
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [href]]
+    : process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', href]]
+    : ['xdg-open', [href]];
+  try { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', e => log('open dashboard failed: ' + e.message)).unref(); }
+  catch (e) { log('open dashboard failed: ' + e.message); }
+}
+
 const CHANNELS = [undefined, 'chrome', 'msedge'];
 const TERMINAL = 'hub-auth'; // the dashboard's state when its view expired
 
 /** `show(focus)` opens the window (or reuses it) and resolves `{ state: 'open' }` or `{ state: 'failed', why, url }`. */
-export function createAppWindow({ dir, origin, mintTicket, openUrl = defaultOpenUrl, headless = false, launch = launchPersistentChromium }) {
+export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openUrl, headless = false, launch = launchPersistentChromium }) {
   let cur = null, live = null, closing = Promise.resolve(); // cur: the launch promise; live: { ctx, page, drop } of the open window
   const link = () => origin + '/#t=' + mintTicket();
 
@@ -44,7 +56,7 @@ export function createAppWindow({ dir, origin, mintTicket, openUrl = defaultOpen
         if (url.startsWith(origin + '/')) return route.continue();
         const nav = req.isNavigationRequest() && (() => { try { return !req.frame().parentFrame(); } catch { return true; } })(); // a popup's request has no frame yet
         if (!nav) return route.abort();
-        if (/^https?:/.test(url)) openUrl(url);
+        if (/^https?:/.test(url)) open(url);
         return route.fulfill({ status: 204 }); // no navigation happens: the page keeps its document
       });
       ctx.on('page', async p => { // a popup is closed after its first request went through the route above
