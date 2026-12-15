@@ -216,7 +216,7 @@ try {
     for (const [i, url] of urls.entries()) {
       const failed = await (await (i === 0 ? firstPage() : context.newPage())).goto(url).then(() => null, e => e);
       const shown = cleanUrl(url, opts.fullUrls);
-      console.log('[e2ebot] ' + (failed ? `could not load ${shown}: ${scrubTicket(failed.message.split('\n')[0])}` : `loaded ${shown}`));
+      console.log('[e2ebot] ' + (failed ? `could not load ${shown}: ${scrubTicket(failed.message.split('\n')[0].replace(/ at \S+$/, ''))}` : `loaded ${shown}`));
     }
     await Promise.race([auto?.done, wait(15000)]);
     const n = context.pages().length;

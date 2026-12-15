@@ -43,7 +43,7 @@ export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' 
         const r = await show();
         if (r?.state === 'open') say('opened the e2ebot window');
         else if (r?.url) say(`could not open the e2ebot window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
-        else say('the e2ebot window is still starting');
+        else say('the hub did not answer the window request; if no window shows up, run "npx e2ebot"');
       } catch (e) { say(`could not open the e2ebot window: ${String(e?.message || e).split('\n')[0]}`); }
     })().finally(settle);
   };
