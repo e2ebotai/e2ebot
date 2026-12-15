@@ -4347,11 +4347,11 @@ hubTest('B4 T23: a paste is split in chunks of at most 2,048 units without cutti
 });
 
 // ---- app window (B5): the hub's window in headless Chromium; openUrl is always a stub ---------------------------------
-const winTest = (name, fn, { launchFn, headless = true } = {}) => test('app window ' + name, async () => {
+const winTest = (name, fn, { launchFn, headless = true, platform } = {}) => test('app window ' + name, async () => {
   const dir = hubDir(), opened = [], calls = [];
   // No executablePath: Playwright's headless shell runs, so a machine without the full Chromium build still tests the window.
   const launch = launchFn ?? ((profile, { executablePath, ...opts }) => launchPersistentChromium(profile, { ...opts, args: [...opts.args, '--use-mock-keychain'] }));
-  const hub = await startHub({ dir, port: 0, _window: { headless, openUrl: u => opened.push(u), launch: (p, o) => { calls.push(o.channel); return launch(p, o); } } });
+  const hub = await startHub({ dir, port: 0, _window: { headless, ...(platform && { platform }), openUrl: u => opened.push(u), launch: (p, o) => { calls.push(o.channel); return launch(p, o); } } });
   try { await fn({ hub, dir, opened, calls, origin: 'http://127.0.0.1:' + hub.port }); }
   finally { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
@@ -4375,6 +4375,34 @@ winTest('W1b: show on an expired view reloads it and gets a new session', async 
   assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
   await until(() => p.evaluate(() => sessionStorage.getItem('e2ebot.session')?.length === 43 && document.body.dataset.state !== 'hub-auth'), 5000, 'new session');
 });
+
+// A launch wrapper that records every CDP command the window sends; `fail` makes Browser.setDockTile throw.
+const dockSpy = ({ fail = false } = {}) => {
+  const sent = [];
+  const launchFn = async (profile, { executablePath, ...opts }) => {
+    const ctx = await launchPersistentChromium(profile, { ...opts, args: [...opts.args, '--use-mock-keychain'] });
+    const real = ctx.newCDPSession.bind(ctx);
+    ctx.newCDPSession = async pg => { const s = await real(pg); const send = s.send.bind(s); s.send = (m, a) => { if (m === 'Browser.setDockTile') { sent.push(a); if (fail) throw new Error('boom'); } return send(m, a); }; return s; };
+    return ctx;
+  };
+  return { sent, launchFn };
+};
+{
+  const ok = dockSpy();
+  winTest('W1c: on macOS each launch sets the Dock icon once', async ({ hub, dir }) => {
+    await showOf(hub, dir); await showOf(hub, dir);
+    assert.equal(ok.sent.length, 1); assert.match(ok.sent[0].image, /^iVBORw0KGgo/); assert.ok(ok.sent[0].image.length > 1000);
+    await hub.window.page.close(); await until(() => hub.window.page === null, 5000, 'page null');
+    await showOf(hub, dir); assert.equal(ok.sent.length, 2);
+  }, { launchFn: ok.launchFn, platform: 'darwin' });
+  const bad = dockSpy({ fail: true });
+  winTest('W1d: a failing setDockTile does not stop the window', async ({ hub, dir, origin }) => {
+    assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
+    await until(async () => hub.window.page.url() === origin + '/', 5000, 'url'); assert.equal(bad.sent.length, 1);
+  }, { launchFn: bad.launchFn, platform: 'darwin' });
+  const off = dockSpy();
+  winTest('W1e: off macOS no Dock icon is set', async ({ hub, dir }) => { await showOf(hub, dir); assert.equal(off.sent.length, 0); }, { launchFn: off.launchFn, platform: 'linux' });
+}
 
 winTest('W2: a closed window is launched again by the next show', async ({ hub, dir, calls }) => {
   await showOf(hub, dir); const first = hub.window.page; await first.close();

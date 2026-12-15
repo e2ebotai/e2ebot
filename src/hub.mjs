@@ -89,7 +89,7 @@ function rawCheck(req, port) {
 
 const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
 
-/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_genKey`, `_afterLock`, `_afterSockets`, `_inCleanup`, `_test` and `_window` (`{ headless, openUrl, launch }` of the app window) are test hooks. */
+/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_genKey`, `_afterLock`, `_afterSockets`, `_inCleanup`, `_test` and `_window` (`{ headless, openUrl, launch, platform }` of the app window) are test hooks. */
 export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _genKey, _afterLock, _afterSockets, _inCleanup, _test, _window, ...rest } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));

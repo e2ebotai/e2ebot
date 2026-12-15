@@ -1,8 +1,10 @@
 // The hub's App Mode window: one Chromium app window (no tabs, no address bar) that shows the UI served by this hub.
 // The hub owns it: it launches it, holds the context and closes it. Nothing outside the hub origin loads in it.
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { launchPersistentChromium } from './index.mjs';
 
 // The Chromium build matching the installed playwright-core: installed once (~150 MB) when missing.
@@ -31,11 +33,21 @@ export function openUrl(url, log = console.log) {
   catch (e) { log('open dashboard failed: ' + e.message); }
 }
 
+let dockIcon; // the e2ebot icon (base64 PNG), read once
+/** macOS: the Dock shows the e2ebot icon instead of Chrome for Testing's (CDP Browser.setDockTile, as Playwright's trace viewer does). Never throws. */
+async function setDockIcon(page) {
+  try {
+    dockIcon ??= fs.readFileSync(fileURLToPath(new URL('./ui/app-icon.png', import.meta.url))).toString('base64');
+    const s = await page.context().newCDPSession(page);
+    try { await s.send('Browser.setDockTile', { image: dockIcon }); } finally { await s.detach().catch(() => {}); }
+  } catch {}
+}
+
 const CHANNELS = [undefined, 'chrome', 'msedge'];
 const TERMINAL = 'hub-auth'; // the dashboard's state when its view expired
 
 /** `show(focus)` opens the window (or reuses it) and resolves `{ state: 'open' }` or `{ state: 'failed', why, url }`. */
-export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openUrl, headless = false, launch = launchPersistentChromium }) {
+export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openUrl, headless = false, launch = launchPersistentChromium, platform = process.platform }) {
   let cur = null, live = null, closing = Promise.resolve(); // cur: the launch promise; live: { ctx, page, drop } of the open window
   const link = () => origin + '/#t=' + mintTicket();
 
@@ -49,6 +61,7 @@ export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openU
     });
     try {
       const page = ctx.pages()[0] ?? await ctx.newPage();
+      if (platform === 'darwin') await setDockIcon(page);
       const me = { ctx, page, drop: () => { if (live !== me) return closing; live = null; cur = null; return closing = ctx.close().catch(() => {}); } };
       await ctx.route('**/*', route => {
         const req = route.request(), url = req.url();

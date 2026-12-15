@@ -42,7 +42,7 @@ npx e2ebot stop                           Stop the hub and its UI window. Runs t
 and no address bar, from Playwright's Chromium, installed once when missing; Chrome, then Edge, when that fails) or brings
 the open one to the front, and returns at once. Only this command raises the window; a run never does. With `--no-open`
 (`E2EBOT_OPEN=0`, or `CI`) it prints a single-use link (60 s) instead. If the window cannot open, it prints that link too.
-`--port` applies only to a hub it starts.
+`--port` applies only to a hub it starts. On macOS the Dock shows the e2ebot icon; its name stays "Google Chrome for Testing".
 
 A `run` script default-exports an async function. It runs as ordinary Node code with your user's privileges: only run
 scripts you trust.
