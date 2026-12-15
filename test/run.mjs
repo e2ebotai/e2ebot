@@ -13,7 +13,7 @@ import net from 'node:net';
 import { startHub, readHubInfo, readStopMarker, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
 import { parseUiInput, checkRelayInput } from '../src/relay-input.mjs';
 import { connectHub, HubProtoError, authMac, clientAuth, checkAuth, serverProof, selectProto } from '../src/hub-auth.mjs';
-import { lockName, hubNodeOk } from '../src/hub-lock.mjs';
+import { lockName, hubNodeOk, acquireHubLock } from '../src/hub-lock.mjs';
 import { writePrivateJson, readPrivateJson, trustedDir } from '../src/state-files.mjs';
 import crypto from 'node:crypto';
 import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
@@ -2017,9 +2017,34 @@ test('hub: a second start on the same dir is refused; a stale ui.json is overwri
   try { assert.equal(readHubInfo(dir).generation, h2.generation); assert.equal(readHubInfo(dir).pid, process.pid); } finally { await h2.close(); }
 }));
 
+test('hub: invalid options are a TypeError even while another hub holds the dir; a failure after the lock frees it', async () => {
+  const dir = hubDir(), hub = await startHub({ dir, port: 0, idleMs: 60000 });
+  try {
+    for (const o of [{ idleMs: -1 }, { pingMs: 0 }, { closeGraceMs: 1.5 }]) await assert.rejects(startHub({ dir, port: 0, ...o }), e => e instanceof TypeError && !(e instanceof HubBusyError), JSON.stringify(o));
+    await hub.close();
+    await assert.rejects(startHub({ dir, port: 0, _afterLock: () => { throw new Error('init boom'); } }), /init boom/);
+    const h2 = await startHub({ dir, port: 0 }); await h2.close();
+  } finally { await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('hub: Node floor for the Linux abstract lock', () => {
   for (const [v, ok] of [['20.7.0', false], ['20.8.0', true], ['22.0.0', true], ['18.19.0', false]]) assert.equal(hubNodeOk('linux', v), ok, v);
   assert.equal(hubNodeOk('darwin', '20.0.0'), true); assert.equal(hubNodeOk('win32', '20.0.0'), true);
+});
+
+test('hub lock: the Node floor decision is taken by acquireHubLock itself', async () => {
+  await assert.rejects(acquireHubLock('/nonexistent', { _platform: 'linux', _version: '20.7.0' }), /Node >= 20\.8 on Linux/);
+  const dir = hubDir();
+  try { const l = await acquireHubLock(dir, { _platform: 'darwin', _version: '18.0.0' }); await l.release(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hub lock: a failing fchmod closes the fd, so a retry takes the lock', { skip: process.platform !== 'darwin' && process.platform !== 'freebsd' }, async () => {
+  const dir = hubDir();
+  try {
+    await assert.rejects(acquireHubLock(dir, { _fchmod: () => { throw new Error('fchmod boom'); } }), /fchmod boom/);
+    const l = await acquireHubLock(dir); // a leaked fd would still hold the flock: HubBusyError
+    try { await assert.rejects(acquireHubLock(dir), HubBusyError, 'the lock is really held now'); } finally { await l.release(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('hub: lock names per platform', () => {
@@ -2069,7 +2094,7 @@ test('hub: after SIGKILL of the holder a new hub starts at once', async () => {
   } finally { await killAll([a, ...(b ? [b] : [])]); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('hub: a hub stopped while another starts: the second ends up the only one with its record', async () => {
+test('hub: a hub stopped while another starts: the second ends up the only one with its record', { skip: process.platform === 'win32' && 'SIGTERM kills a Windows process without a graceful stop' }, async () => {
   const dir = hubDir(); const a = hubChild(dir); const all = [a];
   try {
     await settled(a); assert.ok(a.up());
@@ -2151,17 +2176,28 @@ test('hub: raw HTTP edges answer with the security headers', () => hubWith(async
   for (const [name, text, code] of cases) {
     const r = await rawHttp(p, text); assert.equal(rawStatus(r), code, name + ': ' + r.out.slice(0, 80));
     assert.doesNotMatch(r.out, /HTTP\/1\.1 100/, name);
-    assert.match(r.out, /Content-Security-Policy: default-src 'none'/i, name); assert.match(r.out, /X-Content-Type-Options: nosniff/i, name);
+    assertSec(r.out, name, p, { close: ['Expect', 'CONNECT', 'garbage'].includes(name) });
   }
   const r = await rawHttp(p, `GET / HTTP/1.1\r\n${host}\r\n`, 1000); assert.equal(rawStatus(r), 200, 'control request');
 }));
 
-const assertSec = (out, name) => { for (const k of SEC) assert.match(out, new RegExp(`^${k}: .+$`, 'im'), `${name}: ${k}`); assert.match(out, /^Connection: close$/im, name); };
+// The hub's security headers, exact values, each exactly once (and `Connection: close` unless `close` is false).
+const secWant = port => ({
+  'Content-Security-Policy': `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' ws://127.0.0.1:${port}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
+  'Cross-Origin-Resource-Policy': 'same-origin', 'Cross-Origin-Opener-Policy': 'same-origin',
+});
+const assertSec = (out, name, port, { close = true } = {}) => {
+  const lines = out.split('\r\n\r\n')[0].split('\r\n').slice(1);
+  const values = k => lines.filter(l => l.toLowerCase().startsWith(k.toLowerCase() + ':')).map(l => l.slice(k.length + 1).trim());
+  for (const [k, v] of Object.entries(secWant(port))) assert.deepEqual(values(k), [v], `${name}: ${k} once, exact`);
+  if (close) assert.deepEqual(values('Connection'), ['close'], `${name}: Connection`);
+};
 
 test('hub: an incomplete request is closed within about 6 s with a 408', async () => hubWith(async hub => {
   const r = await rawHttp(hub.port, `GET / HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\n`, 9000);
   assert.ok(r.closed, 'closed by the hub'); assert.ok(r.ms < 7000, `closed after ${r.ms} ms`);
-  assert.equal(rawStatus(r), 408, r.out.slice(0, 80)); assertSec(r.out, '408');
+  assert.equal(rawStatus(r), 408, r.out.slice(0, 80)); assertSec(r.out, '408', hub.port);
 }));
 
 test('hub: Expect on HTTP/1.0 and an unknown expectation answer 417; a header line over the limit answers 431', () => hubWith(async hub => {
@@ -2170,16 +2206,22 @@ test('hub: Expect on HTTP/1.0 and an unknown expectation answer 417; a header li
     ['1.0 Expect', `GET / HTTP/1.0\r\n${host}Expect: 100-continue\r\n\r\n`, 417],
     ['1.1 Expect: foo', `GET / HTTP/1.1\r\n${host}Expect: foo\r\n\r\n`, 417],
     ['long header', `GET / HTTP/1.1\r\n${host}X: ${'a'.repeat(70000)}\r\n\r\n`, 431],
-  ]) { const r = await rawHttp(hub.port, text); assert.equal(rawStatus(r), code, name + ': ' + r.out.slice(0, 80)); assert.doesNotMatch(r.out, /HTTP\/1\.[01] 100/, name); assertSec(r.out, name); }
+  ]) { const r = await rawHttp(hub.port, text); assert.equal(rawStatus(r), code, name + ': ' + r.out.slice(0, 80)); assert.doesNotMatch(r.out, /HTTP\/1\.[01] 100/, name); assertSec(r.out, name, hub.port); }
 }));
 
-test('hub: a reset on a CONNECT socket does not crash the hub', () => hubWith(async hub => {
-  for (let i = 0; i < 5; i++) await new Promise(r => {
-    const s = net.connect(hub.port, '127.0.0.1'); s.on('error', () => {});
-    s.on('connect', () => { s.write(`CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\n\r\n`); s.resetAndDestroy(); setTimeout(r, 30); });
-  });
-  assert.equal((await hubGet(hub.port, { url: '/status' })).status, 200);
-}));
+test('hub: a reset on a CONNECT socket does not crash the hub', () => {
+  const held = []; let connects = 0; // the hook withholds the reply, so the reset reaches a socket the hub has not answered yet
+  return hubWith(async hub => {
+    for (let i = 0; i < 5; i++) {
+      const s = net.connect(hub.port, '127.0.0.1'); s.on('error', () => {});
+      await new Promise(r => s.on('connect', r)); s.write(`CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:${hub.port}\r\n\r\n`);
+      await until(() => connects === i + 1 && held.length === i + 1, 3000, 'CONNECT dispatched');
+      assert.equal(held[i].destroyed, false, 'the hub has not answered yet'); s.resetAndDestroy();
+      await until(() => held[i].destroyed, 3000, 'hub socket closed after the reset');
+    }
+    assert.equal((await hubGet(hub.port, { url: '/status' })).status, 200);
+  }, { _test: { connect: () => { connects++; }, holdReject: sock => { held.push(sock); return true; } } });
+});
 
 test('hub: fails closed on an unsafe state dir and a bad ui.json', async () => {
   const base = hubDir();
@@ -2239,7 +2281,30 @@ test('hub: a directory made between the check and the mkdir is not chmodded and 
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
 
-test('hub: a lock file left at mode 000 is repaired; a symlink or a foreign kind is not', { skip: process.platform !== 'darwin' && process.platform !== 'freebsd' }, async () => {
+test('hub: dirs this call made are 0700 under a restrictive umask; one made by someone else is never chmodded', { skip: process.platform === 'win32' }, () => {
+  const base = hubDir(), um = process.umask(0o277); // mkdir(0700) gives 0500 here: only the chmod makes it 0700
+  try {
+    trustedDir(path.join(base, 'a', 'b'), { create: true });
+    const racy = path.join(base, 'racy'); trustedDir(racy, { create: true, _beforeMkdir: p => fs.mkdirSync(p, { mode: 0o755 }) });
+    process.umask(um);
+    assert.equal(mode(path.join(base, 'a')), 0o700); assert.equal(mode(path.join(base, 'a', 'b')), 0o700);
+    assert.equal(mode(racy), 0o500, 'a dir that existed (EEXIST) is not chmodded');
+  } finally { process.umask(um); fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('hub: the Windows profile check covers the nearest ancestor and each resolved dir before the next is made', () => {
+  const base = hubDir(), home = path.join(base, 'home'), out = path.join(base, 'out'); fs.mkdirSync(home); fs.mkdirSync(out);
+  try {
+    assert.throws(() => trustedDir(path.join(out, 'x', 'y'), { create: true, _win: home }), /outside your user profile/);
+    assert.ok(!fs.existsSync(path.join(out, 'x')), 'nothing made outside the profile');
+    const link = p => { if (p.endsWith(path.join('home', 'a'))) fs.symlinkSync(out, p); }; // 'a' becomes a link out of the profile
+    assert.throws(() => trustedDir(path.join(home, 'a', 'b', 'c'), { create: true, _win: home, _beforeMkdir: link }), /outside your user profile/);
+    assert.ok(!fs.existsSync(path.join(out, 'b')), 'nothing made through the link');
+    const ok = path.join(home, 'ok', 'deeper'); assert.equal(trustedDir(ok, { create: true, _win: home }), fs.realpathSync(ok));
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('hub: a lock file left at mode 000 is repaired; a symlink is not', { skip: process.platform !== 'darwin' && process.platform !== 'freebsd' }, async () => {
   const dir = hubDir();
   try {
     const f = path.join(dir, 'hub.lock'); fs.writeFileSync(f, '', { mode: 0 }); fs.chmodSync(f, 0);
@@ -2409,7 +2474,8 @@ test('hub sockets: a bad field, bad JSON and a wrong path are rejected; invalid 
 test('hub sockets: no auth in time closes the socket', () => hubWith(async hub => {
   const t0 = Date.now(), c = await wsOpen(hub, '/run'); await c.next();
   assert.equal(await c.closed, 4401); assert.ok(Date.now() - t0 < 1500);
-  const u = await wsUi(hub); assert.equal(await u.closed, 4401, 'ui');
+  const t1 = Date.now(), u = await wsUi(hub); assert.equal(await u.closed, 4401, 'ui'); const e = Date.now() - t1;
+  assert.ok(e >= 150 && e < 1000, `ui auth timeout follows authMs (200 ms), not 5 s: ${e} ms`);
 }, { authMs: 200, idleMs: 60000 }));
 
 test('hub sockets: upgrade checks (Origin, Host, path, headers) answer before any WebSocket', () => hubWith(async hub => {
@@ -2422,7 +2488,8 @@ test('hub sockets: upgrade checks (Origin, Host, path, headers) answer before an
   await st({ p: '/run', host: 'evil.test' }, 421, 'wrong Host'); await st({ p: '/nope' }, 404, 'unknown path'); await st({ p: '/status' }, 404, 'no upgrade on /status');
   await st({ p: '/run', version: '12' }, 400, 'version'); await st({ p: '/run', version: null }, 400, 'no version'); await st({ p: '/run', key: 'short' }, 400, 'key'); await st({ p: '/run', key: null }, 400, 'no key');
   const r = await upgradeRaw(p, { p: '/run', host: 'evil.test' }); assert.match(r.out, /Content-Security-Policy/, 'rejections carry the security headers');
-  const m = await upgradeRaw(p, { p: '/run', version: '12' }); assert.equal(m.status, 400); for (const h of ['Content-Security-Policy', 'X-Content-Type-Options: nosniff', 'Cache-Control: no-store']) assert.ok(m.out.includes(h), 'malformed upgrade: ' + h);
+  const m = await upgradeRaw(p, { p: '/run', version: '12' }); assert.equal(m.status, 400); assertSec(m.out, 'malformed upgrade', p);
+  const mp = await upgradeRaw(p, { p: '/ui', headers: [o, 'Sec-WebSocket-Protocol: bad proto,,'] }); assert.equal(mp.status, 400, 'malformed subprotocol offer on /ui'); assertSec(mp.out, 'malformed subprotocol on /ui', p);
   await st({ p: '/run', headers: ['Sec-WebSocket-Protocol: chat'] }, 400, 'subprotocol offer'); await st({ p: '/ctl', headers: ['Sec-WebSocket-Protocol: chat'] }, 400, 'subprotocol offer on /ctl');
   await st({ p: '/run', headers: ['Sec-WebSocket-Extensions: permessage-deflate'] }, 400, 'extension offer on /run'); await st({ p: '/ctl', headers: ['Sec-WebSocket-Extensions: x-foo'] }, 400, 'extension offer on /ctl');
   const b = await st({ p: '/ui', headers: [o, 'Sec-WebSocket-Extensions: permessage-deflate'] }, 101, 'browsers offer deflate on /ui; ws does not negotiate it'); assert.ok(!/Sec-WebSocket-Extensions/i.test(b.out));
@@ -2486,6 +2553,23 @@ test('hub client: one deadline covers silence at every step; messages sent with 
     const seen = []; const r = await connectHub({ dir: both.dir, role: 'run', path: '/run', onMessage: d => seen.push(d.toString()) });
     await sleep(50); assert.deepEqual(seen, ['{"t":"x"}']); r.ws.close();
   } finally { silent.close(); fs.rmSync(dir, { recursive: true, force: true }); await Promise.all([noHello, noOk, both].map(h => h.stop())); }
+});
+
+test('hub client: a server proof later than the deadline fails the connect; the same server completes with a longer deadline', async () => {
+  const seen = []; // the fake verified the auth and scheduled the proof
+  const slow = await fakeHub((ws, { key, gen }) => {
+    const sn = hello(ws, gen);
+    ws.on('message', d => {
+      const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (!f) return; seen.push('verified');
+      setTimeout(() => { if (ws.readyState === WebSocket.OPEN) { seen.push('proof'); ws.send(JSON.stringify(serverProof(key, f, 1, 'r1'))); } }, 500); seen.push('scheduled');
+    });
+  });
+  try {
+    await rejectsIn(connectHub({ dir: slow.dir, role: 'run', path: '/run', timeoutMs: 250 }), 450, 'proof after the deadline');
+    assert.deepEqual(seen, ['verified', 'scheduled'], 'auth verified, proof scheduled, not yet sent when the client gave up');
+    const r = await connectHub({ dir: slow.dir, role: 'run', path: '/run', timeoutMs: 3000 }); assert.equal(r.conn, 'r1'); r.ws.close();
+    assert.deepEqual(seen.filter(x => x === 'proof'), ['proof'], 'the second proof arrived');
+  } finally { await slow.stop(); }
 });
 
 test('hub client: connectHub with no hub is "hub absent"; a wrong role for the path throws', async () => {
@@ -2690,11 +2774,13 @@ test('hub sockets: frames buffered behind a bad frame never act (the ticket stay
   }
 }, { idleMs: 60000 }));
 
+const heads = []; // the head length of every upgrade the hub saw (test hook)
 test('hub sockets: the pre-auth byte budget counts the request bytes and fragments, and a valid frame inside the excess never authenticates', () => hubWith(async (hub, dir) => {
   const mk = t => JSON.stringify({ t: 'ticket', v: t });
   { // one write: the request and over 4 KiB behind it
-    const t = await ticketOf(hub, dir), r = rawUi(hub, Buffer.concat([wsFrame(1, mk(t)), wsFrame(2, Buffer.alloc(4500))]));
-    await within(r.closed, 2000, 'over-budget head'); assert.equal(r.out(), '', 'no upgrade answer at all'); await redeems(hub, t);
+    const t = await ticketOf(hub, dir), n0 = heads.length, r = rawUi(hub, Buffer.concat([wsFrame(1, mk(t)), wsFrame(2, Buffer.alloc(4500))]));
+    await within(r.closed, 2000, 'over-budget head'); assert.equal(r.out(), '', 'no upgrade answer at all, so no ok and no session');
+    assert.ok(heads.slice(n0).some(h => h > 4096), `the hub saw the excess bytes in the upgrade head: ${heads.slice(n0)}`); await redeems(hub, t);
   }
   { // 2.5 KiB in the request bytes, 2.5 KiB later
     const t = await ticketOf(hub, dir), r = rawUi(hub, wsFrame(1, mk(t) + ' '.repeat(2500), false)); await r.opened;
@@ -2710,7 +2796,38 @@ test('hub sockets: the pre-auth byte budget counts the request bytes and fragmen
     r.sock.write(wsFrame(1, mk(t) + ' '.repeat(2500), false)); await sleep(50); assert.equal(r.sock.destroyed, false, 'under budget so far');
     r.sock.write(wsFrame(0, ' '.repeat(2500))); await within(r.closed, 2000, 'two fragments'); assert.ok(!/session/.test(r.out())); await redeems(hub, t);
   }
-}, { idleMs: 60000 }));
+}, { idleMs: 60000, _test: { upgrade: x => heads.push(x.head) } }));
+
+test('hub ui: at most 8 replaced sockets wait for their close reply: the ninth forces the oldest closed, and a later replacement still gets 4409', () => hubWith(async (hub, dir) => {
+  const socks = [], sess = /"v":"([\w-]{43})"/, got4409 = r => r.out().includes('\u0002\u00119'); // close frame 88 02 11 39
+  try {
+    const r1 = rawUi(hub, wsFrame(1, JSON.stringify({ t: 'ticket', v: await ticketOf(hub, dir) }))); socks.push(r1);
+    await until(() => sess.test(r1.out()), 3000, 'session'); const token = sess.exec(r1.out())[1];
+    const next = async () => { const r = rawUi(hub, wsFrame(1, JSON.stringify({ t: 'session', v: token }))); socks.push(r); await until(() => r.out().includes('"ready"'), 3000, 'ready'); return r; };
+    for (let i = 0; i < 8; i++) await next(); // r2..r9: r1..r8 wait for a close reply that raw sockets never send
+    await until(() => got4409(socks[7]), 3000, 'r8 told 4409'); await sleep(100);
+    assert.deepEqual(socks.map(r => r.sock.destroyed), Array(9).fill(false), 'eight waiting: none cut yet (the close timeout is 30 s)');
+    const r10 = await next(); // the ninth retiring socket: the oldest is cut now
+    await within(socks[0].closed, 2000, 'oldest cut by the cap'); await sleep(100);
+    assert.deepEqual(socks.slice(1).map(r => r.sock.destroyed), Array(9).fill(false), 'only the oldest was cut');
+    const r11 = await next(); await until(() => got4409(r10), 3000, 'replaced socket told 4409 after an older close event fired');
+    assert.ok(got4409(r1) && got4409(socks[1]), 'the others were told too'); assert.ok(r11.out().includes('"ready"'));
+  } finally { for (const r of socks) r.sock.destroy(); }
+}, { idleMs: 60000, closeGraceMs: 30000 }));
+
+test('hub: a rejected upgrade whose reply write is still pending is destroyed by close() and the lock is free', async () => {
+  const held = [], dir = hubDir();
+  const hub = await startHub({ dir, port: 0, closeGraceMs: 300, idleMs: 60000, _test: { holdReject: (sock, code) => { held.push({ sock, code }); return true; } } });
+  const s = net.connect(hub.port, '127.0.0.1'); s.on('error', () => {});
+  try {
+    s.on('connect', () => s.write(`GET /run HTTP/1.1\r\nHost: evil.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WSKEY}\r\n\r\n`));
+    await until(() => held.length === 1, 3000, 'reject dispatched'); const h = held[0].sock;
+    assert.equal(held[0].code, 421); assert.ok(!h.destroyed && !h.writableEnded, 'the reply write is still pending when close() starts');
+    const t0 = Date.now(); hub.close(); await within(hub.closed, 300 + 500, 'shutdown');
+    assert.ok(h.destroyed, 'the pending socket was destroyed'); assert.ok(Date.now() - t0 < 800);
+    const h2 = await startHub({ dir, port: 0 }); await h2.close();
+  } finally { s.destroy(); await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('hub: a rejected upgrade whose peer stops reading does not hold the shutdown; a new hub takes the lock', async () => {
   const dir = hubDir(), hub = await startHub({ dir, port: 0, closeGraceMs: 300, idleMs: 60000 }), socks = [];

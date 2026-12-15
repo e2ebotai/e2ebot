@@ -43,9 +43,9 @@ const openLock = name => {
   catch (e) { throw e.code === 'EAGAIN' || e.code === 'EWOULDBLOCK' ? new HubBusyError() : e; }
 };
 
-/** Takes the lock for `realDir` (a trusted real path) or throws HubBusyError. `release()` gives it back. */
-export async function acquireHubLock(realDir) {
-  if (!hubNodeOk(process.platform, process.versions.node)) throw new Error('e2ebot: the e2ebot hub needs Node >= 20.8 on Linux');
+/** Takes the lock for `realDir` (a trusted real path) or throws HubBusyError. `release()` gives it back. `_platform`, `_version` (the Node floor decision) and `_fchmod` are test hooks. */
+export async function acquireHubLock(realDir, { _platform = process.platform, _version = process.versions.node, _fchmod = fs.fchmodSync } = {}) {
+  if (!hubNodeOk(_platform, _version)) throw new Error('e2ebot: the e2ebot hub needs Node >= 20.8 on Linux');
   const name = lockName(process.platform, realDir, process.platform === 'win32' ? os.userInfo().username : process.getuid?.());
   if (!name) throw new Error(`e2ebot: the hub is not supported on ${process.platform}`);
   if (process.platform === 'linux' || process.platform === 'win32') {
@@ -63,6 +63,6 @@ export async function acquireHubLock(realDir) {
     fs.chmodSync(name, 0o600);
     fd = openLock(name);
   }
-  try { fs.fchmodSync(fd, 0o600); } catch (e) { try { fs.closeSync(fd); } catch {} throw e; }
+  try { _fchmod(fd, 0o600); } catch (e) { try { fs.closeSync(fd); } catch {} throw e; }
   return { release: () => { try { fs.closeSync(fd); } catch {} } };
 }

@@ -41,7 +41,8 @@ const securityHeaders = port => ({
 });
 // A rejection written straight to a socket (CONNECT, parse errors), where Node's own reply has no security headers.
 // Only destroys when a response already started on the socket or it is not writable.
-const rawReject = (sock, code, headers) => {
+const rawReject = (sock, code, headers, test) => {
+  if (test?.holdReject?.(sock, code)) return; // test hook: withhold the reply, so the write stays pending
   if (sock._httpMessage?.headersSent || !sock.writable) return sock.destroy();
   const h = { ...headers, 'Content-Length': 0, Connection: 'close' };
   sock.end(`HTTP/1.1 ${code} ${http.STATUS_CODES[code]}\r\n${Object.entries(h).map(([k, v]) => `${k}: ${v}\r\n`).join('')}\r\n`, () => sock.destroy());
@@ -59,8 +60,8 @@ function rawCheck(req, port) {
 
 const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
 
-/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker` is a test hook. */
-export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _test, ...rest } = {}) {
+/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_afterLock` and `_test` are test hooks. */
+export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _afterLock, _test, ...rest } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));
   const relay = Object.fromEntries(Object.keys(RELAY_OPTS).filter(k => rest[k] !== undefined).map(k => [k, posInt(k, rest[k])]));
@@ -68,17 +69,18 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
   const stats = {};
   posInt('idleMs', idleMs); posInt('checkMs', checkMs);
   const real = trustedDir(dir, { create: true });
-  const generation = crypto.randomBytes(16).toString('hex');
+  const generation = crypto.randomBytes(16).toString('hex'), key = crypto.randomBytes(32); // before the lock: nothing can throw between taking it and the try
   const info = path.join(real, 'ui.json');
   // Held until close(): only the holder writes or removes ui.json, so one found now is stale and is overwritten.
   const lock = await acquireHubLock(real);
-  const stopFile = path.join(real, 'stopped.json'), key = crypto.randomBytes(32);
+  const stopFile = path.join(real, 'stopped.json');
   let server, bound, close, sockets, idle;
   const conns = new Set(); // every accepted TCP socket, upgraded or rejected ones included
   try {
+    _afterLock?.();
     sockets = createSockets({
-      key, generation, port: () => bound, idle: (idle = idleClock(idleMs)), ...timing, relay, stats,
-      rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound)),
+      key, generation, port: () => bound, test: _test, idle: (idle = idleClock(idleMs)), ...timing, relay, stats,
+      rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound), _test),
       onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'),
     });
     try { fs.unlinkSync(stopFile); } catch (e) { if (e.code !== 'ENOENT') throw e; } // a new generation starts clean
@@ -105,14 +107,19 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
     const expect = (req, res) => reply(res, rawCheck(req, bound) || 417, undefined, undefined, { Connection: 'close' });
     server.on('checkContinue', expect);
     server.on('checkExpectation', expect);
-    server.on('connect', (req, sock) => { sock.on('error', () => {}); rawReject(sock, 405, securityHeaders(bound)); });
+    server.on('connect', (req, sock) => { sock.on('error', () => {}); _test?.connect?.(); rawReject(sock, 405, securityHeaders(bound), _test); });
     // Parse errors map to 400, a request timeout to 408 and a header overflow to 431.
-    server.on('clientError', (err, sock) => { sock.on('error', () => {}); rawReject(sock, err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408 : err.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400, securityHeaders(bound)); });
+    server.on('clientError', (err, sock) => { sock.on('error', () => {}); rawReject(sock, err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408 : err.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400, securityHeaders(bound), _test); });
     const listen = p => new Promise((res, rej) => { const onErr = e => rej(e); server.once('error', onErr); server.listen(p, '127.0.0.1', () => { server.off('error', onErr); res(); }); });
     try { await listen(port); } catch (e) { if (e.code !== 'EADDRINUSE') throw e; await listen(0); }
     bound = server.address().port;
     writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: key.toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
-  } catch (e) { await sockets?.shutdown('close'); for (const c of conns) c.destroy(); server?.close(); server?.closeAllConnections?.(); await lock.release(); throw e; }
+  } catch (e) {
+    // The lock is released even when another cleanup step throws.
+    try { await sockets?.shutdown('close'); for (const c of conns) c.destroy(); server?.close(); server?.closeAllConnections?.(); }
+    finally { await lock.release(); }
+    throw e;
+  }
 
   let done, timer, closing = null;
   const closed = new Promise(r => { done = r; });

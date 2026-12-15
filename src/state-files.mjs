@@ -31,10 +31,17 @@ function walkTrusted(real, parent) {
  * then each missing component is made with mkdir(0700), one at a time; only a directory that this very call made is
  * chmodded 0700 (EEXIST: never chmodded, checked like any existing one). An existing directory is never chmodded: it
  * is refused instead. Extended ACLs (macOS) are not read: only mode bits and owners. Throws otherwise.
- * `_beforeMkdir(path)` is a hook for tests.
+ * Windows: the profile check runs on the nearest existing ancestor and on each resolved directory before the next one is made.
+ * `_beforeMkdir(path)` and `_win` (a home dir: take the Windows branch with it) are hooks for tests.
  */
-export function trustedDir(dir, { create = false, _beforeMkdir } = {}) {
-  const abs = path.resolve(dir), posix = typeof process.getuid === 'function';
+export function trustedDir(dir, { create = false, _beforeMkdir, _win } = {}) {
+  const abs = path.resolve(dir), posix = !_win && typeof process.getuid === 'function';
+  // Windows has no owner or mode in Node: only the user profile (private by default ACL) is trusted. The account's
+  // home (os.userInfo), not the USERPROFILE variable. A real ACL check is tracked as W1 (phase C, Windows runner).
+  const inProfile = real => {
+    const home = fs.realpathSync(_win ?? os.userInfo().homedir), rel = path.relative(home.toLowerCase(), real.toLowerCase());
+    if (rel.startsWith('..') || path.isAbsolute(rel)) throw bad(real, 'is outside your user profile, so its access rights cannot be checked');
+  };
   if (create) {
     const missing = [];
     let top = abs;
@@ -44,21 +51,20 @@ export function trustedDir(dir, { create = false, _beforeMkdir } = {}) {
     let cur;
     try { cur = fs.realpathSync(top); } catch { throw bad(top, 'cannot be resolved'); }
     if (posix && missing.length) walkTrusted(cur, true);
+    if (!posix && missing.length) inProfile(cur);
     for (const [i, name] of missing.entries()) {
       const p = path.join(cur, name);
       _beforeMkdir?.(p);
       try { fs.mkdirSync(p, { mode: 0o700 }); fs.chmodSync(p, 0o700); } catch (e) { if (e.code !== 'EEXIST') throw e; }
       try { cur = fs.realpathSync(p); } catch { throw bad(p, 'cannot be resolved'); }
       if (posix && i < missing.length - 1) walkTrusted(cur, true);
+      if (!posix && i < missing.length - 1) inProfile(cur);
     }
   }
   let real;
   try { real = fs.realpathSync(abs); } catch { throw bad(abs, 'cannot be resolved'); }
   if (!posix) {
-    // Windows has no owner or mode in Node: only the user profile (private by default ACL) is trusted. The account's
-    // home (os.userInfo), not the USERPROFILE variable. A real ACL check is tracked as W1 (phase C, Windows runner).
-    const home = fs.realpathSync(os.userInfo().homedir), rel = path.relative(home.toLowerCase(), real.toLowerCase());
-    if (rel.startsWith('..') || path.isAbsolute(rel)) throw bad(real, 'is outside your user profile, so its access rights cannot be checked');
+    inProfile(real);
     return real;
   }
   walkTrusted(real, false);

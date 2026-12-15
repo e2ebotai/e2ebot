@@ -18,8 +18,8 @@ const sleep = ms => new Promise(r => { const t = setTimeout(r, ms); t.unref(); }
 const parse = d => { try { return JSON.parse(d.toString('utf8')); } catch { return undefined; } };
 const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
 
-/** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), and timing options. */
-export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {} }) {
+/** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), `test` (hooks) and timing options. */
+export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000, relay: relayOpts, stats = {}, test }) {
   const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
   const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
   const retiring = new Set(), tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
@@ -31,7 +31,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (c.dead) return; c.dead = true;
     relay.end(c, why); // synchronously, before the close frame: a revoked viewer leaves the runs first
     try { c.ws.close(code, why); } catch {}
-    const t = setTimeout(() => c.ws.terminate(), 1000); t.unref(); c.ws.once('close', () => clearTimeout(t));
+    const t = setTimeout(() => c.ws.terminate(), closeGraceMs); t.unref(); c.ws.once('close', () => clearTimeout(t));
   };
   const kill = c => { c.dead = true; relay.end(c, 'lost'); c.ws.terminate(); }; // dead first: nothing already buffered in ws may act after this
   relay = createRelay({ stats, opts: relayOpts, drop, fatal: () => stop() });
@@ -139,9 +139,13 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (role === 'ui' ? h.origin !== `http://127.0.0.1:${port()}` : h.origin !== undefined) return no(403);
     if (req.method !== 'GET' || h.upgrade?.toLowerCase() !== 'websocket' || !/(^|,)\s*upgrade\s*(,|$)/i.test(h.connection ?? '')
       || h['sec-websocket-version'] !== '13' || !/^[A-Za-z0-9+/]{22}==$/.test(h['sec-websocket-key'] ?? '')) return no(400);
-    if (head.length > PRE_BYTES) return sock.destroy(); // bytes sent with the request count against the pre-auth budget
+    test?.upgrade?.({ head: head.length });
+    // bytes sent with the request count against the pre-auth budget. The one over-budget chunk was already parsed by
+    // Node's HTTP parser and may be parsed once more by ws (at most one socket read); the dead flag and the destroy
+    // stop any effect, so nothing in it can authenticate.
+    if (head.length > PRE_BYTES) return sock.destroy();
     // We negotiate no subprotocol and no extension. Browsers offer permessage-deflate on every WebSocket: on /ui ws ignores
-    // that offer (perMessageDeflate is off), so it is accepted there; elsewhere any offer is refused.
+    // that offer (perMessageDeflate is off: extension negotiation is disabled and every offer is ignored), so it is accepted there; elsewhere any offer is refused.
     if (h['sec-websocket-protocol'] !== undefined || (role !== 'ui' && h['sec-websocket-extensions'] !== undefined)) return no(400);
     if (pre >= MAX_PRE || (role !== 'ui' && reserved[role] >= CAP[role])) return no(503);
     pre++; reserved[role]++;
