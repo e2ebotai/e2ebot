@@ -162,7 +162,8 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
   // Order: refuse upgrades and say goodbye, terminate what is left after the grace, close HTTP, then ui.json, then the lock.
   close = (reason = 'close') => closing ??= (async () => {
     clearInterval(timer);
-    await Promise.race([window.close(), new Promise(r => setTimeout(r, 5000).unref())]);
+    let deadline; // cleared once the race settles, so no timer outlives close()
+    try { await Promise.race([window.close(), new Promise(r => { deadline = setTimeout(r, 5000); deadline.unref(); })]); } finally { clearTimeout(deadline); }
     await sockets.shutdown(reason);
     for (const c of conns) c.destroy(); // survivors after the grace (a rejected upgrade whose peer does not read, ...)
     await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections(); });

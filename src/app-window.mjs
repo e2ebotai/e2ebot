@@ -76,7 +76,7 @@ export function createAppWindow({ dir, origin, mintTicket, openUrl = defaultOpen
         const w = await cur;
         if (!fresh) { // reuse: a view that ended gets a new ticket; any other window only comes to the front
           const dead = await w.page.evaluate(t => globalThis.document.body?.dataset.state === t, TERMINAL).catch(() => true);
-          if (dead) await w.page.goto(link());
+          if (dead) { await w.page.goto(link()); await w.page.reload(); } // the goto only changes the fragment; the reload makes the dashboard read the ticket
           else if (focus) await w.page.bringToFront();
         }
         return { state: 'open' };

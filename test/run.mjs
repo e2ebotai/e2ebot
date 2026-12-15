@@ -2158,7 +2158,10 @@ test('hub: starts, writes a private ui.json, answers /status, close cleans up', 
   const r = await hubGet(hub.port, { url: '/status' });
   assert.equal(r.status, 200); assert.equal(JSON.parse(r.body).generation, hub.generation); assert.equal(JSON.parse(r.body).app, 'e2ebot-hub');
   assert.equal(r.headers['cache-control'], 'no-store');
-  await hub.close();
+  const realSet = globalThis.setTimeout; let deadline = null;
+  globalThis.setTimeout = (fn, ms, ...r) => { const h = realSet(fn, ms, ...r); if (ms === 5000) deadline = h; return h; };
+  try { await hub.close(); } finally { globalThis.setTimeout = realSet; }
+  try { assert.ok(!deadline || deadline._destroyed, 'the window deadline timer is cleared'); } finally { if (deadline) clearTimeout(deadline); }
   assert.ok(!fs.existsSync(f)); assert.equal(await hubListening(hub.port), false);
 }));
 
@@ -4939,6 +4942,15 @@ winTest('W1: show opens the page with the ticket; the page keeps a session', asy
   assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
   const p = hub.window.page; await until(async () => p.url() === origin + '/', 5000, 'url');
   await until(async () => (await p.evaluate(() => sessionStorage.getItem('e2ebot.session')))?.length === 43, 5000, 'session');
+});
+
+winTest('W1b: show on an expired view reloads it and gets a new session', async ({ hub, dir }) => {
+  await showOf(hub, dir); const p = hub.window.page;
+  await until(async () => (await p.evaluate(() => sessionStorage.getItem('e2ebot.session')))?.length === 43, 5000, 'session');
+  for (let i = 0; i < 8; i++) { const u = await wsUi(hub, { t: 'ticket', v: await ticketOf(hub, dir) }); assert.equal((await u.next()).t, 'session'); u.ws.close(); await u.closed; }
+  await p.waitForFunction(() => document.body.dataset.state === 'hub-auth', null, { timeout: 5000 });
+  assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
+  await until(() => p.evaluate(() => sessionStorage.getItem('e2ebot.session')?.length === 43 && document.body.dataset.state !== 'hub-auth'), 5000, 'new session');
 });
 
 winTest('W2: a closed window is launched again by the next show', async ({ hub, dir, calls }) => {
