@@ -98,7 +98,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
 | `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `hub.mjs`, `hub-auth.mjs`, `hub-ws.mjs`, `hub-relay.mjs`, `hub-lock.mjs` (the hub: lock, key file, Host/Origin/ticket checks, relay), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
 | `src/ui/` | the UI (static files served by the hub, shown in the app window); `app-icon.png` is the macOS Dock icon, read from disk by `app-window.mjs`, never served |
-| `site/` | Cloudflare Pages only: `_headers` (CSP), `404.html` (the landing page comes in 0.8) |
+| `site/` | the landing page at https://e2ebot.ai (static): `index.html`, `landing.css`, `landing.js`, `404.html`, `favicon.svg`, `_headers` (CSP), `_redirects` |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
 
