@@ -14,6 +14,8 @@ const STATS = ['framesIn', 'framesOut', 'framesSkipped', 'framesDropped', 'frame
 const CAP = { run: KIB, base: 4 * MIB, tab: 16 * KIB, blocked: 16 * KIB, closed: KIB, event: 16 * KIB, snapshot: 4 * MIB, 'sync-end': 256, took: KIB, released: KIB, lost: KIB, bye: 256 };
 const MAX_TABS = 256, MAX_EVENTS = 300, MAX_JPEG = 4 * MIB, UI_CAP = 16 * KIB, HEADER = 18;
 const WHY = new Set(['end', 'lost', 'error', 'resync', 'stop']);
+// The most the hub adds to a snapshot it relays: `"run":"r999999998",` takes the place of `"sid":1,` (the shortest sid).
+const SNAP_STAMP = Buffer.byteLength('"run":"r999999998",') - Buffer.byteLength('"sid":1,');
 const ID = TAB_ID, VID = /^v[0-9]{1,9}$/, RID = /^r[0-9]{1,9}$/;
 
 const isId = s => typeof s === 'string' && ID.test(s);
@@ -36,6 +38,12 @@ function lists(m) { // tabs and events of a base or snapshot
   if (m.tabs.length > MAX_TABS || m.events.length > MAX_EVENTS) bad(4413);
   const ids = new Set(); for (const t of m.tabs) { tabRec(t); if (ids.has(t.tabId)) bad(); ids.add(t.tabId); }
   m.events.forEach(eventRow);
+}
+
+/** A TypeError when one maximum stamped snapshot plus one viewer's cleanup reserve cannot fit in the text room of a socket. */
+export function checkRelayLimits(opts = {}) {
+  const o = { ...RELAY_OPTS, ...opts };
+  if (o.snapMax + SNAP_STAMP + o.cleanupBytes > o.textMax) throw new TypeError('e2ebot: hub options snapMax + snapshot stamp + cleanupBytes must fit in textMax');
 }
 
 /** @param {{ stats: object, opts?: object, drop: (c, code, why) => void, fatal?: () => void }} ctx */
@@ -69,10 +77,11 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   // ---- to the dashboards ----
   // Text is never skipped: a viewer that cannot take it is ended. `drain`: blocked/closed must be written within blockDrainMs.
   // A failed write ends the viewer (send), so a marker is never counted as delivered. `done` runs once the write finished well.
-  function uiText(v, s, drain, done) {
+  // While a sync of this viewer is outstanding, the room of one maximum stamped snapshot stays reserved: other text must leave it free.
+  function uiText(v, s, drain, done, snap) {
     const c = v.c;
     if (c.dead || v.gone) return false;
-    if (buffered(c) + Buffer.byteLength(s) > o.textMax) { stats.uiDropped++; drop(c, 4408, 'backlog'); return false; }
+    if (buffered(c) + Buffer.byteLength(s) + (!snap && v.syncing?.state === 'sent' ? snapFull : 0) > o.textMax) { stats.uiDropped++; drop(c, 4408, 'backlog'); return false; }
     stats.textOut++;
     if (!drain && !done) { send(c, s); return true; }
     let t; if (drain) { t = setTimeout(() => { v.timers.delete(t); stats.drainKills++; drop(c, 4408, 'drain'); }, o.blockDrainMs); t.unref(); v.timers.add(t); }
@@ -121,14 +130,15 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
 
   // ---- to the runs ----
   // kind: 'user' (throttleable input: dropped past userMax), 'cleanup' (release, key up, mouse up: capped per viewer in flight), 'control'.
-  // A viewer's own cap is checked first. The writes of a departed viewer that are still pending stay charged to its session on that run
-  // (`r.det`): while they fill the cap, the same session's new cleanup writes are dropped. Another session is never refused for them.
+  // A viewer's own cap is checked first. The writes of a departed viewer that are still pending stay charged on that run (`r.det`):
+  // one aggregate over all departed sessions, capped like one viewer, with each session's share (`keys`) kept until its callbacks settle.
+  // While a session's share fills the cap, the same session's new cleanup writes are dropped. Another session is never refused for them.
   function toRun(r, obj, kind, v) {
-    const c = r.c; if (c.dead) return false;
+    const c = r.c; if (c.dead || down) return false; // once the hub is stopping nothing goes to a run but the bye of hub-ws
     const s = JSON.stringify(obj), n = Buffer.byteLength(s);
     if (kind === 'cleanup') {
       if (v.cm + 1 > o.cleanupMsgs || v.cb + n > o.cleanupBytes) { drop(v.c, 4429, 'cleanup'); return false; }
-      const d = r.det.get(v.key); if (d && (d.m + v.cm + 1 > o.cleanupMsgs || d.b + v.cb + n > o.cleanupBytes)) return false;
+      const d = r.det.keys.get(v.key); if (d && (d.m + v.cm + 1 > o.cleanupMsgs || d.b + v.cb + n > o.cleanupBytes)) return false;
     }
     const b = buffered(c);
     if (kind === 'user') { if (b + n >= o.userMax) return false; }
@@ -141,13 +151,16 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   function settle(w) {
     if (w.done) return; w.done = true;
     if (!w.det) { w.v.cm--; w.v.cb -= w.n; w.v.pw.delete(w); return; }
-    const d = w.r.det.get(w.v.key); if (!d) return;
-    d.m--; d.b -= w.n; if (d.m <= 0) w.r.det.delete(w.v.key);
+    const D = w.r.det; if (w.r.gone) return;
+    D.m--; D.b -= w.n; const d = D.keys.get(w.v.key); if (!d) return;
+    d.m--; d.b -= w.n; if (d.m <= 0) D.keys.delete(w.v.key);
   }
   function detach(v) { // the viewer is gone: its pending cleanup writes move to the run's departed charge
     for (const w of [...v.pw]) {
       v.pw.delete(w); if (w.done || w.r.gone) continue;
-      w.det = true; const d = w.r.det.get(v.key) ?? { m: 0, b: 0 }; d.m++; d.b += w.n; w.r.det.set(v.key, d);
+      const D = w.r.det; // over the aggregate cap the write stays in flight but is not charged: never close the run for it
+      if (D.m + 1 > o.cleanupMsgs || D.b + w.n > o.cleanupBytes) { w.done = true; continue; }
+      w.det = true; D.m++; D.b += w.n; const d = D.keys.get(v.key) ?? { m: 0, b: 0 }; d.m++; d.b += w.n; D.keys.set(v.key, d);
     }
   }
   function sendViewers(r) {
@@ -157,8 +170,8 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
 
   // ---- sync slots: queued -> sent -> receiving -> retired; at most syncSlots sent/receiving hub-wide, one per viewer ----
   // A viewer takes the next sync only when its last snapshot is written and its socket has room for one maximum snapshot.
-  const snapRoom = Math.min(o.snapMax, o.textMax >> 1); // never more than half of the text room, so a small textMax (tests) still syncs
-  const snapOpen = v => !v.snapBusy && buffered(v.c) + snapRoom <= o.textMax;
+  const snapFull = o.snapMax + SNAP_STAMP; // the largest stamped snapshot (checkRelayLimits makes sure it fits in textMax)
+  const snapOpen = v => !v.snapBusy && buffered(v.c) + snapFull <= o.textMax;
   const alive = s => !s.r.gone && !s.v.gone && !s.r.c.dead && !s.v.c.dead;
   function pump() {
     if (down) return;
@@ -208,7 +221,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   // ---- run side ----
   function runReady(c) {
     if (down) return;
-    const r = { id: c.conn, c, hello: false, based: false, last: 0, tabs: new Map(), tomb: new Set(), links: new Map(), slots: new Set(), orphans: new Set(), pb: 0, nViewers: -1, gone: false, det: new Map() };
+    const r = { id: c.conn, c, hello: false, based: false, last: 0, tabs: new Map(), tomb: new Set(), links: new Map(), slots: new Set(), orphans: new Set(), pb: 0, nViewers: -1, gone: false, det: { m: 0, b: 0, keys: new Map() } };
     c.run = r; c.id = c.conn; runs.set(r.id, r);
     r.timer = setTimeout(() => { if (!r.based) { stats.runErrors++; drop(c, 4408, 'error'); } }, o.helloMs); r.timer.unref(); // no base in time
   }
@@ -216,7 +229,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     if (r.gone) return; r.gone = true; clearTimeout(r.timer); runs.delete(r.id);
     for (const s of [...r.slots]) retire(s, true);
     for (const [v, l] of [...r.links]) { for (const t of [...l.pend.keys()]) pendDel(l, t); v.links.delete(r); }
-    r.links.clear(); r.det.clear();
+    r.links.clear();
     if (r.based) {
       const msg = JSON.stringify({ t: 'run-removed', run: r.id, why: WHY.has(why) ? why : 'lost' });
       for (const v of [...viewers.values()]) if (v.seen.delete(r)) uiText(v, msg);
@@ -299,13 +312,15 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     snapshot(r, m) {
       if (!keysOk(m, ['t', 'sid', 'n', 'tabs', 'events']) || !isEp(m.sid) || !isEp(m.n)) bad();
       lists(m);
+      const msg = JSON.stringify({ t: 'snapshot', run: r.id, n: m.n, tabs: m.tabs, events: m.events });
+      if (Buffer.byteLength(msg) > snapFull) bad(4413); // re-serializing grew it past the stamped maximum (for example 1e20): fail closed
       const s = slots.get(m.sid);
       if (!s || s.r !== r || s.state !== 'sent') { stats.syncDrops++; return; }
       if (m.n !== r.last) bad();
       s.state = 'receiving';
       if (s.orphan || s.v.gone) return;
       s.l.live = true; s.v.snapBusy = true; // the gate opens when this write is done
-      uiText(s.v, JSON.stringify({ t: 'snapshot', run: r.id, n: m.n, tabs: m.tabs, events: m.events }), false, () => { s.v.snapBusy = false; pump(); });
+      uiText(s.v, msg, false, () => { s.v.snapBusy = false; pump(); }, true);
     },
     'sync-end'(r, m) {
       if (!keysOk(m, ['t', 'sid']) || !isEp(m.sid)) bad();
@@ -351,8 +366,9 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     const t = r.tabs.get(tabId);
     if (!t || t.blocked || t.ep !== ep) { stats.privacyDrops++; return; }
     let buf;
-    for (const l of targets) {
-      if (l.v.c.dead) continue;
+    for (const l of targets) { // a send can end a viewer and the run (reentrant): recheck before every offer
+      if (r.gone) return;
+      if (l.v.c.dead || l.v.gone || r.links.get(l.v) !== l) continue;
       if (fid <= (l.admit.get(tabId) ?? 0)) { stats.framesDropped++; continue; } // freshness: older than what this viewer already has
       l.admit.set(tabId, fid);
       buf ??= uiFrame(r, ep, seq, tabId, jpeg);
@@ -441,6 +457,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
       opts._test.seedN = (conn, n) => { runs.get(conn).last = n; };
       opts._test.seedSid = n => { sidSeq = n; };
       opts._test.seedViewer = n => { vSeq = n; };
+      opts._test.detCharged = conn => runs.get(conn).det.m;
       opts._test.slots = () => ({ active, slots: slots.size, queue: queue.length, k2: Math.max(0, ...[...slots.values()].map(s => s.k2.size)) });
       opts._test.inject = (viewer, run, tabId, f) => {
         const l = runs.get(run).links.get(viewers.get(viewer)), buf = uiFrame(runs.get(run), f.ep, f.seq ?? 0, tabId, f.jpeg);

@@ -12,7 +12,7 @@ import { acquireHubLock, HubBusyError } from './hub-lock.mjs';
 import { idleClock } from './single-instance.mjs';
 import { APP, HUB_PROTO, readHubInfo } from './hub-auth.mjs';
 import { createSockets, MAX_CONNECTIONS } from './hub-ws.mjs';
-import { RELAY_OPTS } from './hub-relay.mjs';
+import { RELAY_OPTS, checkRelayLimits } from './hub-relay.mjs';
 
 export const HUB_PORT = 3223;
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -60,16 +60,17 @@ function rawCheck(req, port) {
 
 const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
 
-/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_afterLock` and `_test` are test hooks. */
-export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _afterLock, _test, ...rest } = {}) {
+/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs; relay options (positive integers, see RELAY_OPTS in hub-relay.mjs). Anything else is ignored. `_writeMarker`, `_genKey`, `_afterLock`, `_afterSockets`, `_inCleanup` and `_test` are test hooks. */
+export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker, _genKey, _afterLock, _afterSockets, _inCleanup, _test, ...rest } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
   const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));
   const relay = Object.fromEntries(Object.keys(RELAY_OPTS).filter(k => rest[k] !== undefined).map(k => [k, posInt(k, rest[k])]));
+  checkRelayLimits(relay); // before the lock
   if (_test) relay._test = _test;
   const stats = {};
   posInt('idleMs', idleMs); posInt('checkMs', checkMs);
   const real = trustedDir(dir, { create: true });
-  const generation = crypto.randomBytes(16).toString('hex'), key = crypto.randomBytes(32); // before the lock: nothing can throw between taking it and the try
+  _genKey?.(); const generation = crypto.randomBytes(16).toString('hex'), key = crypto.randomBytes(32); // before the lock: nothing can throw between taking it and the try
   const info = path.join(real, 'ui.json');
   // Held until close(): only the holder writes or removes ui.json, so one found now is stale and is overwritten.
   const lock = await acquireHubLock(real);
@@ -83,6 +84,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
       rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound), _test),
       onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'), fatal: () => close('close'),
     });
+    _afterSockets?.();
     try { fs.unlinkSync(stopFile); } catch (e) { if (e.code !== 'ENOENT') throw e; } // a new generation starts clean
     const reply = (res, code, type, body, extra) => res.writeHead(code, { ...securityHeaders(bound), ...extra, ...(type && { 'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : '') }) }).end(body);
     const handler = (req, res) => {
@@ -116,7 +118,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, auth
     writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: key.toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
   } catch (e) {
     // The lock is released even when another cleanup step throws.
-    try { await sockets?.shutdown('close'); for (const c of conns) c.destroy(); server?.close(); server?.closeAllConnections?.(); }
+    try { await sockets?.shutdown('close'); _inCleanup?.(); for (const c of conns) c.destroy(); server?.close(); server?.closeAllConnections?.(); }
     finally { await lock.release(); }
     throw e;
   }

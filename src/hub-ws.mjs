@@ -24,13 +24,14 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
   const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
   const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
   const retiring = new Set(), tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
-  let pre = 0, down = false, hold = 0;
+  let pre = 0, down = false, stopping = false, hold = 0;
 
   const log = (kind, line) => { const n = performance.now(); if (n - (logged.get(kind) ?? -Infinity) >= 10000) { logged.set(kind, n); console.error(line); } };
   let relay; // created right after drop and kill, which it calls
   const drop = (c, code, why = '') => {
     if (c.dead) return; c.dead = true;
     relay.end(c, why); // synchronously, before the close frame: a revoked viewer leaves the runs first
+    if (stopping && c.role === 'ui') return; // the shutdown closes it after every run got its bye and its close call
     test?.trace?.('close ' + c.id + ' ' + code);
     try { c.ws.close(code, why); } catch {}
     const t = setTimeout(() => c.ws.terminate(), closeGraceMs); t.unref(); c.ws.once('close', () => clearTimeout(t));
@@ -73,9 +74,10 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (!f) return deny(c);
     const sel = selectProto(f.cp, HUB_RANGE);
     if (!sel) { send(c, serverProof(key, f, 0)); return drop(c, 4426); }
-    const k = c.role === 'run' ? 'r' : 'k';
-    if (seq[k] >= MAX_CONN) return drop(c, 1013, 'full'); // the next id would not fit r<9 digits>: refused before the ok
-    c.conn = k + (++seq[k]);
+    if (c.role === 'run') {
+      if (seq.r >= MAX_CONN) return drop(c, 1013, 'full'); // the next id would not fit r<9 digits>: refused before the ok
+      c.conn = 'r' + (++seq.r);
+    } else { seq.k = seq.k >= MAX_CONN ? 1 : seq.k + 1; c.conn = 'k' + seq.k; } // /ctl is never refused (an authenticated stop must work): its ids wrap
     send(c, serverProof(key, f, sel, c.conn));
     authenticated(c);
     if (c.role === 'run') relay.runReady(c);
@@ -193,8 +195,8 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
 
   /** Starts the shutdown: refuses new upgrades, says goodbye, waits closeGraceMs for the peers, then terminates the rest. */
   async function shutdown(reason) {
-    down = true; clearInterval(hb);
-    relay.stop(); // no sync starts; every run ends with "stop" (viewers hear run-removed) before any byes and closes
+    down = true; stopping = true; clearInterval(hb);
+    relay.stop(); // no sync starts; every run ends with "stop" (viewers hear run-removed) before any byes and closes; nothing else goes to a run
     const list = [...all], runs = list.filter(c => c.role === 'run'), rest = list.filter(c => c.role !== 'run');
     for (const c of runs) if (c.authed) { test?.trace?.('bye ' + c.id); try { send(c, { t: 'bye', reason }); } catch {} } // every bye, then the runs close, then the rest
     for (const c of [...runs, ...rest]) { test?.trace?.('shut ' + c.id); try { c.ws.close(c.role === 'ui' ? 4000 : 1001, c.role === 'ui' ? 'stopped' : ''); } catch {} }
