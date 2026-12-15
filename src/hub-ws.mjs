@@ -17,6 +17,9 @@ const dg = s => crypto.createHash('sha256').update(s).digest('hex');
 const rand = n => crypto.randomBytes(n).toString('base64url');
 const sleep = ms => new Promise(r => { const t = setTimeout(r, ms); t.unref(); });
 const parse = d => { try { return JSON.parse(d.toString('utf8')); } catch { return undefined; } };
+// The message kinds of the protocol (run -> hub and ctl -> hub): the only text a test hook ever sees from a peer.
+const KINDS = new Set(['run', 'base', 'tab', 'blocked', 'closed', 'event', 'snapshot', 'sync-end', 'took', 'released', 'lost', 'bye', 'ticket', 'show', 'stop']);
+const kindOf = d => { const t = parse(d)?.t; return typeof t === 'string' && KINDS.has(t) ? t : '?'; };
 const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
 
 /** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), `test` (hooks) and timing options. */
@@ -186,7 +189,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     ws.on('message', (data, isBinary) => {
       if (down || c.dead || ws.readyState !== WebSocket.OPEN) return;
       if (!c.authed) return preAuth(c, data, isBinary);
-      if (test?.trace && role !== 'ui') { let t = '?'; if (!isBinary) try { t = JSON.parse(data.toString('utf8')).t; } catch {} test.trace('in ' + role + ' ' + c.id + ' ' + (isBinary ? 'binary' : t)); }
+      if (test?.inbound && role !== 'ui') { try { test.inbound(role, isBinary ? 'binary' : kindOf(data)); } catch {} } // tests only: the role and an allowlisted kind, never ids or content
       if (role === 'ctl') return ctlCommand(c, data);
       relay.message(c, data, isBinary);
     });

@@ -19,7 +19,7 @@ const portGone = () => { throw new Error('e2ebot: --port was removed in 0.8: run
 const off = v => ['0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase());
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
-export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
+export function envOptions(rawEnv = process.env, { skipPort = false, index = true } = {}) { // index: read the runs index settings (E2EBOT_INDEX_PORT); mergeOptions turns it off in hub mode
   const env = withLegacyEnv(rawEnv, { skip: skipPort ? ['_PORT'] : [] });
   const o = {};
   if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = isLegacyLive() ? parsePort(env.E2EBOT_PORT) : portGone();
@@ -34,8 +34,8 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
   else if (off(env.E2EBOT_INTERACTIVE)) o.interactive = false; // an explicit "no": the demo then stays view only
   if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
-  if (rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
-  else if (isLegacyLive() && env.CI) o.indexPort = 0; // CI: no background index
+  if (index && rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
+  else if (index && isLegacyLive() && env.CI) o.indexPort = 0; // CI: no background index
   return o;
 }
 
@@ -46,7 +46,7 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
 export function mergeOptions(opts = {}, env = process.env) {
   const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
   // env is never spread: a copy of Windows' process.env would lose its case-insensitive lookups.
-  const eo = envOptions(env, { skipPort: own.port !== undefined });
+  const eo = envOptions(env, { skipPort: own.port !== undefined, index: isLegacyLive() }); // the index settings matter only to the old per-run server
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 

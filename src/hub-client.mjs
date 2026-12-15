@@ -118,9 +118,12 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   });
 
   // ---- wire out ---------------------------------------------------------------------------------------------------
-  function rawSend(cn, data, cb) { try { if (cn.ws.readyState === 1) cn.ws.send(data, cb ? err => cb(err) : undefined); } catch { loss(cn, 'send'); } }
+  function rawSend(cn, data, cb) { try { if (cn.ws.readyState === 1) cn.ws.send(data, cb ? err => cb(err) : undefined); else cb?.(new Error('not open')); } catch (e) { cb?.(e); loss(cn, 'send'); } }
   /** One text message. `m.n` (when present) is allocated only after the encoded size passed `cap`; false when it was skipped. */
-  function sendText(cn, m, cap) {
+  function sendText(cn, m, cap, cb) { // cb (optional): called once with the write's error, or none when the socket took it
+    const r = sendText0(cn, m, cap, cb); if (!r) cb?.(new Error('not sent')); return r;
+  }
+  function sendText0(cn, m, cap, cb) {
     if (cn.lost || cn.ws.readyState !== 1) return false;
     if (m.n === null) { // a delta: its n is allocated only after the size passed the cap
       if (Buffer.byteLength(JSON.stringify({ ...m, n: U32 })) > cap) return false; // skipped: no n used
@@ -129,7 +132,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     }
     const s = JSON.stringify(m), bytes = Buffer.byteLength(s);
     if (buffered(cn) + bytes > TEXT_MAX) { loss(cn, 'backlog'); return false; } // text is never skipped: terminate, then reconnect
-    rawSend(cn, s); return true;
+    rawSend(cn, s, cb); return true;
   }
   const winOpener = t => ({ ...(t.win ? { win: t.win } : {}), ...(t.opener ? { opener: t.opener } : {}) });
   const record = (tabId, p) => {
@@ -205,10 +208,10 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     while (rows.length && Buffer.byteLength(JSON.stringify({ ...head, tabs, events: rows })) > SNAP_MAX) rows = rows.slice(Math.ceil(rows.length / 8)); // oldest rows first
     return rows;
   };
-  function sendBase(cn) {
+  function sendBase(cn, cb) {
     for (const [id] of st.tabs) { const p = entry(cn, id); if (published(cn) < MAX_TABS) p.published = true; }
     const { tabs, rows } = project(cn);
-    return sendText(cn, { t: 'base', n: 0, tabs, events: fit({ t: 'base', n: 0 }, tabs, rows) }, SNAP_MAX);
+    return sendText(cn, { t: 'base', n: 0, tabs, events: fit({ t: 'base', n: 0 }, tabs, rows) }, SNAP_MAX, cb);
   }
   function answerSync(cn, sid) {
     const { tabs, rows } = project(cn);
@@ -228,6 +231,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   // ---- wire in ----------------------------------------------------------------------------------------------------
   function onMessage(cn, data, isBinary) {
     if (cn.lost || conn !== cn) return;
+    if (!cn.based) { cn.hold.push([data, isBinary]); return; } // until the base write completed: nothing is answered
     cn.seen = Date.now();
     if (isBinary) return hubBad(cn);
     let m; try { m = JSON.parse(data.toString('utf8')); } catch { return hubBad(cn); }
@@ -274,7 +278,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   function dropFrames(cn) { cn.pend.clear(); cn.pendBytes = 0; cn.last.clear(); st.clearFrames(); }
   /** The one terminal handler of a connection (idempotent). */
   function loss(cn, cause, code) {
-    if (cn.lost) return; cn.lost = true;
+    if (cn.lost) return; cn.lost = true; cn.why = { cause, code };
     clearInterval(cn.ping); clearInterval(cn.flusher); clearInterval(cn.watch);
     const wasCurrent = conn === cn;
     try { cn.ws.terminate(); } catch {}
@@ -309,6 +313,9 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     };
     p.on('exit', onExit); child.procs.add(p); p._onExit = onExit;
   }
+  // A connection that ended during its own adoption: the driver (not loss()) applies the cause-specific delay and does not spawn before it.
+  const delayOf = w => (w?.code === 4010 || w?.cause === 'counter' || w?.cause === 'backlog' ? 0 : T.backoffMs);
+  const failed = cn => (cn.why ? { after: delayOf(cn.why) } : false);
   async function attempt(id) {
     const ac = attemptAbort = new AbortController();
     let cn = null; const early = []; // messages that arrive in the same read as the auth answer wait for the connection
@@ -317,19 +324,20 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       if (closed || loopId !== id || attemptAbort !== ac || ac.signal.aborted) { r.ws.terminate(); return false; } // not current any more
       if (lostGen && readStopped(realDir).has(lostGen)) { r.ws.terminate(); logOnly('stopped'); return false; }
       cn = adopt(r);
-      if (!cn.based) { // a failed adoption (loss() ran): a queued `bye stop` still stops this run
-        if (!closed && early.some(([d, b]) => !b && isByeStop(d))) logOnly('stopped');
-        return false;
+      const based = await cn.wrote;
+      if (!based) { // a failed adoption (loss() ran): a queued `bye stop` still stops this run
+        if (!closed && (early.some(([d, b]) => !b && isByeStop(d)) || cn.hold.some(([d, b]) => !b && isByeStop(d)))) logOnly('stopped');
+        return failed(cn);
       }
-      for (const [d, b] of early.splice(0)) onMessage(cn, d, b);
-      return !cn.lost; // a terminal message that came with the proof ended this connection: the active driver goes on, no false success
+      for (const [d, b] of [...early.splice(0), ...cn.hold.splice(0)]) onMessage(cn, d, b);
+      return cn.lost ? failed(cn) : true; // a terminal message that came with the proof ended this connection: the active driver gets its cause
     } catch (e) {
       if (e instanceof HubProtoError) { const [a, b] = e.serverRange ?? ['?', '?']; logOnly(`speaks protocol ${a}-${b}, this run ${HUB_RANGE[0]}-${HUB_RANGE[1]}`); }
       return false;
     }
   }
   function adopt({ ws, conn: wire, info }) {
-    const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, id: ++connSeq, viewers: new Set(), order: 0, ready: false, lost: false, based: false, seen: Date.now(), byeStop: false };
+    const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, id: ++connSeq, viewers: new Set(), order: 0, ready: false, lost: false, based: false, hold: [], seen: Date.now(), byeStop: false };
     conn = cn; if (T0.keepConn) lastCn = cn; setViewers(0);
     ws.on('close', code => loss(cn, 'close', code)); ws.on('error', () => loss(cn, 'error'));
     ws.on('ping', () => { cn.seen = Date.now(); }); ws.on('pong', () => { cn.seen = Date.now(); });
@@ -340,9 +348,13 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     rawSend(cn, JSON.stringify(hello));
     cn.ready = true;
     T0.beforeBase?.(cn); // test hook
-    if (!sendBase(cn) || cn.lost) { loss(cn, 'base'); return cn; } // a failed adoption (cn.based false) stays in the retry loop
-    cn.based = true; lostGen = null; setState('connected'); drive.backoff = 0;
-    log(`${runId} streaming to the e2ebot UI on 127.0.0.1:${info.port}`);
+    // The adoption commits only when the base write completed (its callback): a failed write leaves the lost generation (and its stop marker) in force.
+    cn.wrote = new Promise(res => { if (!sendBase(cn, err => res(!err)) || cn.lost) { loss(cn, 'base'); res(false); } }).then(ok => {
+      if (!ok || cn.lost || conn !== cn) { loss(cn, 'base'); return false; }
+      cn.based = true; lostGen = null; setState('connected'); drive.backoff = 0;
+      log(`${runId} streaming to the e2ebot UI on 127.0.0.1:${info.port}`);
+      return true;
+    });
     return cn;
   }
   async function drive(initial = 0) {
@@ -352,7 +364,8 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       for (let first = true; !closed && loopId === id && state !== 'log-only'; first = false) {
         if (lostGen && readStopped(realDir).has(lostGen)) return logOnly('stopped');
         if (child.graceUntil > Date.now() && !first) { await sleep(Math.min(T.backoffMs, child.graceUntil - Date.now())); if (closed || loopId !== id) break; }
-        if (await attempt(id)) return;
+        const r = await attempt(id); if (r === true) return;
+        if (r && r.after !== undefined) { if (closed || loopId !== id || state === 'log-only') break; if (r.after) await sleep(r.after * (1 + Math.random() * 0.25)); if (closed || loopId !== id) break; continue; }
         if (closed || loopId !== id || state === 'log-only') break;
         if (starts < T.budget) {
           if (!child.outstanding && Date.now() >= child.graceUntil) { startHub(lostGen); starts++; }

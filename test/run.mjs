@@ -255,7 +255,7 @@ test('b3 r2 #8 close: the sweep after a pending prepare finishes before close() 
   const fh = await fhRun((ws, i) => i === 1 && ws.on('message', d => { if (JSON.parse(d.toString()).t === 'base') ws.send(JSON.stringify({ t: 'take', viewer: 'v1', rq: 1, tabId: 'tab1', ep: 0 })); }));
   const live = createHubClient({ dir: fh.dir, interactive: true, log: () => {}, timing: fastT, _spawn: () => fakeProc() }); const at = { prepare: 0, prepDone: 0, rel: [] };
   live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' });
-  live.onInput('tab1', async ev => { if (ev.kind === 'prepare') { at.prepare++; await sleep(1900); at.prepDone = Date.now(); return 'ok'; } if (ev.kind === 'release') { await sleep(600); at.rel.push(Date.now()); } return true; });
+  live.onInput('tab1', async ev => { if (ev.kind === 'prepare') { at.prepare++; await sleep(1000); at.prepDone = Date.now(); return 'ok'; } if (ev.kind === 'release') { await sleep(300); at.rel.push(Date.now()); } return true; });
   try {
     await live.listen(); await until(() => at.prepare === 1, 4000, 'a take is preparing');
     await live.close(); const closedAt = Date.now();
@@ -270,6 +270,30 @@ test('b3 r2 #9 envOptions keeps E2EBOT_INDEX_PORT and E2EBOT_ORIGINS in default 
     assert.equal(o.indexPort, 4000, 'index port read in hub mode'); assert.equal(o.origins, 'http://127.0.0.1:8080', 'origins read in hub mode');
     assert.throws(() => envOptions({ E2EBOT_INDEX_PORT: 'x' }, { skipPort: true }), /invalid port/);
   } finally { if (old === undefined) delete process.env.E2EBOT_LEGACY_LIVE; else process.env.E2EBOT_LEGACY_LIVE = old; }
+});
+
+test('b3 r3 #4 E2EBOT_INDEX_PORT is read only where the index lives: hub-mode mergeOptions, CLI run, liveView and the fixture ignore a bad value; legacy mode, watch and a direct __runs-serve use it', async () => {
+  const old = process.env.E2EBOT_LEGACY_LIVE; delete process.env.E2EBOT_LEGACY_LIVE;
+  try {
+    assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: 'x' }).indexPort, undefined, 'hub mode: not parsed');
+    assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: '4000' }).indexPort, undefined, 'hub mode: not even a valid value');
+    const dir = hubDir(), script = path.join(dir, 's.mjs'); fs.writeFileSync(script, 'export default async () => { console.log("RAN"); };\n');
+    const r = await cli(['run', '--no-ui', script], { E2EBOT_LEGACY_LIVE: '', E2EBOT_STATE_DIR: dir, E2EBOT_INDEX_PORT: 'x' }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /RAN/);
+    const fh = await fhRun(() => {}); const keep = process.env.E2EBOT_STATE_DIR; process.env.E2EBOT_STATE_DIR = fh.dir; process.env.E2EBOT_INDEX_PORT = 'x';
+    try {
+      const v = await liveView(null, { open: false, log: () => {} }); assert.ok(v.live, 'liveView starts with a bad E2EBOT_INDEX_PORT'); await v.close?.();
+      let on = null; await e2eFixtures.e2ebotLive[0]({ e2ebot: { open: false }, e2eBot: undefined }, async v2 => { on = v2 !== null; return undefined; }, { parallelIndex: 0 }); assert.equal(on, true, 'the fixture starts');
+    } finally { delete process.env.E2EBOT_INDEX_PORT; if (keep === undefined) delete process.env.E2EBOT_STATE_DIR; else process.env.E2EBOT_STATE_DIR = keep; await fh.stop(); }
+    process.env.E2EBOT_LEGACY_LIVE = '1';
+    assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: '4000' }).indexPort, 4000, 'legacy mode keeps it'); assert.throws(() => mergeOptions({}, { E2EBOT_INDEX_PORT: 'x' }), /invalid port/);
+  } finally { if (old === undefined) delete process.env.E2EBOT_LEGACY_LIVE; else process.env.E2EBOT_LEGACY_LIVE = old; }
+  // watch and a direct __runs-serve still use it
+  const w = await cli(['watch', '--no-open'], { E2EBOT_INDEX_PORT: 'x' }); assert.equal(w.status, 2); assert.match(w.stderr, /invalid port/);
+  const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
+  try {
+    const d = await cli(['__runs-serve'], { E2EBOT_INDEX_PORT: String(hold.address().port), E2EBOT_RUNS_IDLE_MS: '600000' });
+    assert.equal(d.status, 1, 'a direct __runs-serve with no argv port takes the env port (held: it fails)'); assert.match(d.stderr, /in use|EADDRINUSE/);
+  } finally { await new Promise(r => hold.close(r)); }
 });
 
 test('parsePort, parseOrigins, envOptions, splitList', () => {
@@ -2101,17 +2125,19 @@ test('t', async ({ e2ebotLive }) => { const d = process.env.E2EBOT_STATE_DIR + '
 });
 
 // ---- hub ---------------------------------------------------------------------------------------------------------
-// Watchdog: the suite always ends. A hung test (a promise that never settles, a server left open) would keep the process alive for ever.
-setTimeout(() => { console.error('test/run.mjs: suite watchdog (30 min): a test hangs'); process.exit(1); }, 30 * 60 * 1000).unref();
 const hubDirs = new Set([fs.realpathSync(STATE)]);
 const hubDir = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-hub-')); fs.chmodSync(d, 0o700); hubDirs.add(fs.realpathSync(d)); return d; };
-// No `__hub-serve` of this suite (its --state-dir is one of our temp dirs) may outlive the suite: fail, then kill it.
-after(() => {
-  const ps = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n').filter(l => l.includes('__hub-serve'));
-  const left = ps.map(l => ({ pid: Number(l.trim().split(/\s+/)[0]), cmd: l })).filter(x => { const m = x.cmd.match(/--state-dir[= ](\S+)/); if (!m) return false; try { return hubDirs.has(fs.realpathSync(m[1])); } catch { return hubDirs.has(m[1]); } });
-  for (const x of left) { try { process.kill(x.pid); } catch {} }
-  assert.deepEqual(left.map(x => x.cmd), [], 'a real __hub-serve of this suite outlived it');
-});
+// No `__hub-serve` of this suite (its --state-dir is one of our temp dirs) may outlive the suite: signal it, wait for it to exit (SIGKILL after 3 s), and report what was left.
+async function endOfSuiteScan() {
+  const scan = () => execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n').filter(l => l.includes('__hub-serve')).map(l => ({ pid: Number(l.trim().split(/\s+/)[0]), cmd: l })).filter(x => { const m = x.cmd.match(/--state-dir[= ](\S+)/); if (!m) return false; try { return hubDirs.has(fs.realpathSync(m[1])); } catch { return hubDirs.has(m[1]); } });
+  const left = scan(); for (const x of left) { try { process.kill(x.pid); } catch {} }
+  const gone = async ms => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (!left.some(x => { try { process.kill(x.pid, 0); return true; } catch { return false; } })) return true; await new Promise(r => setTimeout(r, 50)); } return false; };
+  if (!await gone(3000)) { for (const x of left) { try { process.kill(x.pid, 'SIGKILL'); } catch {} } await gone(3000); }
+  return left.map(x => x.cmd);
+}
+// Watchdog: the suite always ends. A hung test (a promise that never settles, a server left open) would keep the process alive for ever; it still runs the scan first.
+setTimeout(async () => { console.error('test/run.mjs: suite watchdog (30 min): a test hangs'); const left = await endOfSuiteScan().catch(() => []); if (left.length) console.error('test/run.mjs: __hub-serve left behind and killed: ' + left.join(' | ')); process.exit(1); }, 30 * 60 * 1000).unref();
+after(async () => { assert.deepEqual(await endOfSuiteScan(), [], 'a real __hub-serve of this suite outlived it'); });
 
 const hubGet = (port, { method = 'GET', url = '/', headers = {}, host = `127.0.0.1:${port}` } = {}) => new Promise((res, rej) => {
   const r = http.request({ host: '127.0.0.1', port, method, path: url, headers: { ...headers, host } }, m => { let b = ''; m.on('data', d => { b += d; }); m.on('end', () => res({ status: m.statusCode, headers: m.headers, body: b })); });
@@ -2520,6 +2546,32 @@ test('hub: CLI __hub-serve starts, stops on SIGTERM and stays out of --help', { 
     assert.doesNotMatch(execFileSync(process.execPath, [path.join(ROOT, 'bin/e2ebot.mjs'), '--help'], { encoding: 'utf8' }), /__hub/);
   } finally { p.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('b3 r3 #1 the shipped CLI ignores E2EBOT_HUB_TRACE: a hub started with it writes no trace file, however much it relays', { skip: process.platform === 'win32' && 'SIGTERM' }, async () => {
+  const dir = hubDir(), file = path.join(dir, '..', 'trace-' + process.pid + '.txt'); fs.rmSync(file, { force: true });
+  const p = spawn(process.execPath, [BIN, '__hub-serve', '--port', '0'], { env: { ...process.env, E2EBOT_STATE_DIR: dir, E2EBOT_HUB_TRACE: file }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = ''; p.stderr.on('data', d => { err += d; }); const exited = new Promise(r => p.on('exit', (c, s) => r({ c, s })));
+  try {
+    await until(() => /\[e2ebot\] hub on http/.test(err), 8000, 'hub line'); const hub = { port: readHubInfo(dir).port };
+    const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); r.send({ t: 'event', n: 1, tabId: 't1', ep: 0, ev: { type: 'SECRET-PAYLOAD' } });
+    const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); k.ws.send('{"t":"ticket"}'); await sleep(300); k.ws.close(); r.ws.close();
+    assert.equal(fs.existsSync(file), false, 'no trace file: ' + (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').slice(0, 200) : ''));
+    p.kill('SIGTERM'); await exited;
+  } finally { p.kill('SIGKILL'); fs.rmSync(file, { force: true }); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('b3 r3 #1 the inbound hook gets only the role and an allowlisted kind: "?" for anything else, "binary" for binary; /run and /ctl each have a positive control', () => relayHub(async (hub, dir) => {
+  const seen = []; inboundSeen = (role, kind) => seen.push([role, kind]);
+  const runOnce = async raw => { const r = await fakeRun(hub, dir, { hello: false }); r.ws.send(raw, { binary: raw instanceof Buffer }); await within(r.closed, 3000, 'closed'); };
+  await runOnce('{"t":{"a":1}}'); await runOnce('{"t":5}'); await runOnce('{"t":"x\\n y"}'); await runOnce('{"t":"nope"}'); await runOnce('{"x":1}'); await runOnce(Buffer.from([1, 2, 3]));
+  assert.deepEqual(seen.splice(0), [['run', '?'], ['run', '?'], ['run', '?'], ['run', '?'], ['run', '?'], ['run', 'binary']], 'never the raw value');
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); await until(() => seen.length >= 2, 3000, 'run positive control');
+  assert.deepEqual(seen.splice(0).map(x => x.join(' ')), ['run run', 'run base'], '/run alone produces its lines'); r.ws.close(); await r.closed; seen.length = 0;
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} }); k.ws.send('{"t":"ticket"}'); await until(() => seen.length === 1, 3000, 'ctl positive control');
+  assert.deepEqual(seen.splice(0), [['ctl', 'ticket']], '/ctl alone produces its line'); k.ws.send('{"t":["x"]}'); await until(() => seen.length === 1, 3000, 'ctl bad kind');
+  assert.deepEqual(seen, [['ctl', '?']]); const u = await fakeUi(hub, dir); u.send({ t: 'nope' }); await sleep(200); assert.ok(seen.every(x => x[0] !== 'ui'), 'the UI role is never reported'); inboundSeen = null;
+}, { _test: { inbound: (role, kind) => inboundSeen?.(role, kind) } }));
+let inboundSeen;
 
 // ---- hub sockets -------------------------------------------------------------------------------------------------
 const WSKEY = 'dGhlIHNhbXBsZSBub25jZQ==';
@@ -3872,12 +3924,29 @@ test('b3 r2 #1 cast identity: a frame delivered by the listener of a retired cas
   try {
     await page.evaluate(() => { let n = 0; window.__anim = setInterval(() => { document.body.style.background = 'rgb(' + (n++ % 200) + ',10,10)'; }, 30); });
     await until(() => live.frames.some(f => f.tok?.conn === 1), 8000, 'frames of the first cast');
-    const rec = T.rec(page), old = rec.cdp.listeners('Page.screencastFrame');
+    const rec = T.rec(page), oldCdp = rec.cast.cdp, old = oldCdp.listeners('Page.screencastFrame');
     conn = 2; await until(() => live.frames.some(f => f.tok?.conn === 2), 8000, 'the recast frames carry the new connection');
-    await page.evaluate(() => clearInterval(window.__anim)); await rec.cdp.send('Page.stopScreencast'); await sleep(400); // only our marker frames reach the listeners now
+    await page.evaluate(() => clearInterval(window.__anim)); await rec.cast.cdp.send('Page.stopScreencast'); await sleep(400); // only our marker frames reach the listeners now
     for (const l of old) l(markFrame('OLD')); await sleep(200);
     assert.equal(hasMark(live, 'OLD').length, 0, 'a retired cast listener delivered a frame');
-    for (const l of rec.cdp.listeners('Page.screencastFrame')) l(markFrame('NEW', 0)); await until(() => hasMark(live, 'NEW').length === 1, 2000, 'a frame of the current cast passes');
+    for (const l of rec.cast.cdp.listeners('Page.screencastFrame')) l(markFrame('NEW', 0)); await until(() => hasMark(live, 'NEW').length === 1, 2000, 'a frame of the current cast passes');
+    assert.equal(hasMark(live, 'NEW')[0].tok.conn, 2);
+  } finally { await att.detach(); await ctx.close(); }
+});
+
+test('b3 r3 #2 each cast has its own CDP session: after a reconnect the late frame on cast A\'s session is dropped and A is detached; a fresh frame on cast B passes', async () => {
+  const live = stubLive(); let conn = 1; live.castToken = () => ({ conn, ep: 0 }); const T = {};
+  const ctx = await browser.newContext(), att = await attachLive(ctx, { live, fallbackShots: false, _test: T }), page = await ctx.newPage(); await page.goto(BASE + '/ok'); await att.ready(page);
+  try {
+    await page.evaluate(() => { let n = 0; window.__anim = setInterval(() => { document.body.style.background = 'rgb(' + (n++ % 200) + ',10,10)'; }, 30); });
+    await until(() => live.frames.some(f => f.tok?.conn === 1), 8000, 'frames of cast A');
+    const rec = T.rec(page), A = rec.cast.cdp; assert.notEqual(A, rec.cdp, 'the cast has a dedicated session, not the setup session');
+    let aDetached = 0; const det = A.detach.bind(A); A.detach = (...a) => { aDetached++; return det(...a); };
+    conn = 2; await until(() => live.frames.some(f => f.tok?.conn === 2), 8000, 'cast B frames carry the new connection');
+    const B = rec.cast.cdp; assert.notEqual(B, A, 'cast B has its own session'); await until(() => aDetached > 0, 3000, 'A is detached');
+    await page.evaluate(() => clearInterval(window.__anim)); await sleep(400);
+    A.emit('Page.screencastFrame', markFrame('OLD', 0)); await sleep(200); assert.equal(hasMark(live, 'OLD').length, 0, 'a late frame on the retired cast session was delivered');
+    await B.send('Page.stopScreencast'); await sleep(300); B.emit('Page.screencastFrame', markFrame('NEW', 0)); await until(() => hasMark(live, 'NEW').length === 1, 2000, 'a frame on the live cast session passes');
     assert.equal(hasMark(live, 'NEW')[0].tok.conn, 2);
   } finally { await att.detach(); await ctx.close(); }
 });
@@ -3943,20 +4012,24 @@ test('input: after a block the release still ends the buttons; new input on the 
 }));
 
 // A spy over every CDP session opened after `arm()`: records the order of Input.* and the fence; `fail(pred)` rejects matches.
-const spyCdp = ctx => {
+const spyCdp = (ctx, T) => { // cast sessions (T.castNext, set by attach.mjs just before it creates one) are not numbered: session 1 is the setup session, 2 the first input session
+
   const calls = [], rules = [], delays = [], createDelays = [], detaches = []; const orig = ctx.newCDPSession.bind(ctx); let armed = false, sessions = 0, made = 0;
-  ctx.newCDPSession = async p => { if (!armed) return orig(p); const n = ++made; const cd = createDelays.map(f => f(n)).find(Boolean); if (cd) await sleep(cd); const s = await orig(p); const me = ++sessions, send = s.send.bind(s), det = s.detach.bind(s);
+  ctx.newCDPSession = async p => { if (T?.castNext) { T.castNext = false; return orig(p); } if (!armed) return orig(p); const n = ++made; const cd = createDelays.map(f => f(n)).find(Boolean); if (cd) await sleep(cd); const s = await orig(p); const me = ++sessions, send = s.send.bind(s), det = s.detach.bind(s);
     s.detach = (...a) => { detaches.push(me); return det(...a); };
     s.send = (m, a) => { calls.push([me, m, a?.type ?? a?.expression]); if (rules.some(r => r(m, a, me))) return Promise.reject(new Error('spy reject')); const d = delays.map(f => f(m, a, me)).find(Boolean); return d ? sleep(d).then(() => send(m, a)) : send(m, a); }; return s; };
   return { calls, rules, delays, createDelays, detaches, arm: () => { armed = true; }, get sessions() { return sessions; } };
 };
 const spyCase = async fn => {
-  const live = stubLive(), ctx = await browser.newContext(), spy = spyCdp(ctx), T = {}; spy.arm();
+  const live = stubLive(), ctx = await browser.newContext(), T = {}, spy = spyCdp(ctx, T); spy.arm();
   const att = await attachLive(ctx, { live, fallbackShots: false, _test: T }), page = await ctx.newPage(); await page.goto(BASE + '/input'); await att.ready(page);
   await page.evaluate(() => { window.__log = []; for (const t of ['mousedown', 'mouseup', 'keydown', 'keyup']) addEventListener(t, e => window.__log.push(t + ':' + (e.key || e.button)), true); });
   await until(() => live.frames.at(-1)?.v, 6000, 'frame'); const h = [...live.handlers.values()].at(-1), view = () => live.frames.at(-1).v;
   try { await fn({ live, page, att, rec: () => T.rec(page), h, spy, view, log: () => page.evaluate(() => window.__log.slice()), mouse: (action, x = {}) => h({ kind: 'mouse', action, button: 'left', x: 0.1, y: 0.1, seq: 1, clicks: 1, view: view(), ...x }) }); }
-  finally { await Promise.race([att.detach(), sleep(20000)]); await Promise.race([ctx.close(), sleep(10000)]); } // bounded: a stuck detach must fail the test, never hang the suite
+  finally { // bounded: a stuck detach or close fails the test, never hangs the suite; the timers are cleared
+    const cap = (p, ms, what) => { let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what + ' timed out')), ms); })]).finally(() => clearTimeout(t)); };
+    await cap(att.detach(), 20000, 'detach'); await cap(ctx.close(), 10000, 'context close');
+  }
 };
 
 test('input: a cleanup round sends the ups first, then the fence, in that order', () => spyCase(async ({ h, mouse, spy }) => {
@@ -3989,6 +4062,15 @@ test('b3 r2 #3c input: detach during a recovery waits for it: the recovery sessi
   await h({ kind: 'prepare' }); await mouse('down'); spy.rules.push((m, a, s) => s === 2 && m === 'Input.dispatchMouseEvent' && a.type === 'mouseReleased'); spy.createDelays.push(n => (n === 3 ? 500 : 0));
   const rel = h({ kind: 'release' }); await until(() => spy.detaches.includes(2), 3000, 'recovery started (the input session detached)');
   await att.detach(); assert.ok(spy.calls.some(c => c[0] === 3 && c[2] === 'mouseReleased'), 'the up reached the recovery session before detach resolved: ' + JSON.stringify(spy.calls.map(c => c.slice(0, 1).concat(c[2])))); await rel;
+}));
+
+test('b3 r3 #3 disposal joins the one input barrier under one deadline: a replacement session that arrives after the disposal deadline is detached, inp.cdp stays null, no CDP session stays attached', () => spyCase(async ({ h, mouse, spy, rec, att }) => {
+  await h({ kind: 'prepare' }); await mouse('down'); spy.rules.push((m, a, s) => s === 2 && m === 'Input.dispatchMouseEvent' && a.type === 'mouseReleased'); spy.createDelays.push(n => (n === 3 ? 4600 : 0));
+  const inp = rec().in, rel = h({ kind: 'release' }); await until(() => spy.detaches.includes(2), 3000, 'recovery started');
+  const t0 = Date.now(); await att.detach(); assert.ok(Date.now() - t0 < 4600, 'disposal ended under its own deadline, not at the late session');
+  await rel; await until(() => spy.sessions >= 3, 8000, 'the late session arrived'); await sleep(400);
+  assert.equal(inp.cdp, null, 'the late session was never installed'); assert.ok(spy.detaches.includes(3), 'the late session was detached');
+  assert.deepEqual([...new Set(spy.detaches)].sort(), [1, 2, 3].filter(n => spy.detaches.includes(n)), 'only known sessions'); assert.ok([1, 2, 3].every(n => spy.detaches.includes(n)), 'every input and setup session is detached: ' + spy.detaches);
 }));
 
 test('input: when recovery fails too, the tab is view-only (unavailable) and refuses prepare', () => spyCase(async ({ h, mouse, spy, live }) => {
@@ -4210,6 +4292,20 @@ test('b3 #9 close: a take while closing and a prepare pending when close starts 
   assert.equal(q.replies.find(m => m.t === 'took').ok, false, 'no grant'); assert.equal(q.c.ownerOf('t1'), null);
 });
 
+test('b3 r3 #6a close sweep: a prepare that settled during the first sweep is still followed by a second sweep', async () => {
+  const q = ctlRig(); const g = defer(); let sweeps = 0; q.st.call = async (id, ev) => { if (ev.kind === 'prepare') { await g.p; return 'ok'; } return true; };
+  const tk = q.c.take(q.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); await sleep(20); q.setDown(true);
+  q.st.hasHandler = () => { if (++sweeps === 1) g.res(); return true; }; // the prepare settles inside the first sweep
+  await q.c.revokeAll('close'); await tk; assert.equal(sweeps, 2, 'the second sweep ran for the prepare pending at entry');
+});
+
+test('b3 r3 #6b close sweep: a second sweep slower than the outer deadline reports timeout and revokeAll ends inside the deadline', async () => {
+  const q = ctlRig(); const g = defer(); let sweeps = 0; q.st.call = async (id, ev) => { if (ev.kind === 'prepare') { await g.p; return 'ok'; } await sleep(3000); return true; };
+  const tk = q.c.take(q.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); await sleep(20); q.setDown(true);
+  q.st.hasHandler = () => { if (++sweeps === 1) g.res(); return true; };
+  const t0 = Date.now(); const r = await q.c.revokeAll('close', 400); await tk; assert.equal(r, 'timeout'); assert.ok(Date.now() - t0 < 700, 'inside the outer deadline: ' + (Date.now() - t0));
+});
+
 test('b3 #10 the revocation audit reaches the log even when the connection is gone; a takeover is busy at once', async () => {
   const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.drop(); await r.c.revoke('t1', 'loss');
   assert.ok(r.events.some(e => e.type === 'node:input' && e.kind === 'release'), 'audit written: ' + JSON.stringify(r.events));
@@ -4377,6 +4473,65 @@ test('b3 r2 #12d --replaces: a child that must replace a generation stopped on p
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ---- B3 round 3 gap tests (items of the second review that had no test) ------------------------------------------------
+test('b3 r3 #8a hub mode: tabIdOf names the id the hub shows, and a real window.open popup carries its opener as that id', () => clientWith(async (live, hub, dir) => {
+  const ctx = await browser.newContext(), att = await attachLive(ctx, { live, fallbackShots: false });
+  try {
+    const p1 = await ctx.newPage(); await p1.goto(BASE + '/ok'); const a = att.tabIdOf(p1);
+    const [pop] = await Promise.all([ctx.waitForEvent('page'), p1.evaluate(u => { window.open(u); }, BASE + '/ok')]); await pop.waitForLoadState(); const c = att.tabIdOf(pop);
+    assert.ok(a && c && a !== c, 'ids ' + a + ' ' + c);
+    const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot' && m.tabs.some(t => t.tabId === c && t.opener)); const snap = u.of('snapshot').at(-1);
+    assert.equal(snap.tabs.find(t => t.tabId === c).opener, a, 'the popup names its opener by the mapped id'); assert.ok(snap.tabs.some(t => t.tabId === a), 'the opener is a tab of the hub'); stop(u);
+  } finally { await att.detach(); await ctx.close(); }
+}, { idleMs: 60000 }));
+
+let full8b = false;
+test('b3 r3 #8b graceful close with a pending frame: pending bytes 0 and the caches are empty', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await liveUi(hub, dir, r); full8b = true; // the viewer socket is full: the frame stays pending
+  try { r.bin(wireFrame(1, 0, 1, 1, 0, 't1', 100)); await until(() => hub.stats.pendingBytes > 0, 2000, 'a pending frame'); await hub.close(); assert.equal(hub.stats.pendingBytes, 0, 'no pending bytes after the graceful close'); assert.equal(u.frames.length, 0, 'the pending frame was never flushed'); }
+  finally { full8b = false; stop(r, u); }
+}, { flushMs: 50, _test: { buffered: () => (full8b ? 1 << 20 : 0) } }));
+
+test('b3 r3 #8c sync slot limit 1: the follow-up sync after sync-end goes out only because the slot was retired', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const a = await fakeUi(hub, dir); await until(() => r.sids.length === 1, 3000, 'first sync');
+  const b = await fakeUi(hub, dir); await sleep(150); assert.equal(r.sids.length, 1, 'the slot is taken');
+  r.send({ t: 'snapshot', sid: r.sids[0], n: r.n, tabs: [], events: [] }); r.send({ t: 'sync-end', sid: r.sids[0] });
+  await until(() => r.sids.length === 2, 3000, 'the follow-up goes out after the retire'); assert.equal(hub.stats.syncs, 2); stop(a, b, r);
+}, { syncSlots: 1, syncMs: 60000 }));
+
+test('b3 r3 #8d the hub accepts the sync-end sid (hub side): the sync is retired and the run stays up', () => relayHub(async (hub, dir) => {
+  const r = await fakeRun(hub, dir, { tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir); await until(() => r.sids.length === 1, 3000, 'sync');
+  r.send({ t: 'snapshot', sid: r.sids[0], n: r.n, tabs: [], events: [] }); await u.wait(m => m.t === 'snapshot'); r.send({ t: 'sync-end', sid: r.sids[0] });
+  await sleep(200); assert.equal(hub.stats.syncDrops, 0, 'the sid was known to the hub'); assert.equal(r.ws.readyState, WebSocket.OPEN, 'the run stays up'); r.send({ t: 'sync-end', sid: r.sids[0] }); await until(() => hub.stats.syncDrops === 1, 2000, 'a repeated sid is a counted drop'); stop(u, r);
+}, { syncMs: 60000 }));
+
+test('b3 r3 #8e a stopped.json with an extra key is repaired at the stop: the marker names the generation and --replaces exits 76', async () => {
+  const dir = hubDir(); try {
+    const hub = await startHub({ dir, port: 0 }); const gen = hub.generation; writePrivateJson(path.join(dir, 'stopped.json'), { list: [], extra: 1 });
+    const k = await connectHub({ dir, role: 'ctl', path: '/ctl' }); k.ws.send('{"t":"stop","reason":"cli"}'); await hub.closed;
+    assert.ok(readStopped(dir).has(gen), 'the marker names the stopped generation');
+    const r = await exec([BIN, '__hub-serve', '--state-dir', dir, '--replaces', gen], { env: { E2EBOT_HUB_PORT: '0' }, timeout: 15000 }); assert.equal(r.status, 76, 'status ' + r.status + ' ' + r.stderr);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('b3 r3 #8f starter race: two runs with no hub give two spawn attempts and one hub; the loser exits 75', async () => {
+  const dir = hubDir(); let hub; const procs = [];
+  try {
+    const spawns = []; const sp = () => { spawns.push(Date.now()); const p = spawn(process.execPath, [BIN, '__hub-serve', '--state-dir', dir], { env: { ...process.env, E2EBOT_HUB_PORT: '0' }, stdio: 'ignore', detached: true }); procs.push(p); p.unref(); return p; };
+    const exits = []; const mk = id => createHubClient({ dir, runId: id, interactive: false, log: () => {}, timing: fastT, _spawn: () => { const p = sp(); p.on('exit', c => exits.push(c)); return p; } });
+    const a = mk('race-a'), b = mk('race-b'); await Promise.all([a.listen(), b.listen()]);
+    await until(() => a.hub.state === 'connected' && b.hub.state === 'connected', 15000, 'both connected'); await until(() => exits.length >= spawns.length - 1, 5000, 'losers exited');
+    assert.equal(spawns.length, 2, 'two spawn attempts'); assert.deepEqual(exits, [75], 'the loser exits 75'); assert.ok(readHubInfo(dir)?.pid, 'one hub'); await a.close(); await b.close();
+    hub = readHubInfo(dir);
+  } finally { for (const p of procs) { try { process.kill(-p.pid, 'SIGTERM'); } catch { try { p.kill('SIGTERM'); } catch {} } } await sleep(300); try { const i = readHubInfo(dir) ?? hub; if (i?.pid) process.kill(i.pid, 'SIGKILL'); } catch {} fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('b3 r3 #8g byte caps: valid fields and a label under 256 bytes that exceed only the encoded byte cap end the run with 4413', () => relayHub(async (hub, dir) => {
+  const label = '€'.repeat(100); assert.ok(label.length < 256 && Buffer.byteLength(label) > 256, 'under the character cap, over the byte cap'); // 100 chars, 300 bytes
+  const r = await fakeRun(hub, dir, { hello: false }); r.send({ t: 'run', runId: r.runId, label, interactive: true });
+  assert.equal(await within(r.closed, 3000, 'label byte cap'), 4413); assert.ok(hub.stats.runErrors >= 0);
+}));
+
 // ---- discriminating tests: each one is red when its guard is removed (see the commit message for the mutations) --------
 test('guard 1 tap: ONLY the delivery-time framesBlocked() stops an allowed iframe event while another frame is blocked and rec.blocked is stale; the boundary at == unblockedAt is dropped', async () => {
   const live = stubLive(), ctx = await browser.newContext(), T = {}, att = await attachLive(ctx, { live, block: ['/login'], fallbackShots: false, _test: T });
@@ -4409,9 +4564,10 @@ test('guard 5 cast restart: a held frame of the old cast, delivered through the 
     await page.goto(BASE + '/login'); await until(() => live.blocks.at(-1) === true, 4000, 'blocked: cast 1 stopped');
     await page.goto(BASE + '/ok'); await until(() => live.blocks.at(-1) === false, 4000, 'unblocked: cast 2 starts'); const n = live.frames.length; await until(() => live.frames.length > n, 6000, 'a frame of cast 2'); await sleep(150);
     const mark = f => f.b && Buffer.from(f.b).equals(Buffer.alloc(24, 9));
-    await s.send('Page.stopScreencast'); await sleep(300); // cast 2 is quiet: the 10 fps limiter cannot be what drops the held frame
+    const cur = sess.filter(x => x.listenerCount('Page.screencastFrame') > 0).at(-1); assert.ok(cur && cur !== s, 'cast 2 has its own session');
+    await cur.send('Page.stopScreencast'); await sleep(300); // cast 2 is quiet: the 10 fps limiter cannot be what drops the held frame
     s.emit('Page.screencastFrame', old); await sleep(100); assert.ok(!live.frames.some(mark), 'the held frame of cast 1 is dropped');
-    s.emit('Page.screencastFrame', { ...old, metadata: { ...old.metadata, timestamp: Date.now() / 1000 + 1 } }); await sleep(100); assert.ok(live.frames.some(mark), 'positive control: the same payload with a fresh timestamp passes');
+    cur.emit('Page.screencastFrame', { ...old, metadata: { ...old.metadata, timestamp: Date.now() / 1000 + 1 } }); await sleep(100); assert.ok(live.frames.some(mark), 'positive control: the same payload with a fresh timestamp passes');
   } finally { await att.detach(); await ctx.close(); }
 });
 
@@ -4447,6 +4603,29 @@ test('guard 3 adoption: a failed base send keeps the attempt in the retry loop; 
     assert.equal(second.states.filter(s => s === 'connected').length, 1, 'the dead adoption (2) did not mark connected: only attempt 1 did, before it was lost');
     assert.notEqual(third.lostGen, null, 'the failed base of attempt 2 did not clear lostGen'); assert.equal(third.states.filter(s => s === 'connected').length, 1, 'no connected state from the failed attempt 2');
     assert.equal(live._test.lostGen(), null, 'cleared after the successful base'); assert.equal(msgsOf(fh).filter(m => m.t === 'base').length >= 2, true);
+  } finally { await live.close(); await fh.stop(); }
+});
+
+test('b3 r3 #5a adoption commits on the completed base write: a delayed base write failure with a stop marker of the lost generation keeps that generation and stays log-only', async () => {
+  const G = 'c'.repeat(32), T = { n: 0 }; let fh; let live;
+  fh = await fhRun((ws, i) => { if (i === 1) setTimeout(() => ws.terminate(), 100); });
+  T.beforeBase = cn => { T.n++; if (T.n !== 2) return; writePrivateJson(path.join(fh.dir, 'stopped.json'), { list: [{ generation: G, ts: Date.now() }] }); // the stop lands after the discovery check
+    const send = cn.ws.send.bind(cn.ws); cn.ws.send = (d, o, cb) => { const f = typeof o === 'function' ? o : cb; if (String(d).includes('"t":"base"')) return void setTimeout(() => f?.(new Error('write failed')), 150); return send(d, o, cb); }; };
+  live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT, _test: T, _spawn: () => { throw new Error('no spawn'); } });
+  const orig = console.error; console.error = () => {};
+  try {
+    await live.listen(); await until(() => T.n >= 2, 5000, 'second adoption'); await sleep(600);
+    assert.equal(live.hub.state, 'log-only', 'the stop of the lost generation is honored'); assert.equal(live._test.lostGen(), G, 'G is still the lost generation');
+    assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 2, 'no third connection');
+  } finally { console.error = orig; await live.close(); await fh.stop(); }
+});
+
+test('b3 r3 #5b a malformed hub message coalesced with the proof: discovery and spawn only after the back-off (no spawn before it)', async () => {
+  const runs = [], spawns = []; const fh = await fhRun((ws, i) => { runs.push(Date.now()); if (i === 1) setTimeout(() => ws.terminate(), 50); if (i === 2) ws.send('{"t":"nope"}'); }); // 2: the message shares the proof's write
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: { ...fastT, backoffMs: 400, backoffMax: 800 }, _spawn: () => { spawns.push(Date.now()); return fakeProc(); } });
+  try {
+    await live.listen(); await until(() => runs.length >= 3, 8000, 'three connections'); await sleep(100);
+    assert.deepEqual(spawns, [], 'a reachable hub is never spawned for'); assert.ok(runs[2] - runs[1] >= 350, 'the third connection came after the back-off: ' + (runs[2] - runs[1]) + ' ms');
   } finally { await live.close(); await fh.stop(); }
 });
 

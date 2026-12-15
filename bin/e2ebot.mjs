@@ -107,9 +107,7 @@ if (cmd === '__hub-serve') {
   if (pos.length) fail('__hub-serve takes no arguments');
   try {
     const envPort = process.env.E2EBOT_HUB_PORT;
-    // E2EBOT_HUB_TRACE=<file>: tests only. Appends one line per hub event (the type of each inbound /run and /ctl message, never its content).
-    const traceFile = process.env.E2EBOT_HUB_TRACE, _test = traceFile ? { trace: line => { try { fs.appendFileSync(traceFile, line + '\n'); } catch {} } } : undefined;
-    const hub = await startHub({ ..._test && { _test }, ...(o.stateDir && { dir: o.stateDir }), ...(o.replaces && { replaces: o.replaces }), ...(o.port !== undefined ? { port: o.port } : envPort ? { port: parsePort(envPort) } : {}) });
+    const hub = await startHub({ ...(o.stateDir && { dir: o.stateDir }), ...(o.replaces && { replaces: o.replaces }), ...(o.port !== undefined ? { port: o.port } : envPort ? { port: parsePort(envPort) } : {}) });
     console.error(`[e2ebot] hub on http://127.0.0.1:${hub.port}/ (pid ${process.pid})`);
     const stop = () => hub.close().finally(() => process.exit(0));
     for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, stop);
@@ -122,7 +120,8 @@ if (cmd === '__hub-serve') {
   }
 } else if (cmd === '__runs-serve') {
   const idle = Number(process.env.E2EBOT_RUNS_IDLE_MS);
-  const index = createRunsIndex({ port: Number(pos[0]) || RUNS_PORT, origins: originsOf(), ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
+  let envIdx; try { envIdx = envOptions(process.env, { skipPort: true }).indexPort; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+  const index = createRunsIndex({ port: Number(pos[0]) || envIdx || RUNS_PORT, origins: originsOf(), ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
   const stop = () => index.close().finally(() => process.exit(0));
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }

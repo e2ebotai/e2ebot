@@ -2,6 +2,7 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
     "demo/demo.mjs",
+    "test/hub-trace.mjs",
     "src/ui/dashboard.js"
   ],
   "project": [

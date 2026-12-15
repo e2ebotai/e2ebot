@@ -15,7 +15,9 @@ A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it co
 window. The hub ends by itself after 10 minutes with no runs and no viewers.
 
 Since 0.8.0 runs connect to the hub: `--port`, `E2EBOT_PORT`, `E2EBOT_ORIGINS` and `E2EBOT_INDEX_PORT` are gone
-(`--port` and `E2EBOT_PORT` now exit with code 2 on `demo`, `open` and `run`).
+(`--port` and `E2EBOT_PORT` now exit with code 2 on `demo`, `open` and `run`). `E2EBOT_INDEX_PORT` and `E2EBOT_ORIGINS` still
+apply to the 0.7 runs index only: `watch`, a direct `__runs-serve` and `E2EBOT_LEGACY_LIVE=1`. Hub-mode `open`, `run`,
+`demo`, `liveView()` and the Playwright fixture ignore `E2EBOT_INDEX_PORT`, even when it holds a bad value.
 
 ## Install
 

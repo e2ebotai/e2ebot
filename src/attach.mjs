@@ -183,7 +183,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (!rec && !detached) {
       let ok = false; try { ok = !page.isClosed() && page.context() === ctx; } catch {}
       if (!ok) return undefined;
-      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, startSeq: 0, unblockedAt: Date.now(), token: null, in: null, chain: Promise.resolve() };
+      rec = { tabId: live.newTabId(), win, page, topDocs: 0, timers: new Set(), offs: [], pending: new Set(), done: new Set(), dirty: new Set(), responded: new WeakSet(), probes: new Map(), world: null, blocked: false, epoch: 0, liveGen: -1, hadBlock: false, vgen: 0, startSeq: 0, unblockedAt: Date.now(), token: null, in: null, chain: Promise.resolve(), castPend: new Set(), cast: null };
       pages.set(page, rec); rec.ready = attach(rec);
     }
     return rec;
@@ -231,7 +231,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     let url; if (!b) try { url = clean(rec.page.url()); } catch {} // unblock: the header leaves the blocked URL at once
     rec.blocked = b; rec.epoch++; live.block(rec.tabId, b, b ? blockedAt(rec) : url);
     if (!b) rec.unblockedAt = Date.now(); // after the run processed the unblock: tap events captured before it are dropped (3.3 c)
-    if (b) { rec.hadBlock = true; retireCast(rec); if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {}); }
+    if (b) { rec.hadBlock = true; retireCast(rec); }
     else { pubMeta(rec); cast(rec); }
   };
   // Unblock only once nothing blocked is committed or pending: a navigation away from a login page lifts the block
@@ -297,11 +297,30 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   };
   const shown = async f => { try { const el = await f.frameElement(); try { return await el.isVisible(); } finally { el.dispose().catch(() => {}); } } catch { return true; } }; // unknown: assume shown, it must paint
   // Every cast owns one frame listener whose closure holds that cast: a retired cast (restart, connection change, block) delivers nothing, whatever the timestamp of a late frame.
-  const retireCast = rec => { const c = rec.cast; if (!c) return; c.retired = true; c.off?.(); c.off = null; };
+  // A cast also owns its CDP session (used only for start/stop, frames and acks): retiring the cast detaches it, so no late frame can come from it.
+  const detachCast = (rec, s, stop) => {
+    s.removeAllListeners?.();
+    const p = (async () => { if (stop) await Promise.race([stop.catch(() => {}), sleep(2000)]); await Promise.race([s.detach().catch(() => {}), sleep(2000)]); })().then(() => { rec.castPend.delete(p); }); rec.castPend.add(p); return p;
+  };
+  // The stop goes through the chain (never ahead of a queued start), then the session is detached; both are bounded.
+  const retireCast = rec => { const c = rec.cast; if (!c) return; c.retired = true; c.off?.(); c.off = null; rec.cast = null; if (c.cdp) detachCast(rec, c.cdp, cdpSend(rec, c.cdp, 'Page.stopScreencast')); };
+  // Creates the session of the next cast through the same chain and timeout as the screencast commands. A session that arrives after its guard failed or the wait timed out is detached at once.
+  const castSession = (rec, guard) => {
+    const run = async () => {
+      if (!guard()) return SKIPPED;
+      if (_test) _test.castNext = true; // test hook: the spy does not number cast sessions
+      const sent = ctx.newCDPSession(rec.page); sent.catch(() => {});
+      let t; const timeout = new Promise((_, rej) => { t = setTimeout(() => rej(new Error('newCDPSession timed out')), CMD_TIMEOUT); t.unref?.(); });
+      try { const sess = await Promise.race([sent, timeout]); if (!guard()) { detachCast(rec, sess); return SKIPPED; } return sess; } catch (e) {
+        sent.then(sess => detachCast(rec, sess), () => {}); throw e;
+      } finally { clearTimeout(t); }
+    };
+    const p = rec.chain.then(run); rec.chain = p.catch(() => {}); return p;
+  };
   const castListener = (rec, cdp, c) => {
     let last = 0;
     const onFrame = fm => {
-      if (c.retired || c !== rec.cast || rec.cdp !== cdp) return; // a frame of a retired cast
+      if (c.retired || c !== rec.cast || c.cdp !== cdp) return; // a frame of a retired cast (or of another session)
       if (rec.liveGen !== rec.epoch || !watching()) return; // from before the last block/unblock
       const ts = fm.metadata?.timestamp; if (!(typeof ts === 'number' && ts * 1000 >= c.since)) return; // painted before this cast started (or unknown)
       rec.lastAny = Date.now(); if (rec.lastAny - last < (rec.castOpts ? 33 : 100)) return; /* 10 fps; ~30 while a person controls the tab with a size */ last = rec.lastAny;
@@ -311,7 +330,8 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       const view = !md.offsetTop && (md.pageScaleFactor ?? 1) === 1 && md.deviceWidth > 0 && md.deviceHeight > 0 ? { w: md.deviceWidth, h: md.deviceHeight } : null;
       send(rec, fm.data, rec.epoch, view, c);
     };
-    cdp.on('Page.screencastFrame', onFrame); c.off = () => { try { cdp.off('Page.screencastFrame', onFrame); } catch {} };
+    const onAny = fm => { cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {}); onFrame(fm); };
+    cdp.on('Page.screencastFrame', onAny); c.off = () => { try { cdp.off('Page.screencastFrame', onAny); } catch {} };
   };
   async function cast(rec) {
     const cdp = rec.cdp; if (!cdp || rec.casting) return; // not set up yet (attach() calls cast), or already starting
@@ -344,15 +364,21 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
         const vg = rec.vgen;
         // The cast is an immutable identity (token of the connection and epoch, the earliest paint it may show): its frames carry it, any frame of an older cast is dropped.
-        retireCast(rec); rec.cast = { token: live.castToken?.(rec.tabId) ?? null, since: since || Date.now() - CAST_SLACK, cdp, retired: false }; castListener(rec, cdp, rec.cast);
-        let started;
-        try { started = await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST, () => rec.cdp === cdp && visible(rec) && rec.epoch === g && rec.vgen === vg && watching()); } catch (e) {
+        const cg = () => rec.cdp === cdp && visible(rec) && rec.epoch === g && rec.vgen === vg && watching();
+        let started, cs;
+        try { cs = await castSession(rec, cg); if (cs === SKIPPED) continue; } catch (e) {
           if (dead(e), rec.castDead) return;
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
           await sleep(200); continue;
         }
-        if (started === SKIPPED) continue; // something changed while it was queued: the loop head decides again
-        if (!watching()) { cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {}); return; } // the last viewer left meanwhile
+        retireCast(rec); const c = rec.cast = { token: live.castToken?.(rec.tabId) ?? null, since: since || Date.now() - CAST_SLACK, cdp: cs, retired: false }; castListener(rec, cs, c);
+        try { started = await cdpSend(rec, cs, 'Page.startScreencast', rec.castOpts || SCREENCAST, () => rec.cast === c && cg()); } catch (e) {
+          if (dead(e), rec.castDead) return;
+          if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
+          await sleep(200); continue;
+        }
+        if (started === SKIPPED) { if (rec.cast === c) retireCast(rec); continue; } // something changed while it was queued: the loop head decides again
+        if (!watching()) { retireCast(rec); return; } // the last viewer left meanwhile
         // A pause or resume came while the start was in flight: its stop ran after this start. Start again (behind it in the chain).
         if (rec.vgen !== vg) { if (rec.cdp === cdp) continue; return; }
         if (g !== rec.epoch) continue;
@@ -368,7 +394,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
   const resume = rec => { if (rec.closed || !rec.cdp) return; rec.vgen++; if (rec.casting) rec.resumeAgain = true; else { rec.lastAny = Date.now(); cast(rec).catch(() => {}); } };
   const pause = rec => {
     rec.resumeAgain = false; rec.liveGen = -1; rec.vgen++; // frames still in flight are dropped
-    if (rec.cdp) cdpSend(rec, rec.cdp, 'Page.stopScreencast').catch(() => {});
+    retireCast(rec);
   };
   const offViewers = live.onViewers?.(on => { for (const rec of pages.values()) (on ? resume : pause)(rec); });
 
@@ -386,7 +412,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         // A fallback pass whose session changed gives up, unless a newer size request is pending: that one runs as a plain recast.
         let cdp = rec.cdp; if (!cdp || !visible(rec) || !watching()) return; // a later unblock starts it with the options then current
         if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
-        await cdpSend(rec, cdp, 'Page.stopScreencast').catch(() => {});
+        retireCast(rec);
         if (!visible(rec) || rec.cdp !== cdp || !watching()) return;
         if (stale()) { if (!rec.recastAgain) return; only = null; rec.recastAgain = false; }
         await cast(rec);
@@ -509,7 +535,6 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (rec.closed) { await (rec.adopt ? rec.adopt(cdp) : Promise.race([cdp.detach().catch(() => {}), sleep(2000)])); return; }
         rec.setupCdp = cdp; // visible to dispose() while the setup commands run (cast() and the fallback use only rec.cdp)
         if (detached) { dispose(rec); return; }
-        cdp.on('Page.screencastFrame', fm => { cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {}); }); // acks only: frames are delivered by the listener of the current cast
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
           if (detached || rec.closed) { cdp.removeAllListeners?.(); if (!rec.closed) dispose(rec); return; } // dispose() detaches rec.setupCdp: no further command
@@ -746,6 +771,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     for (const t of rec.timers) clearTimeout(t); rec.timers.clear();
     clearInterval(rec.iv);
     const cdp = rec.cdp; rec.cdp = null;
+    retireCast(rec); // detaches the cast session (bounded, tracked in rec.castPend)
     const setup = rec.setupCdp; rec.setupCdp = null; // a session still in setup (its commands may never settle)
     // Dispose owns every setup session from here on: its bounded detach is part of rec.gone, and a session that opens
     // later is adopted through rec.adopt (until rec.gone ends; after that its setup detaches it).
@@ -757,14 +783,14 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const inp = rec.in; rec.in = null;
     rec.gone = (async () => {
       if (inp?.cdp || inp?.cleaning) { // the lease is revoked by closeTab; the cleanup barrier (a running one is joined, not repeated) ends first (bounded), then the session is detached
-        rec.in = inp; await within(cleanup(rec), 2 * INPUT_TIMEOUT).catch(() => {}); rec.in = null;
-        inp.cdp?.removeAllListeners?.(); await within(inp.cdp?.detach().catch(() => {}));
+        // One shared deadline for the barrier (the owned cleanup/recovery promise, joined and never repeated) and the detach. A barrier that outlives it loses its input generation first: a replacement session that arrives later is detached, never installed.
+        const end = Date.now() + 2 * INPUT_TIMEOUT, left = () => Math.max(1, end - Date.now());
+        rec.in = inp; const r = await within((inp.cleaning ?? cleanup(rec)).catch(() => {}), left()); rec.in = null;
+        if (r === TIMEOUT) inp.gen++;
+        const ic = inp.cdp; ic?.removeAllListeners?.(); await within(ic?.detach().catch(() => {}), left());
       }
-      if (cdp) {
-        await Promise.race([cdp.send('Page.stopScreencast').catch(() => {}), sleep(2000)]);
-        await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]);
-      }
-      while (pend.length) await Promise.all(pend.splice(0));
+      if (cdp) await Promise.race([cdp.detach().catch(() => {}), sleep(2000)]);
+      while (pend.length || rec.castPend.size) await Promise.all([...pend.splice(0), ...rec.castPend]); // the cast sessions' detaches, under their own 2 s deadline
       rec.adopt = null;
     })();
     pages.delete(rec.page);
