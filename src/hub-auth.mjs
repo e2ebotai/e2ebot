@@ -87,15 +87,16 @@ export class HubProtoError extends Error {
 export function connectHub({ dir, role, path: p, onMessage, timeoutMs = 5000, proto = HUB_RANGE, signal }) {
   if (!Object.hasOwn(ROLE_OF, p) || ROLE_OF[p] !== role) throw new TypeError('e2ebot: connectHub needs role run with /run or ctl with /ctl');
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('hub absent')); // before any socket exists
     const info = readHubInfo(dir);
     if (!info) return reject(new Error('hub absent'));
     const key = Buffer.from(info.key, 'base64url');
     const ws = new WebSocket(`ws://127.0.0.1:${info.port}${p}`, { perMessageDeflate: false, maxPayload: 8 << 20, handshakeTimeout: timeoutMs });
     let stage = 0, f, done = false, timer;
-    const fail = e => { if (done) return; done = true; clearTimeout(timer); ws.terminate(); reject(e); };
+    const fail = e => { if (done) return; done = true; clearTimeout(timer); signal?.removeEventListener('abort', absent); ws.terminate(); reject(e); };
     const absent = () => fail(new Error('hub absent'));
     timer = setTimeout(absent, timeoutMs);
-    if (signal) { if (signal.aborted) return absent(); signal.addEventListener('abort', absent, { once: true }); }
+    signal?.addEventListener('abort', absent, { once: true });
     ws.on('error', absent); ws.on('close', absent);
     ws.on('message', (data, isBinary) => {
       if (stage === 2) return onMessage?.(data, isBinary);

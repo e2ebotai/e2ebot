@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 // The run side of the hub: one authenticated /run socket to the hub of the state dir, the relay wire protocol (hub-relay.mjs),
 // the retry loop that starts a hub when none runs, and leases for remote input (run-control.mjs). The run stays the authority
 // for privacy: only tabs of the published set, only items of the current connection and privacy epoch (`ep`) reach the wire.
@@ -62,21 +63,27 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   let realDir = null, warnedIds = false, viewersN = 0, cleanup = Promise.resolve();
   const life = new AbortController(); let attemptAbort = null;
   const stateCbs = new Set(), viewerCbs = new Set(), waiters = new Set(); let watched = false;
-  const idMap = new Map();
+  const idMap = new Map(), used = { tab: new Set(), win: new Set() }; let connSeq = 0, lastCn = null;
   const timers = new Set();
-  const sleep = ms => new Promise(r => { const t = setTimeout(() => { timers.delete(t); r(); }, ms); t.unref?.(); timers.add(t); life.signal.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true }); });
+  const sleep = ms => new Promise(r => {
+    const end = () => { clearTimeout(t); timers.delete(t); life.signal.removeEventListener('abort', end); r(); };
+    const t = setTimeout(end, ms); t.unref?.(); timers.add(t); life.signal.addEventListener('abort', end, { once: true });
+  });
 
   const setState = s => { if (state === s) return; state = s; for (const cb of [...stateCbs]) { try { cb(s); } catch {} } };
   const fireViewers = () => { const now = viewersN > 0; if (now !== watched) { watched = now; for (const cb of [...viewerCbs]) { try { cb(now); } catch {} } } if (now) for (const w of [...waiters]) w(); };
   const setViewers = n => { viewersN = n; fireViewers(); };
 
   // ---- ids --------------------------------------------------------------------------------------------------------
+  // One allocator reserves every wire id (a literal or a generated one), so two caller ids never share a wire id.
+  const fresh = kind => { let m; do m = kind === 'win' ? st.newWinId() : st.newTabId(); while (used[kind].has(m)); used[kind].add(m); return m; };
   const mapId = (id, kind = 'tab') => {
-    if (id === undefined || id === null || (typeof id === 'string' && TAB_ID.test(id))) return id;
-    const key = kind + ':' + String(id);
-    let m = idMap.get(key);
-    if (!m) { idMap.set(key, m = kind === 'win' ? st.newWinId() : st.newTabId()); if (!warnedIds) { warnedIds = true; warn('tab ids changed to wire-safe ids'); } }
-    return m;
+    if (id === undefined || id === null) return id;
+    const key = kind + ':' + String(id), literal = typeof id === 'string' && TAB_ID.test(id);
+    let m = idMap.get(key); if (m) return m;
+    if (literal && !used[kind].has(id)) { used[kind].add(id); m = id; }
+    else { m = fresh(kind); if (!warnedIds) { warnedIds = true; warn('tab ids changed to wire-safe ids'); } }
+    idMap.set(key, m); return m;
   };
 
   // ---- per-connection state ---------------------------------------------------------------------------------------
@@ -91,14 +98,14 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     send: (text, meta) => toWire(text, meta),
     sendFrame: () => {}, // frames go through live.frame (cast token check, fid, back-pressure)
     dropPending: tabId => dropPend(tabId),
-    releaseOwner: tabId => { control.revoke(tabId, st.isBlocked(tabId) ? 'blocked' : closingTab === tabId ? 'closed' : 'handler'); },
+    releaseOwner: tabId => control.revoke(tabId, st.isBlocked(tabId) ? 'blocked' : closingTab === tabId ? 'closed' : 'handler'),
     overflow: tabId => { control.revoke(tabId, 'overflow'); },
   };
   const st = createRunState({ runId, label, logFile, interactive, stats, hooks });
 
   const control = createControl({
     st, interactive, stats, conn: () => conn, fact: factOf,
-    reply: (cn, m) => { if (conn === cn) rawSend(cn, JSON.stringify(m)); },
+    reply: (cn, m) => { if (conn === cn) sendText(cn, m, 0); }, down: () => closed,
     event: (tabId, ev) => live.event(tabId, ev), record: o => st.log(JSON.stringify(o)),
     present: (cn, viewer) => cn.viewers.has(viewer),
     nextLease: cn => { if (cn.lease >= U32 - 1) { loss(cn, 'counter'); return 0; } return ++cn.lease; },
@@ -144,7 +151,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       for (const [id, q] of cn.pub) if (!q.published && st.tabs.has(id)) { announce(cn, id); break; } // the oldest waiting tab takes the place
     } else if (m.type === 'event') {
       const p = cn.pub.get(m.tabId);
-      if (!p?.published || p.blocked || !meta || meta.conn !== cn || meta.ep !== p.ep) return; // not published, blocked, or from another connection or epoch
+      if (!p?.published || p.blocked || !meta || meta.conn !== cn.id || meta.ep !== p.ep) return; // not published, blocked, or from another connection or epoch
       sendText(cn, { t: 'event', n: null, tabId: m.tabId, ep: p.ep, ev: m.ev }, EVENT_CAP);
     }
   }
@@ -181,7 +188,9 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     for (const r of st.eventRows()) {
       const p = cn.pub.get(r.tabId); if (!p?.published || p.blocked) continue; // history of a blocked tab is left out
       let ev; try { ev = JSON.parse(r.t).ev; } catch { continue; }
-      rows.push({ tabId: r.tabId, ep: r.meta?.conn === cn ? r.meta.ep : p.ep, ev });
+      const row = { tabId: r.tabId, ep: r.meta?.conn === cn.id ? r.meta.ep : p.ep, ev };
+      if (Buffer.byteLength(JSON.stringify(row)) > EVENT_CAP) continue; // the same limit as a delta
+      rows.push(row);
     }
     rows = rows.slice(-MAX_ROWS);
     return { tabs, rows };
@@ -201,7 +210,10 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     if (!sendText(cn, snap, SNAP_MAX)) return;
     for (const [id, p] of cn.pub) {
       const l = cn.last.get(id);
-      if (!p.published || p.blocked || !l || l.token.conn !== cn || l.token.ep !== p.ep || l.jpeg.length + HEADER + id.length > FRAME_HIGH) continue; // only a current cast
+      if (cn.lost) return;
+      if (!p.published || p.blocked || !l || l.token.conn !== cn.id || l.token.ep !== p.ep) continue; // only a current cast
+      const size = l.jpeg.length + HEADER + id.length;
+      if (cn.ws.bufferedAmount + size > FRAME_HIGH) continue; // optional: a frame that does not fit the remaining budget is skipped
       rawSend(cn, frameBuf(2, p.ep, l.fid, l.seq, sid, id, l.jpeg));
     }
     sendText(cn, { t: 'sync-end', sid }, 256);
@@ -233,7 +245,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
         return control.input(cn, m);
       case 'bye':
         if (!exact(m, ['t', 'reason']) || !BYE.has(m.reason)) return bad();
-        if (m.reason === 'stop') cn.byeStop = true;
+        if (m.reason === 'stop') { cn.byeStop = true; loss(cn, 'stop'); }
         return;
       default: return bad();
     }
@@ -259,7 +271,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     const wasCurrent = conn === cn;
     try { cn.ws.terminate(); } catch {}
     if (!wasCurrent) return;
-    conn = null; cn.pend.clear(); cn.pendBytes = 0;
+    conn = null; cn.pend.clear(); cn.pendBytes = 0; cn.last.clear();
     setViewers(0);
     cleanup = control.revokeAll('lost').catch(() => {});
     st.clearFrames();
@@ -269,7 +281,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     if (code === 4400 || code === 4413) return logOnly(`rejected a message (${code})`);
     setState('connecting');
     log('e2ebot UI lost; reconnecting (the JSONL log goes on)');
-    drive();
+    drive(T.backoffMs); // no immediate rediscovery after a loss
   }
 
   // ---- connect and the retry loop ---------------------------------------------------------------------------------
@@ -279,7 +291,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     const args = [BIN, '__hub-serve', '--state-dir', realDir, ...(replaces ? ['--replaces', replaces] : [])];
     let p;
     try { p = (_spawn ?? spawn)(process.execPath, args, { detached: true, stdio: 'ignore', windowsHide: true }); } catch { child.outstanding = false; return; }
-    const onErr = () => { child.outstanding = false; }; // harmless: a spawn error is never uncaught
+    const onErr = () => { child.outstanding = false; child.procs.delete(p); }; // harmless: a spawn error is never uncaught
     p.on('error', onErr); p.once?.('spawn', () => p.off?.('error', onErr)); p.unref?.();
     const onExit = code => {
       child.procs.delete(p); child.outstanding = false;
@@ -291,20 +303,22 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   }
   async function attempt(id) {
     const ac = attemptAbort = new AbortController();
-    let cn = null;
+    let cn = null; const early = []; // messages that arrive in the same read as the auth answer wait for the connection
     try {
-      const r = await connectHub({ dir: realDir, role: 'run', path: '/run', signal: ac.signal, onMessage: (d, b) => cn && onMessage(cn, d, b) });
+      const r = await connectHub({ dir: realDir, role: 'run', path: '/run', signal: ac.signal, onMessage: (d, b) => (cn ? onMessage(cn, d, b) : early.push([d, b])) });
       if (closed || loopId !== id || attemptAbort !== ac || ac.signal.aborted) { r.ws.terminate(); return false; } // not current any more
       if (lostGen && readStopped(realDir).has(lostGen)) { r.ws.terminate(); logOnly('stopped'); return false; }
-      cn = adopt(r); return true;
+      cn = adopt(r); if (!cn) return false;
+      for (const [d, b] of early.splice(0)) onMessage(cn, d, b);
+      return true;
     } catch (e) {
       if (e instanceof HubProtoError) { const [a, b] = e.serverRange ?? ['?', '?']; logOnly(`speaks protocol ${a}-${b}, this run ${HUB_RANGE[0]}-${HUB_RANGE[1]}`); }
       return false;
     }
   }
   function adopt({ ws, conn: wire, info }) {
-    const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, viewers: new Set(), order: 0, ready: false, lost: false, seen: Date.now(), byeStop: false };
-    conn = cn; lostGen = null; setViewers(0);
+    const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, id: ++connSeq, viewers: new Set(), order: 0, ready: false, lost: false, seen: Date.now(), byeStop: false };
+    conn = cn; lastCn = cn; setViewers(0);
     ws.on('close', code => loss(cn, 'close', code)); ws.on('error', () => loss(cn, 'error'));
     ws.on('ping', () => { cn.seen = Date.now(); }); ws.on('pong', () => { cn.seen = Date.now(); });
     cn.ping = setInterval(() => { try { ws.ping(); } catch {} }, T.pingMs); cn.ping.unref?.();
@@ -312,15 +326,16 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     cn.flusher = setInterval(() => flush(cn), 100); cn.flusher.unref?.();
     const hello = { t: 'run', runId, label: cutJson(label, 256), interactive };
     rawSend(cn, JSON.stringify(hello));
-    cn.ready = true; sendBase(cn);
-    if (cn.lost) return cn;
-    setState('connected'); drive.backoff = 0;
+    cn.ready = true;
+    if (!sendBase(cn) || cn.lost) { loss(cn, 'base'); return null; } // a failed adoption stays in the retry loop
+    lostGen = null; setState('connected'); drive.backoff = 0;
     log(`${runId} streaming to the e2ebot UI on 127.0.0.1:${info.port}`);
     return cn;
   }
-  async function drive() {
+  async function drive(initial = 0) {
     if (driving || closed) return; driving = true; const id = ++loopId; let starts = 0, warned = false;
     try {
+      if (initial) { await sleep(initial * (1 + Math.random() * 0.25)); if (closed || loopId !== id) return; }
       for (let first = true; !closed && loopId === id && state !== 'log-only'; first = false) {
         if (lostGen && readStopped(realDir).has(lostGen)) return logOnly('stopped');
         if (child.graceUntil > Date.now() && !first) { await sleep(Math.min(T.backoffMs, child.graceUntil - Date.now())); if (closed || loopId !== id) break; }
@@ -360,14 +375,14 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       drive();
       return null;
     },
-    newTabId: () => st.newTabId(),
-    newWinId: () => st.newWinId(),
+    newTabId: () => fresh('tab'),
+    newWinId: () => fresh('win'),
     open(tabId, o = {}) {
       tabId = mapId(tabId); if (conn) entry(conn, tabId);
       st.open(tabId, { win: mapId(o.win, 'win'), opener: mapId(o.opener) });
     },
     update(tabId, patch) { tabId = mapId(tabId); if (conn) entry(conn, tabId); st.update(tabId, patch); },
-    event(tabId, ev) { tabId = mapId(tabId); const p = conn && entry(conn, tabId); st.event(tabId, ev, { conn, ep: p?.ep }); },
+    event(tabId, ev) { tabId = mapId(tabId); const p = conn && entry(conn, tabId); st.event(tabId, ev, { conn: conn?.id, ep: p?.ep }); },
     block(tabId, on, url) {
       tabId = mapId(tabId);
       if (conn && !closed && !st.gone.has(tabId)) {
@@ -381,11 +396,14 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     },
     isBlocked: tabId => st.isBlocked(mapId(tabId)),
     /** The token a screencast of `tabId` must pass with every frame: frames of an older connection or epoch are dropped. */
-    castToken(tabId) { const p = conn?.pub.get(mapId(tabId)); return p ? { conn, ep: p.ep } : null; },
+    castToken(tabId) { const p = conn?.pub.get(mapId(tabId)); return p && conn ? { conn: conn.id, ep: p.ep } : null; },
+    /** `token` undefined: a synchronous producer, the token is the current connection and epoch. null or old: dropped. */
     frame(tabId, buf, view, token) {
       tabId = mapId(tabId); const cn = conn;
-      if (!cn?.ready || !token || token.conn !== cn || closed) return;
-      const p = cn.pub.get(tabId); if (!p || p.blocked || token.ep !== p.ep || !p.published) return;
+      if (!cn?.ready || closed) return;
+      const p = cn.pub.get(tabId); if (!p) return;
+      if (token === undefined) token = { conn: cn.id, ep: p.ep };
+      if (!token || token.conn !== cn.id || p.blocked || token.ep !== p.ep || !p.published) return;
       if (buf.length > MAX_JPEG) { stats.framesTooBig++; return; } // before caching or sending
       if (p.fid >= U32 - 1) return void loss(cn, 'counter');
       st.frame(tabId, buf, view);
@@ -423,5 +441,6 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   };
   Object.defineProperty(live, 'hub', { get: () => ({ state, port: conn?.info.port ?? null, generation: conn?.generation ?? null }), enumerable: true });
   live._st = st; // tests
+  live._test = { lastConn: () => lastCn, timers: () => timers.size, abortListeners: () => getEventListeners(life.signal, 'abort').length };
   return live;
 }

@@ -59,17 +59,21 @@ const bounded = (p, ms) => { let t; return Promise.race([Promise.resolve(p).catc
  *   reply: (conn: object, m: object) => void, event: (tabId: string, ev: object) => void, record: (o: object) => void,
  *   present: (conn: object, viewer: string) => boolean, nextLease: (conn: object) => number }} o
  */
-export function createControl({ st, interactive, stats, conn, fact, reply, event, record, present, nextLease }) {
+export function createControl({ st, interactive, stats, conn, fact, reply, event, record, present, nextLease, down = () => false }) {
   const tabsCtl = new Map(); // tabId -> { owner, lease, conn, barrier, creating }
   const ctl = tabId => { let c = tabsCtl.get(tabId); if (!c) tabsCtl.set(tabId, c = { owner: null, lease: 0, conn: null, barrier: null, creating: false }); return c; };
-  const live = (c, cn, viewer, lease) => !!c.owner && c.conn === cn && c.owner === viewer && c.lease === lease && conn() === cn;
+  const live = (c, cn, viewer, lease) => !down() && !!c.owner && c.conn === cn && c.owner === viewer && c.lease === lease && conn() === cn;
+  const pendingPrepares = new Set(); // take() calls waiting for a session: a close sweeps leases only after they settled
+  // The audit line of a revoked lease goes to the JSONL log even when the connection is gone (the wire filter lives in hub-client).
+  const auditRelease = tabId => { if (st.tabs.has(tabId) && !st.isBlocked?.(tabId)) event(tabId, { type: 'node:input', ts: Date.now(), kind: 'release' }); };
   const nodeEvent = (tabId, kind) => { const f = fact(tabId); if (f && !f.blocked && st.tabs.has(tabId)) event(tabId, { type: 'node:input', ts: Date.now(), kind }); };
 
   // The cleanup round of a tab runs as its barrier; a new one waits for the running one. Resolves true when the tab is clean.
   function startBarrier(tabId) {
     const c = ctl(tabId), q = st.queues.get(tabId); if (q) q.q.length = 0;
     const prev = c.barrier;
-    const run = () => st.call(tabId, { kind: 'release', tabId }).then(r => r !== false, () => false); // the handler is captured now when nothing runs before it
+    const call = st.capture ? st.capture(tabId) : item => st.call(tabId, item); // the handler is bound now: it is the cleanup target until this barrier ends
+    const run = () => call({ kind: 'release', tabId }).then(r => r !== false, () => false);
     const b = prev ? prev.catch(() => {}).then(run) : run();
     c.barrier = b; b.catch(() => {}).finally(() => { if (c.barrier === b) c.barrier = null; });
     return b;
@@ -81,7 +85,7 @@ export function createControl({ st, interactive, stats, conn, fact, reply, event
       const cn = c.conn, viewer = c.owner, lease = c.lease;
       c.owner = null; c.conn = null;
       if (cn && conn() === cn) reply(cn, { t: 'lost', viewer, tabId, lease, why });
-      nodeEvent(tabId, 'release');
+      auditRelease(tabId);
     }
     return c?.owner === null || st.hasHandler(tabId) ? startBarrier(tabId) : Promise.resolve(true);
   }
@@ -99,14 +103,17 @@ export function createControl({ st, interactive, stats, conn, fact, reply, event
   async function take(cn, m) {
     const { viewer, rq, tabId } = m, c = ctl(tabId);
     const no = w => reply(cn, { t: 'took', viewer, rq, tabId, ok: false, why: w });
+    if (down()) return no('tab'); // closing: no new grant
     const w0 = why(tabId, m.ep); if (w0) return no(w0);
     if (c.owner && c.conn === cn && c.owner === viewer) return reply(cn, { t: 'took', viewer, rq, tabId, ok: true, lease: c.lease }); // already the holder
-    if (c.owner) { await revoke(tabId, 'taken').then(() => {}); return no('busy'); } // takeover: the grant comes after the barrier
+    if (c.owner) { revoke(tabId, 'taken'); return no('busy'); } // takeover: busy at once, the barrier runs on its own
     if (c.barrier || c.creating) return no('busy');
     c.creating = true;
-    let res; try { res = await st.call(tabId, { kind: 'prepare', tabId }); } catch { res = 'unavailable'; } finally { c.creating = false; }
+    let res; const pr = st.call(tabId, { kind: 'prepare', tabId }).catch(() => 'unavailable'); pendingPrepares.add(pr);
+    try { res = await pr; } finally { c.creating = false; pendingPrepares.delete(pr); }
     // Checked again after the session was created: the tab, the viewer and the connection must still be there.
     if (conn() !== cn || !present(cn, viewer)) return;
+    if (down()) return no('tab');
     const w1 = res === 'ok' ? why(tabId, m.ep) : res === 'unavailable' ? 'unavailable' : 'tab';
     if (w1) return no(w1);
     if (c.owner || c.barrier) return no('busy');
@@ -125,11 +132,14 @@ export function createControl({ st, interactive, stats, conn, fact, reply, event
     if (!f || !f.published || !st.tabs.has(tabId)) return no('tab');
     if (f.blocked) return no('blocked');
     if (!c || !live(c, cn, viewer, lease)) return no('lease');
+    const ep0 = f.ep;
     c.owner = null; c.conn = null; nodeEvent(tabId, 'release');
     const clean = await startBarrier(tabId);
-    const f2 = fact(tabId);
-    if (!f2 || !f2.published || f2.blocked) return; // crossed a close or a block: the viewer already got lost/closed
-    if (conn() === cn) reply(cn, clean ? { t: 'released', viewer, rq, tabId, lease, ok: true } : { t: 'released', viewer, rq, tabId, lease, ok: false, why: 'unavailable' });
+    if (conn() !== cn) return;
+    const f2 = fact(tabId); // crossing a close or a block is told, with the same precedence as a take: tab, then blocked
+    if (!f2 || !f2.published || !st.tabs.has(tabId)) return no('tab');
+    if (f2.blocked || f2.ep !== ep0) return no('blocked');
+    reply(cn, clean ? { t: 'released', viewer, rq, tabId, lease, ok: true } : { t: 'released', viewer, rq, tabId, lease, ok: false, why: 'unavailable' });
   }
   /** `input {viewer, lease, i}` (i already passed checkRelayInput). */
   function input(cn, m) {
@@ -159,6 +169,11 @@ export function createControl({ st, interactive, stats, conn, fact, reply, event
     async revokeAll(why, ms = 2500) {
       const bs = []; for (const [tabId, c] of tabsCtl) if (c.owner || c.barrier || st.hasHandler(tabId)) bs.push(revoke(tabId, why));
       await bounded(Promise.all(bs), ms);
+      if (pendingPrepares.size) { // a take that was preparing when the close began: sweep once it settled
+        await bounded(Promise.allSettled([...pendingPrepares]), ms);
+        const more = []; for (const [tabId, c] of tabsCtl) if (c.owner || c.barrier || st.hasHandler(tabId)) more.push(revoke(tabId, why));
+        await bounded(Promise.all(more), ms);
+      }
     },
     ownerOf: tabId => tabsCtl.get(tabId)?.owner ?? null,
     barrierOf: tabId => tabsCtl.get(tabId)?.barrier ?? null,

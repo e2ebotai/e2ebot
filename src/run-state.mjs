@@ -16,7 +16,7 @@ const FRAME_METAS = 64; // geometry of the last frames sent per tab, looked up b
  *   dropPending: (tabId: string) => void, releaseOwner: (tabId: string) => void } }} o
  */
 export function createRunState({ runId, label, logFile, interactive, stats, hooks }) {
-  let nextTab = 1, nextWin = 1, logStream = null, logBroken = false, logDropped = 0;
+  let nextTab = 1, nextWin = 1, logStream = null, logBroken = false, logDropped = 0, logClosed = false;
   const tabs = new Map(); const gone = new Set(); const events = [];
   const handlers = new Map(); // tabId -> input handler (attach.mjs)
   const queues = new Map(); // tabId -> { q, busy }
@@ -24,7 +24,7 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
   // JSONL log: tab, event, blocked and closed messages (not snapshots, not frames), one JSON object per line.
   const disableLog = msg => { logBroken = true; console.error('[e2ebot] log file disabled: ' + msg); try { logStream?.destroy(); } catch {} logStream = null; };
   const log = t => {
-    if (!logFile || logBroken) return;
+    if (!logFile || logBroken || logClosed) return;
     if (!logStream) {
       try {
         // Non-blocking open (a FIFO with no reader must not stall the run), regular files only, and private or not at
@@ -93,6 +93,8 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
     eventRows: () => events.filter(e => tabs.has(e.tabId)),
     /** Runs an item on the tab's input handler at once (not queued): the cleanup round, the session preparation. */
     call: (tabId, item) => { const fn = handlers.get(tabId); return fn ? Promise.resolve().then(() => fn(item)) : Promise.resolve(undefined); },
+    /** Binds the tab's current input handler now: the returned call still reaches it after the handler was removed (a barrier that waits for another). */
+    capture: tabId => { const fn = handlers.get(tabId); return item => (fn ? Promise.resolve().then(() => fn(item)) : Promise.resolve(undefined)); },
     /** What the input handler says about itself ({ unavailable, buttons }), or undefined. */
     peek: tabId => handlers.get(tabId)?.state?.(),
     /** Connection loss: last frames, view maps and geometry epochs of the old connection go. */
@@ -156,10 +158,9 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
       handlers.set(tabId, fn);
       return () => {
         if (handlers.get(tabId) !== fn) return;
-        hooks.releaseOwner(tabId);
+        const barrier = hooks.releaseOwner(tabId); // the barrier it starts holds this handler and does the one cleanup
         handlers.delete(tabId); queues.delete(tabId);
-        // The queue stops with the handler: release held buttons and keys here (idempotent if the queue did it too).
-        Promise.resolve().then(() => fn({ kind: 'release', tabId })).catch(() => {});
+        if (!barrier) Promise.resolve().then(() => fn({ kind: 'release', tabId })).catch(() => {}); // no barrier (legacy server): release here
       };
     },
     closeTab(tabId) {
@@ -168,10 +169,13 @@ export function createRunState({ runId, label, logFile, interactive, stats, hook
       gone.add(tabId); tabs.delete(tabId); hooks.dropPending(tabId);
       bcast({ type: 'closed', tabId });
     },
-    /** Flushes and closes the log file (waits up to 1 s). */
+    /** Flushes and closes the log file: waits for 'close' up to 2 s, then destroys the stream. Later lines are never written. */
     async closeLog() {
+      logClosed = true;
       const s = logStream; logStream = null;
-      if (s && !s.destroyed) await new Promise(r => { s.once('error', r); s.end(r); setTimeout(r, 1000).unref(); });
+      if (!s || s.destroyed) return;
+      let t; await new Promise(r => { t = setTimeout(r, 2000); t.unref?.(); s.once('close', r); s.once('error', () => {}); try { s.end(); } catch { r(); } });
+      clearTimeout(t); if (!s.destroyed) s.destroy();
     },
   };
 }

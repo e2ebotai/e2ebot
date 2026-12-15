@@ -107,6 +107,7 @@ const EVT_KEYS = ['href', 'at', 'type', 'docId', 'seq', 'ts', 'readyState', 'top
 // URL fields are kept whole so block rules see the complete URL; they are shortened only after cleaning. An event
 // with a URL too long to inspect is dropped.
 const URL_KEYS = ['u', 'src', 'to'];
+const CAST_SLACK = 1000; // ms a screencast's first frame may be older than the start command
 const CLOCK_SLACK = 1000; // ms an event's capture time may lie ahead of this process's clock
 const MAX_URL = 16384;
 function sanitize(evt) {
@@ -324,7 +325,9 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         if (g !== rec.epoch || !visible(rec) || rec.cdp !== cdp) continue;
         // A navigation committing right now makes startScreencast fail ("Not attached to an active page"): retry.
         const vg = rec.vgen;
-        let started; rec.token = live.castToken?.(rec.tabId) ?? null; // frames of this cast carry it: another connection or epoch drops them
+        // The cast is an immutable identity (token of the connection and epoch, the earliest paint it may show): its frames carry it, any frame of an older cast is dropped.
+        rec.cast = { token: live.castToken?.(rec.tabId) ?? null, since: since || Date.now() - CAST_SLACK, cdp };
+        let started;
         try { started = await cdpSend(rec, cdp, 'Page.startScreencast', rec.castOpts || SCREENCAST, () => rec.cdp === cdp && visible(rec) && rec.epoch === g && rec.vgen === vg && watching()); } catch (e) {
           if (dead(e), rec.castDead) return;
           if (++fails >= 40) return void log(`screencast not started for ${rec.tabId}: ${String(e?.message).split('\n')[0]}`);
@@ -335,7 +338,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         // A pause or resume came while the start was in flight: its stop ran after this start. Start again (behind it in the chain).
         if (rec.vgen !== vg) { if (rec.cdp === cdp) continue; return; }
         if (g !== rec.epoch) continue;
-        rec.since = since; rec.liveGen = g; rec.dirty.clear(); return;
+        rec.liveGen = g; rec.dirty.clear(); return;
       }
     } finally {
       rec.casting = false;
@@ -388,11 +391,13 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     if (evt.type === 'doc-start' && evt.top) rec.topDocs++;
     let frameUrl; try { frameUrl = src.frame.url(); } catch { return; } // unknown frame URL: cannot check blocks, drop it
     if (rec.blocked || isBlocked(frameUrl)) return;
+    // (b) every frame and every pending blocked navigation, not the cached state; unreadable: drop.
+    try { if (framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; } } catch { return; }
     // (a) the document that captured the event must not match a block rule; no href, no event.
     if (typeof evt.href !== 'string' || !evt.href || evt.href.length > MAX_URL) return;
     try { if (isBlocked(evt.href)) return; } catch { return; }
     // (c) captured before the last unblock was processed, or with a clock that cannot be right: dropped.
-    if (!Number.isFinite(evt.at) || evt.at < rec.unblockedAt || evt.at > Date.now() + CLOCK_SLACK) return;
+    if (!Number.isFinite(evt.at) || evt.at <= rec.unblockedAt || evt.at > Date.now() + CLOCK_SLACK) return;
     delete evt.href; delete evt.at;
     for (const k of URL_KEYS) if (evt[k]) {
       let abs; try { abs = new URL(evt[k], frameUrl).href; } catch { if (isBlocked.size) return; abs = evt[k]; } // unparseable: rules cannot be checked
@@ -490,13 +495,14 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
         cdp.on('Page.screencastFrame', fm => {
           cdp.send('Page.screencastFrameAck', { sessionId: fm.sessionId }).catch(() => {});
           if (rec.liveGen !== rec.epoch || !watching()) return; // from before the last block/unblock
-          const ts = fm.metadata?.timestamp; if (rec.since && !(typeof ts === 'number' && ts * 1000 >= rec.since)) return; // painted before (or unknown)
+          const c = rec.cast; if (!c || c.cdp !== cdp) return; // no cast of this session
+          const ts = fm.metadata?.timestamp; if (!(typeof ts === 'number' && ts * 1000 >= c.since)) return; // painted before this cast started (or unknown)
           rec.lastAny = Date.now(); if (rec.lastAny - last < (rec.castOpts ? 33 : 100)) return; /* 10 fps; ~30 while a person controls the tab with a size */ last = rec.lastAny;
           // Geometry for remote input: the frame shows the whole viewport (deviceWidth × deviceHeight CSS px) only
           // without a top offset or pinch zoom; otherwise input on it is dropped.
           const md = fm.metadata || {};
           const view = !md.offsetTop && (md.pageScaleFactor ?? 1) === 1 && md.deviceWidth > 0 && md.deviceHeight > 0 ? { w: md.deviceWidth, h: md.deviceHeight } : null;
-          send(rec, fm.data, rec.epoch, view);
+          send(rec, fm.data, rec.epoch, view, c);
         });
         if (emulateFocus) { // background tabs of a headless browser stop painting: keep every page "focused"
           await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
@@ -535,14 +541,14 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
 
   // Frames are dropped when captured under an older epoch, or while the tab or any of its frames is blocked or has a
   // blocked navigation in flight.
-  function send(rec, b64, g, view) {
-    if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch) return;
+  function send(rec, b64, g, view, cast) {
+    if (detached || rec.closed || rec.page.isClosed() || g !== rec.epoch || !cast || cast !== rec.cast) return; // a retired cast is dropped
     if (rec.blocked || framesBlocked(rec)) { if (!rec.blocked) setBlocked(rec, true); return; }
     if (live.castToken) { // hub mode: this cast belongs to the connection and privacy epoch of its token
       const cur = live.castToken(rec.tabId);
-      if (!rec.token || !cur || cur.conn !== rec.token.conn || cur.ep !== rec.token.ep) { if (cur && rec.token?.conn !== cur.conn) { rec.liveGen = -1; recast(rec).catch(() => {}); } return; }
+      if (!cast.token || !cur || cur.conn !== cast.token.conn || cur.ep !== cast.token.ep) { if (cur && cast.token?.conn !== cur.conn) { rec.liveGen = -1; recast(rec).catch(() => {}); } return; }
     }
-    live.frame(rec.tabId, Buffer.from(b64, 'base64'), view ? { epoch: g, w: view.w, h: view.h } : null, rec.token);
+    live.frame(rec.tabId, Buffer.from(b64, 'base64'), view ? { epoch: g, w: view.w, h: view.h } : null, live.castToken ? cast.token : undefined);
   }
 
   // Remote input from the dashboard (interactive mode; the live server or hub client validated it and checked the lease).
@@ -579,11 +585,12 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const i = rec.in ||= newIn();
     if (i.unavailable || detached || rec.closed || rec.page.isClosed()) return null;
     if (i.cdp) return i.cdp;
+    const g = i.gen; // a session that arrives after its generation was invalidated (a timeout, a release) is detached at once
     i.creating ||= (async () => {
       let cdp = null;
       try {
         cdp = await ctx.newCDPSession(rec.page);
-        if (detached || rec.closed) { await within(cdp.detach().catch(() => {})); return null; } // disposal ended meanwhile: detached at once
+        if (detached || rec.closed || i.gen !== g) { await within(cdp.detach().catch(() => {})); return null; } // disposal ended meanwhile: detached at once
         i.cdp = cdp; return cdp;
       } catch { if (cdp) await within(cdp.detach().catch(() => {})); return null; }
     })().finally(() => { i.creating = null; });
@@ -602,39 +609,51 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     const fence = issue(i, cdp, 'Runtime.evaluate', { expression: '0', returnByValue: true });
     const res = await Promise.all([...ups, fence]);
     while (i.inflight.size) await Promise.all([...i.inflight]);
-    return res.every(Boolean) && i.held.size === 0;
+    return res.every(Boolean) ? i.held.size === 0 : 'failed'; // 'failed': an up or the fence was rejected, this session is not trusted
   }
   async function cleanup(rec) {
     const i = rec.in; if (!i || !i.cdp) { if (i?.held.size) i.held.clear(); return true; }
-    const clean = (async () => {
-      for (let n = 0; n < 3; n++) {
-        const cdp = i.cdp; if (!cdp) return false;
-        const r = await round(rec, i, cdp); if (r) return true;
-        if (r === false && i.held.size === 0) return false; // an up or the fence was rejected
-      }
-      return false;
-    })();
-    const r = await within(clean);
-    if (r === true) return true;
-    return recover(rec, i);
+    if (i.cleaning) return i.cleaning; // one owner: a handler removal, a revoke and a dispose join the same cleanup
+    return i.cleaning = (async () => {
+      const cdp = i.cdp, pin = { cancelled: false }; // pinned to this session object, cancelled when it times out
+      const clean = (async () => {
+        for (let n = 0; n < 3 && !pin.cancelled && i.cdp === cdp; n++) {
+          const r = await round(rec, i, cdp); if (r === true) return true;
+          if (r === 'failed') return false; // no further round on this session: recovery
+        }
+        return false;
+      })();
+      const r = await within(clean);
+      if (r === true) return true;
+      pin.cancelled = true;
+      return recover(rec, i, cdp);
+    })().finally(() => { i.cleaning = null; });
   }
-  async function recover(rec, i) {
+  async function recover(rec, i, from) {
+    if (i.cdp !== from) return false; // the session was already replaced: a stale completion never touches the new one
+    const deadline = Date.now() + INPUT_TIMEOUT, left = () => Math.max(1, deadline - Date.now()); // one deadline for detach, creation and fence
     const old = i.cdp; i.cdp = null; i.gen++;
-    if (old) { old.removeAllListeners?.(); await within(old.detach().catch(() => {})); }
+    if (old) { old.removeAllListeners?.(); await within(old.detach().catch(() => {}), left()); }
     const held = [...i.held.values()]; i.held.clear(); i.inflight.clear();
     if (detached || rec.closed) return false;
-    const cdp = await within(session(rec));
+    const cdp = await within(session(rec), left());
     let ok = false;
     if (cdp && cdp !== TIMEOUT) {
       for (const h of held) i.held.set(h.button ? 'b:' + h.button : 'k:' + h.key, { ...h, settled: true });
-      ok = await within(round(rec, i, cdp)) === true;
+      ok = await within(round(rec, i, cdp), left()) === true;
     }
     if (!ok) { i.unavailable = true; i.held.clear(); log(`${rec.tabId}: input reset failed; this tab is view-only`); emitNode(rec, 'input', { kind: 'unavailable' }); const c = i.cdp; i.cdp = null; if (c) within(c.detach().catch(() => {})); }
     return ok;
   }
+  // The first session of a lease is created within the input timeout: otherwise the take fails 'unavailable' (never a permanent busy).
+  async function prepared(rec) {
+    const i = rec.in ||= newIn(), c = await within(session(rec));
+    if (c === TIMEOUT) { i.gen++; return 'unavailable'; } // a session that arrives later is detached (its generation is stale)
+    return c ? 'ok' : (i.unavailable ? 'unavailable' : 'tab');
+  }
   async function input(rec, ev) {
     const { page } = rec, alive = () => !ev.alive || ev.alive();
-    if (ev.kind === 'prepare') return rec.in?.unavailable ? 'unavailable' : detached || rec.closed || page.isClosed() ? 'tab' : (await session(rec)) ? 'ok' : (rec.in?.unavailable ? 'unavailable' : 'tab');
+    if (ev.kind === 'prepare') return rec.in?.unavailable ? 'unavailable' : detached || rec.closed || page.isClosed() ? 'tab' : (await prepared(rec));
     if (ev.kind === 'release') { // the lease ended: end of control (default picture again), then buttons and keys go up, even on a now blocked page
       if (rec.castOpts) { rec.castOpts = null; recast(rec).catch(() => {}); }
       if (rec.in) rec.in.gen++; // an input still being dispatched stops before its next step
@@ -658,17 +677,17 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
       if (rec.liveGen !== rec.epoch) return false;
       return !ev.view || ev.view.epoch === rec.epoch; // pointer input: its frame is of the current document epoch
     };
-    const heldUp = ev.kind === 'mouse' && ev.action === 'up' && i.held.has('b:' + ev.button) || ev.kind === 'key' && ev.action === 'up';
-    if (!heldUp && !ok()) return;
+    if (!ok()) return; // a viewer's up goes through the same check: the cleanup round ends held buttons and keys
     if (ev.kind === 'reload') { await page.reload({ waitUntil: 'commit' }).catch(() => {}); return; }
     const cdp = await session(rec); if (!cdp) return;
-    if (!heldUp && !ok()) return;
+    if (!ok()) return;
+    const go = (method, params) => (ok() ? issue(i, cdp, method, params) : Promise.resolve(false)); // checked right before every browser call
     let x, y;
     if (ev.kind === 'mouse' || ev.kind === 'wheel') {
       const v = ev.view; if (!v) return;
       x = Math.min(ev.x * v.w, v.w - 1); y = Math.min(ev.y * v.h, v.h - 1);
     }
-    const mouse = (type, extra = {}) => issue(i, cdp, 'Input.dispatchMouseEvent', { type, x, y, modifiers: modifiers(i), buttons: buttons(i), ...extra });
+    const mouse = (type, extra = {}) => go('Input.dispatchMouseEvent', { type, x, y, modifiers: modifiers(i), buttons: buttons(i), ...extra });
     switch (ev.kind) {
       case 'mouse': {
         const key = 'b:' + ev.button;
@@ -680,28 +699,29 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
           p.then(() => { h.settled = true; }); await p; return;
         }
         const h = i.held.get(key); if (!h) return; // its down was dropped
-        if (!h.settled) { await Promise.all([...i.inflight]); }
+        if (!h.settled) { await Promise.all([...i.inflight]); if (!ok()) return; }
         const afterSettle = h.settled;
         const ok2 = await mouse('mouseReleased', { button: ev.button, clickCount: ev.clicks, buttons: 0 });
         if (ok2 && afterSettle && i.held.get(key) === h) i.held.delete(key);
         return;
       }
       case 'wheel': await mouse('mouseMoved', { button: 'none' }); if (ok()) await mouse('mouseWheel', { deltaX: ev.dx, deltaY: ev.dy }); return;
-      case 'text': await issue(i, cdp, 'Input.insertText', { text: ev.text }); return;
+      case 'text': await go('Input.insertText', { text: ev.text }); return;
       case 'key': {
         const kp = keyParams(ev.key), key = 'k:' + ev.key;
         if (ev.action === 'up') {
           const h = i.held.get(key); if (!h) return;
-          if (!h.settled) await Promise.all([...i.inflight]);
+          if (!h.settled) { await Promise.all([...i.inflight]); if (!ok()) return; }
           const afterSettle = h.settled;
-          const ok2 = kp ? await issue(i, cdp, 'Input.dispatchKeyEvent', { type: 'keyUp', ...kp, modifiers: modifiers(i) }) : true;
+          const ok2 = kp ? await go('Input.dispatchKeyEvent', { type: 'keyUp', ...kp, modifiers: modifiers(i) }) : true;
           if (ok2 && afterSettle && i.held.get(key) === h) i.held.delete(key);
           return;
         }
         // A character outside the table (ç, é, €...) is typed as text; any other unknown key is dropped.
-        if (!kp || (!kp.code && [...ev.key].length === 1 && kp.windowsVirtualKeyCode === 0)) { if ([...ev.key].length === 1) await issue(i, cdp, 'Input.insertText', { text: ev.key }); return; }
+        if (!kp || (!kp.code && [...ev.key].length === 1 && kp.windowsVirtualKeyCode === 0)) { if ([...ev.key].length === 1) await go('Input.insertText', { text: ev.key }); return; }
+        if (!ok()) return;
         const h = setDown(i, key, { key: ev.key });
-        const p = issue(i, cdp, 'Input.dispatchKeyEvent', { type: kp.text ? 'keyDown' : 'rawKeyDown', ...kp, modifiers: modifiers(i) });
+        const p = go('Input.dispatchKeyEvent', { type: kp.text ? 'keyDown' : 'rawKeyDown', ...kp, modifiers: modifiers(i) });
         p.then(() => { h.settled = true; }); await p;
       }
     }

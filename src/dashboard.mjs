@@ -49,7 +49,7 @@ export function focusChromeTab(url) {
  * (best effort, macOS + Google Chrome). Otherwise a new tab is opened.
  */
 export async function showDashboard(live, { waitMs = 3000, log = console.log, signal } = {}) {
-  if (live.closed || signal?.aborted) return;
+  if (live.closed || signal?.aborted || live.transport === 'hub') return; // hub mode: the person opens the e2ebot UI
   // Interactive: always a new tab with the control link (a tab already open does not hold this run's claim).
   if (live.controlUrl) { openUrl(live.controlUrl, log); log('opened dashboard with control'); return; }
   const url = live.dashboardUrl;

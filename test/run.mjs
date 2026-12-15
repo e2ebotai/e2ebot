@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
 import net from 'node:net';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { startHub, readHubInfo, readStopped, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
 import { parseUiInput, checkRelayInput } from '../src/relay-input.mjs';
 import { connectHub, HubProtoError, authMac, clientAuth, checkAuth, serverProof, selectProto } from '../src/hub-auth.mjs';
@@ -22,6 +22,8 @@ import crypto from 'node:crypto';
 import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, stateDir, stateHash } from '../src/runs.mjs';
 import { createHubClient, cutJson } from '../src/hub-client.mjs';
 import { createControl } from '../src/run-control.mjs';
+import { createRunState } from '../src/run-state.mjs';
+import { showDashboard } from '../src/dashboard.mjs';
 import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
@@ -3180,7 +3182,11 @@ test('relay 14: blocked and closed purge frames that wait for room; the flush se
   r.tab('t4', 2); await until(() => u.of('tab').filter(m => m.tab.tabId === 't4').length === 2, 3000, 't4 reopened at ep 2');
   seed14.inject('v1', r.conn, 't4', { ep: 0, fid: 77, seq: 77, jpeg: Buffer.alloc(60) }); assert.ok(hub.stats.pendingBytes > 0, 'stale entry is queued'); full = false;
   await until(() => hub.stats.pendingBytes === 0, 3000, 'the flush drops the stale entry'); await sleep(150); assert.equal(u.frames.length, 1, 'the stale frame never reached the viewer');
-  full = true; seed14.inject('v1', r.conn, 't4', { ep: 2, fid: 78, seq: 78, jpeg: Buffer.alloc(60) }); full = false; await until(() => u.frames.length === 2, 3000, 'positive control: an entry at the current ep is flushed'); assert.equal(u.frames[1].tab, 't4'); assert.equal(u.frames[1].ep, 2); stop(u);
+  full = true; seed14.inject('v1', r.conn, 't4', { ep: 2, fid: 78, seq: 78, jpeg: Buffer.alloc(60) }); full = false; await until(() => u.frames.length === 2, 3000, 'positive control: an entry at the current ep is flushed'); assert.equal(u.frames[1].tab, 't4'); assert.equal(u.frames[1].ep, 2);
+  // independent blocked check: an entry at the CURRENT ep (1) of a tab that is blocked right now is dropped by the blocked check alone
+  r.tab('t5'); await u.wait(m => m.t === 'tab' && m.tab.tabId === 't5'); r.delta({ t: 'blocked', tabId: 't5', url: 'u', ep: 1 }); await u.wait(m => m.t === 'blocked' && m.tabId === 't5'); const f0 = u.frames.length;
+  full = true; seed14.inject('v1', r.conn, 't5', { ep: 1, fid: 79, seq: 79, jpeg: Buffer.alloc(60) }); assert.ok(hub.stats.pendingBytes > 0, 'blocked-tab entry is queued'); full = false;
+  await until(() => hub.stats.pendingBytes === 0, 3000, 'the flush drops it'); await sleep(150); assert.equal(u.frames.length, f0, 'nothing of a blocked tab is flushed'); stop(u);
 }, { flushMs: 50, _test: Object.assign(seed14 = {}, { buffered: () => (full ? 1 << 20 : 0) }) }));
 let seed14;
 let full = false;
@@ -3800,9 +3806,11 @@ test('input: a key held down gets its keyup on release; a mouse event with a sta
 test('input: after a block the release still ends the buttons; new input on the blocked page is refused', () => inCase(async ({ h, mouse, log, page, live }) => {
   await h({ kind: 'prepare' }); await mouse('down'); await until(async () => (await log()).includes('mousedown:0'), 3000, 'down');
   await page.goto(BASE + '/login'); await until(() => live.blocks.at(-1) === true, 4000, 'blocked');
-  await mouse('down', { seq: 2 }); await h({ kind: 'key', action: 'down', key: 'b', code: 'KeyB' }); await h({ kind: 'release' });
+  await page.evaluate(() => { window.__dst = []; for (const t of ['mousedown', 'mouseup', 'keydown', 'keyup']) addEventListener(t, () => window.__dst.push(t), true); }); // the destination document
+  await mouse('down', { seq: 2 }); await mouse('up', { seq: 2 }); await h({ kind: 'key', action: 'down', key: 'b', code: 'KeyB' }); await h({ kind: 'key', action: 'up', key: 'b', code: 'KeyB' });
+  await sleep(200); assert.deepEqual(await page.evaluate(() => window.__dst), [], 'no viewer input reaches the blocked document');
+  await h({ kind: 'release' });
   assert.equal(h.state().buttons.size, 0, 'released across the block');
-  const logged = await page.evaluate(() => window.__log || []); assert.ok(!logged.includes('mousedown:0') || true);
 }));
 
 // A spy over every CDP session opened after `arm()`: records the order of Input.* and the fence; `fail(pred)` rejects matches.
@@ -3844,9 +3852,9 @@ const ctlRig = (o = {}) => {
   const replies = [], enq = [], calls = [], tabs = new Map([['t1', { views: new Map([[5, { w: 100, h: 50, epoch: 0 }]]), seq: 9, epochStartSeq: 1, lastView: { w: 100, h: 50, epoch: 0 } }]]);
   const state = { buttons: new Set(), unavailable: false }; let fact = { published: true, blocked: false, ep: 0 }, lease = 0, here = true;
   const st = { tabs, gone: new Set(), queues: new Map(), hasHandler: () => true, peek: () => state, enqueue: (id, ev) => enq.push(ev), call: async (id, ev) => { calls.push(ev.kind); return ev.kind === 'prepare' ? (o.prepare ?? 'ok') : true; } };
-  const cn = { id: 'cn' }, stats = { inputsDropped: 0 };
-  const c = createControl({ st, interactive: o.interactive ?? true, stats, conn: () => (here ? cn : null), fact: () => fact, reply: (_c, m) => replies.push(m), event: () => {}, record: () => {}, present: () => true, nextLease: () => ++lease });
-  return { c, cn, replies, enq, calls, st, stats, state, setFact: f => { fact = f && { ...fact, ...f }; }, drop: () => { here = false; } };
+  const cn = { id: 'cn' }, stats = { inputsDropped: 0 }, events = []; let isDown = false;
+  const c = createControl({ st, interactive: o.interactive ?? true, stats, conn: () => (here ? cn : null), down: () => isDown, fact: () => fact, reply: (_c, m) => replies.push(m), event: (id, e) => events.push(e), record: () => {}, present: () => true, nextLease: () => ++lease });
+  return { c, cn, replies, enq, calls, st, stats, state, events, setDown: v => { isDown = v; }, setFact: f => { fact = f && { ...fact, ...f }; }, drop: () => { here = false; } };
 };
 const mouseIn = (x = {}) => ({ kind: 'mouse', tabId: 't1', action: 'move', x: 0.5, y: 0.5, seq: 5, button: 'none', clicks: 1, ep: 0, ...x });
 
@@ -3872,9 +3880,13 @@ test('run-control: release with a wrong lease, a wrong viewer, a blocked or miss
   r.setFact({ blocked: false }); await r.c.release(r.cn, { viewer: 'v1', rq: 5, tabId: 't1', lease: 1 }); assert.deepEqual(r.replies[3], { t: 'released', viewer: 'v1', rq: 5, tabId: 't1', lease: 1, ok: true });
 });
 
-test('run-control: a release that crosses a block or a close sends no reply of its own', async () => {
+test('run-control: a release that crosses a block or a close replies released ok:false with why blocked or tab', async () => {
   const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.replies.length = 0;
-  const p = r.c.release(r.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 1 }); r.setFact({ blocked: true }); await p; assert.deepEqual(r.replies, []);
+  const p = r.c.release(r.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 1 }); r.setFact({ blocked: true }); await p;
+  assert.deepEqual(r.replies.filter(m => m.t === 'released'), [{ t: 'released', viewer: 'v1', rq: 2, tabId: 't1', lease: 1, ok: false, why: 'blocked' }]);
+  const q = ctlRig(); await q.c.take(q.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); q.replies.length = 0;
+  const p2 = q.c.release(q.cn, { viewer: 'v1', rq: 2, tabId: 't1', lease: 1 }); q.setFact({ published: false }); await p2;
+  assert.deepEqual(q.replies.filter(m => m.t === 'released').map(m => [m.ok, m.why]), [[false, 'tab']]);
 });
 
 test('run-control: input drops on a dead lease, a wrong ep (mouse, wheel), a missing view; passes with the view of its seq', async () => {
@@ -3950,10 +3962,10 @@ test('input: an up issued while its down is still in flight does not count; the 
   assert.ok(spy.calls.filter(c => c[2] === 'mouseReleased').length >= 2, 'the up was sent again after the down settled');
 }));
 
-test('input: a rejected up is retried in the next round of the same session (up to three rounds), no recovery', () => spyCase(async ({ h, mouse, spy, log }) => {
+test('input: a rejected up aborts the round on that session and starts recovery on a new one', () => spyCase(async ({ h, mouse, spy, log }) => {
   await h({ kind: 'prepare' }); const s0 = spy.sessions; let n = 0; spy.rules.push((m, a) => m === 'Input.dispatchMouseEvent' && a.type === 'mouseReleased' && ++n === 1);
   await mouse('down'); await until(async () => (await log()).includes('mousedown:0'), 3000, 'down'); await h({ kind: 'release' });
-  assert.equal(spy.sessions, s0, 'same session'); assert.ok((await log()).includes('mouseup:0')); assert.equal(h.state().buttons.size, 0); assert.equal(h.state().unavailable, false);
+  assert.equal(spy.sessions, s0 + 1, 'no more rounds on the rejecting session: recovery opened one new session'); assert.ok((await log()).includes('mouseup:0')); assert.equal(h.state().buttons.size, 0); assert.equal(h.state().unavailable, false);
 }));
 
 test('input: release waits for a slow down in flight; a wheel stopped by the release never sends its second step', () => spyCase(async ({ h, spy, view }) => {
@@ -3963,7 +3975,7 @@ test('input: release waits for a slow down in flight; a wheel stopped by the rel
 }));
 
 const defer = () => { let res; const p = new Promise(r => { res = r; }); return { p, res }; };
-test('run-control: barriers of one tab never overlap; a take during a barrier is busy; a takeover replies busy only after the barrier', async () => {
+test('run-control: barriers of one tab never overlap; a take during a barrier is busy; a takeover replies busy at once', async () => {
   const r = ctlRig(); let running = 0, maxRun = 0; const gates = [];
   let prepares = 0; r.st.call = async (id, ev) => { if (ev.kind === 'prepare') { prepares++; return 'ok'; } running++; maxRun = Math.max(maxRun, running); const g = defer(); gates.push(g); await g.p; running--; return true; };
   await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.replies.length = 0;
@@ -3972,5 +3984,120 @@ test('run-control: barriers of one tab never overlap; a take during a barrier is
   // takeover: owner v3, v4 takes; busy comes only after the barrier ends
   const r2 = ctlRig(); const gs = []; r2.st.call = async (id, ev) => { if (ev.kind === 'prepare') return 'ok'; const g = defer(); gs.push(g); await g.p; return true; };
   await r2.c.take(r2.cn, { viewer: 'v3', rq: 1, tabId: 't1', ep: 0 }); r2.replies.length = 0; let done = false; const tk = r2.c.take(r2.cn, { viewer: 'v4', rq: 2, tabId: 't1', ep: 0 }).then(() => { done = true; });
-  await sleep(50); assert.equal(done, false, 'busy waits for the barrier'); gs[0].res(); await tk; assert.equal(r2.replies.at(-1).why, 'busy');
+  await sleep(50); assert.equal(done, true, 'busy comes as soon as the barrier starts'); assert.equal(r2.replies.at(-1).why, 'busy'); gs[0].res(); await tk;
 });
+
+
+// ---- B3 commit A: red tests for findings 1-17 ----------------------------------------------------------------------
+test('b3 #1 tap: an event is dropped when ANOTHER frame is blocked, even if the cached rec.blocked still says open', () => tapCase(async ({ live, page }) => {
+  PAGES['/ok-with-login-frame'] = html('<h1>top</h1><iframe id=f src="/login/in-frame"></iframe>');
+  await page.goto(BASE + '/ok-with-login-frame'); await until(() => page.frames().some(f => f.url().includes('/login/')), 4000, 'login frame');
+  await fire(page, { type: 'click', ts: 30, href: BASE + '/ok', at: Date.now() }); await fire(page, { type: 'click', ts: 31, href: BASE + '/ok', at: Date.now() }); await sleep(300);
+  assert.equal(clicks(live, 30).length + clicks(live, 31).length, 0, 'nothing of a tab with a blocked frame');
+}));
+
+test('b3 #2 frame provenance: a screencast frame painted before its cast started is dropped; a fresh one passes', async () => {
+  const live = stubLive(), ctx = await browser.newContext(), sess = []; const orig = ctx.newCDPSession.bind(ctx); ctx.newCDPSession = async p => { const s = await orig(p); sess.push(s); return s; };
+  const att = await attachLive(ctx, { live, fallbackShots: false }); const page = await ctx.newPage();
+  try {
+    await page.goto(BASE + '/ok'); await att.ready(page); await until(() => live.frames.length > 0, 6000, 'a frame'); await sleep(250);
+    const s = sess.find(x => x.listenerCount('Page.screencastFrame') > 0); assert.ok(s, 'the screencast session');
+    const n0 = live.frames.length, jpg = Buffer.alloc(20, 7).toString('base64'), md = ts => ({ sessionId: 1, data: jpg, metadata: { timestamp: ts, deviceWidth: 10, deviceHeight: 10 } });
+    for (let k = 0; k < 20; k++) { s.emit('Page.screencastFrame', md((Date.now() - 600000) / 1000)); await sleep(30); } // repeated: some pass the 10 fps limit
+     assert.ok(!live.frames.some(f => f.b && Buffer.from(f.b).equals(Buffer.alloc(20, 7))), 'a late frame of a retired cast is dropped');
+    await until(() => { s.emit('Page.screencastFrame', md(Date.now() / 1000 + 1)); return live.frames.some(f => f.b && Buffer.from(f.b).equals(Buffer.alloc(20, 7))); }, 3000, 'a fresh frame passes'); void n0;
+  } finally { await att.detach(); await ctx.close(); }
+});
+
+test('b3 #3 sync frames: many big frames never push bufferedAmount past the text budget; sync-end arrives; the run stays connected', () => clientWith(async (live, hub, dir) => {
+  for (let i = 0; i < 40; i++) { const id = 'tab' + (i + 1); live.open(id); live.update(id, { url: 'https://a.test/' + i, title: 't' + i }); live.frame(id, Buffer.alloc(100 * 1024, i), null, live.castToken(id)); }
+  await sleep(200); const cn = live._test.lastConn(); let peak = 0; const send = cn.ws.send.bind(cn.ws); cn.ws.send = (...a) => { const r = send(...a); peak = Math.max(peak, cn.ws.bufferedAmount); return r; };
+  const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot'); await sleep(500);
+  assert.ok(peak <= 256 * 1024 + 128 * 1024, 'peak ' + peak); assert.equal(live.hub.state, 'connected'); stop(u);
+}, { idleMs: 60000 }));
+
+test('b3 #4 ids: literal and generated tab and window ids never collide, in both insertion orders', async () => {
+  for (const order of [['tab1', 'a b'], ['a b', 'tab1']]) await clientWith(async (live, hub, dir) => {
+    for (const id of order) { live.open(id, { win: id }); live.update(id, { url: 'https://a.test/' + id.length, title: id }); }
+    const g = live.newTabId(); live.open(g); live.update(g, { url: 'https://a.test/g', title: 'g' });
+    const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot'); const ids = u.of('snapshot')[0].tabs.map(t => t.tabId);
+    assert.equal(new Set(ids).size, 3, order.join('|') + ' -> ' + ids.join(',')); const wins = u.of('snapshot')[0].tabs.map(t => t.win); assert.equal(new Set(wins).size, 3, 'windows ' + wins.join(',')); stop(u);
+  }, { idleMs: 60000 });
+});
+
+test('b3 #5 history: a 3000 x 3-byte-char row never reaches a snapshot, on the delta and the snapshot path', () => clientWith(async (live, hub, dir) => {
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); live.event('tab1', { type: 'console.log', message: '€'.repeat(3000) }); live.event('tab1', { type: 'click', ts: 2 });
+  const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot'); const ev = u.of('snapshot')[0].events;
+  assert.ok(!JSON.stringify(ev).includes('€€€'), 'no oversized row'); assert.ok(ev.some(e => e.ev?.ts === 2), 'the small row stays'); assert.equal(hub.stats.runErrors, 0); stop(u);
+}, { idleMs: 60000 }));
+
+test('b3 #8 the first input session is bounded: a slow session fails the take unavailable, the next take works', async () => {
+  const live = stubLive(), ctx = await browser.newContext(), att = await attachLive(ctx, { live, fallbackShots: false }), page = await ctx.newPage();
+  try {
+    await page.goto(BASE + '/input'); await att.ready(page); await until(() => live.frames.at(-1)?.v, 6000, 'frame'); const h = [...live.handlers.values()].at(-1);
+    const orig = ctx.newCDPSession.bind(ctx); ctx.newCDPSession = async p => { await sleep(3500); return orig(p); };
+    const t0 = Date.now(); assert.equal(await h({ kind: 'prepare' }), 'unavailable'); assert.ok(Date.now() - t0 < 3300, 'bounded at 2 s: ' + (Date.now() - t0));
+    ctx.newCDPSession = orig; await sleep(2000); assert.equal(await h({ kind: 'prepare' }), 'ok', 'no permanent busy');
+  } finally { await att.detach(); await ctx.close(); }
+});
+
+test('b3 #9 close: a take while closing and a prepare pending when close starts grant nothing', async () => {
+  const r = ctlRig(); r.setDown(true); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); assert.equal(r.replies[0].ok, false); assert.equal(r.c.ownerOf('t1'), null);
+  const q = ctlRig(); const g = defer(); q.st.call = async (id, ev) => { if (ev.kind === 'prepare') { await g.p; return 'ok'; } return true; };
+  const tk = q.c.take(q.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); await sleep(20); q.setDown(true); const rv = q.c.revokeAll('close'); g.res(); await tk; await rv;
+  assert.equal(q.replies.find(m => m.t === 'took').ok, false, 'no grant'); assert.equal(q.c.ownerOf('t1'), null);
+});
+
+test('b3 #10 the revocation audit reaches the log even when the connection is gone; a takeover is busy at once', async () => {
+  const r = ctlRig(); await r.c.take(r.cn, { viewer: 'v1', rq: 1, tabId: 't1', ep: 0 }); r.drop(); await r.c.revoke('t1', 'loss');
+  assert.ok(r.events.some(e => e.type === 'node:input' && e.kind === 'release'), 'audit written: ' + JSON.stringify(r.events));
+});
+
+test('b3 #11 loss clears every frame reference of the connection', () => clientWith(async live => {
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); live.frame('tab1', Buffer.alloc(1000, 1), null, live.castToken('tab1')); await sleep(100);
+  const cn = live._test.lastConn(), tok = live.castToken('tab1'); assert.ok(cn.last.size > 0, 'a last frame is kept'); assert.equal(typeof tok?.conn, 'number', 'a token holds a connection id, not the connection'); cn.ws.terminate(); await until(() => cn.lost, 3000, 'lost'); assert.equal(cn.last.size, 0, 'no jpeg survives the loss');
+}, { idleMs: 60000 }));
+
+test('b3 #12 closeLog: a stream that never closes is destroyed after 2 s; later lines never reopen the log', async () => {
+  const dir = hubDir(), f = path.join(dir, 'x.jsonl'), orig = fs.createWriteStream; let made = 0, destroyed = false;
+  fs.createWriteStream = () => { made++; const e = new EventEmitter(); e.write = () => true; e.end = () => {}; e.destroy = () => { destroyed = true; e.destroyed = true; }; e.destroyed = false; return e; };
+  try {
+    const st = createRunState({ runId: 'r', label: 'l', logFile: f, interactive: false, stats: {}, hooks: { closed: () => false, send() {}, sendFrame() {}, dropPending() {}, releaseOwner() {} } });
+    st.event('t', { type: 'x' }); const t0 = Date.now(); await st.closeLog(); const dt = Date.now() - t0; assert.ok(dt >= 1800 && dt < 3500, 'waited ' + dt); assert.ok(destroyed, 'destroyed');
+    st.event('t', { type: 'y' }); assert.equal(made, 1, 'never reopened');
+  } finally { fs.createWriteStream = orig; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('b3 #13 stopped.json: a marker with an extra-key entry is replaced by a valid one at the next stop', () => hubWith(async (hub, dir) => {
+  writePrivateJson(path.join(dir, 'stopped.json'), { list: [{ generation: 'a'.repeat(32), ts: 1, extra: 1 }] });
+  const k = await connectHub({ dir, role: 'ctl', path: '/ctl' }); k.ws.send('{"t":"stop","reason":"cli"}'); await hub.closed;
+  assert.ok(readStopped(dir).has(hub.generation), 'the new marker is valid and readable'); assert.ok(!readStopped(dir).has('a'.repeat(32)));
+}, { idleMs: 60000, closeGraceMs: 300 }));
+
+test('b3 #14 adoption: a bye stop in the same read as the proof goes log-only with no reconnect', async () => {
+  const fh = await fhRun(ws => { ws.send('{"t":"bye","reason":"stop"}'); });
+  const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT });
+  try { await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); await sleep(300); assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 1, 'no second connection'); }
+  finally { await live.close(); await fh.stop(); }
+});
+
+test('b3 #15 connectHub: a pre-aborted signal rejects before any socket; the abort listener is gone after every terminal path', async () => {
+  let conns = 0; const fh = await fhRun(() => {}); fh.wss.on('connection', () => { conns++; });
+  try {
+    const ac = new AbortController(); ac.abort(); await assert.rejects(connectHub({ dir: fh.dir, role: 'run', path: '/run', signal: ac.signal }), /hub absent/); await sleep(100); assert.equal(conns, 0, 'no socket');
+    const ok = new AbortController(); const c = await connectHub({ dir: fh.dir, role: 'run', path: '/run', signal: ok.signal }); assert.equal(getEventListeners(ok.signal, 'abort').length, 0, 'success path'); c.ws.terminate();
+    const bad = await fakeHub(ws => hello(ws, 'd'.repeat(32))); const ac2 = new AbortController(); await assert.rejects(connectHub({ dir: bad.dir, role: 'run', path: '/run', signal: ac2.signal })); assert.equal(getEventListeners(ac2.signal, 'abort').length, 0, 'failure path'); await bad.stop();
+  } finally { await fh.stop(); }
+});
+
+test('b3 #16 retry: abort listeners do not pile up over many reconnects', async () => {
+  const fh = await fhRun(ws => setTimeout(() => ws.terminate(), 20)); const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT });
+  try { await live.listen(); await until(() => msgsOf(fh).filter(m => m.t === 'run').length >= 8, 8000, 'eight connections'); assert.ok(live._test.abortListeners() <= 3, 'listeners ' + live._test.abortListeners()); assert.ok(live._test.timers() <= 3, 'timers ' + live._test.timers()); }
+  finally { await live.close(); await fh.stop(); }
+});
+
+test('b3 #17 frame() works without a token for a synchronous producer; showDashboard is a no-op in hub mode', () => clientWith(async (live, hub, dir) => {
+  live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
+  live.frame('tab1', Buffer.alloc(10, 1), null); await until(() => u.frames.length === 1, 3000, 'a frame without a token'); stop(u);
+  let called = 0; const l2 = { transport: 'hub', closed: false, waitViewer: () => { called++; return Promise.resolve(false); }, dashboardUrl: 'http://x' }; await showDashboard(l2, { log: () => { called++; } }); assert.equal(called, 0);
+}, { idleMs: 60000 }));

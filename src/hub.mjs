@@ -34,14 +34,17 @@ let warnedStopped = false;
  * connected to generation G and lost the socket stays log-only when G is listed. An unreadable, malformed or over-cap
  * file gives an empty set and one warning (an explicit start must still work).
  */
+// One validator for read and append: a marker that fails it is ignored by the reader and replaced by the next stop.
+function validStopped(r) {
+  return !!r && typeof r === 'object' && Object.keys(r).length === 1 && Array.isArray(r.list) && r.list.length <= STOPPED_KEEP
+    && r.list.every(e => e && typeof e === 'object' && Object.keys(e).length === 2 && typeof e.generation === 'string' && HEX32.test(e.generation) && Number.isInteger(e.ts));
+}
 export function readStopped(dir) {
   const none = new Set();
   let real; try { real = trustedDir(dir, { create: false }); } catch { return none; }
   const file = path.join(real, 'stopped.json');
   const r = readPrivateJson(file, STOPPED_MAX, { private: true });
-  const ok = r && typeof r === 'object' && Object.keys(r).length === 1 && Array.isArray(r.list) && r.list.length <= STOPPED_KEEP
-    && r.list.every(e => e && typeof e === 'object' && Object.keys(e).length === 2 && typeof e.generation === 'string' && HEX32.test(e.generation) && Number.isInteger(e.ts));
-  if (ok) return new Set(r.list.map(e => e.generation));
+  if (validStopped(r)) return new Set(r.list.map(e => e.generation));
   if (!warnedStopped && fs.existsSync(file)) { warnedStopped = true; console.error('[e2ebot] stopped.json is unreadable: ignored'); }
   return none;
 }
@@ -49,7 +52,7 @@ export function readStopped(dir) {
 function appendStopped(dir, generation, write) {
   let list = [];
   const r = readPrivateJson(path.join(dir, 'stopped.json'), STOPPED_MAX, { private: true });
-  if (r && Array.isArray(r.list)) list = r.list.filter(e => e && typeof e.generation === 'string' && HEX32.test(e.generation) && Number.isInteger(e.ts));
+  if (validStopped(r)) list = r.list; // an invalid list starts fresh
   list.push({ generation, ts: Date.now() });
   write(path.join(dir, 'stopped.json'), { list: list.slice(-STOPPED_KEEP) });
 }
