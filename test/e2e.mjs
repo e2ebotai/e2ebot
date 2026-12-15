@@ -511,7 +511,7 @@ async function scenarioOptOut() {
 // ---- j. hub mode (the default since 0.8) ----
 const HUB_ENV = dir => ({ E2EBOT_STATE_DIR: dir, E2EBOT_HUB_PORT: '0' });
 const hubInfo = dir => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'ui.json'), 'utf8')); } catch { return null; } };
-const hubPids = dir => execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => (l.includes('__hub-serve') || l.includes('hub-trace.mjs')) && l.includes(dir)).map(l => +l.trim().split(/\s+/)[0]);
+const hubPids = dir => execFileSync('ps', ['-axo', 'pid=,command=']).toString().split('\n').filter(l => (l.includes('__hub-serve') || l.includes('hub-trace.mjs') || l.includes('hub-window.mjs')) && l.includes(dir)).map(l => +l.trim().split(/\s+/)[0]);
 const portOpen = port => new Promise(r => { const s = net.connect(port, '127.0.0.1'); s.on('connect', () => { s.destroy(); r(true); }); s.on('error', () => r(false)); });
 // A Node client of the hub's /ui socket (ticket from /ctl, as the browser UI gets it).
 async function uiClient(dir) {
@@ -759,12 +759,35 @@ async function scenarioHub() {
   check('j hub: no __hub-serve process of this section is left', [dir, dir2, dir3, dir4, dir5, dir6, dir7].every(d => hubPids(d).length === 0), '');
 }
 
+async function scenarioAutoOpen() {
+  section('k', 'auto-open: a run opens the e2ebot window once (headless window hub), and not when one is open');
+  if (!fs.existsSync(path.join(REPO, 'test/hub-window.mjs'))) return na('this checkout has no window launcher (before 0.8.1)');
+  const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), wf = path.join(dir, 'win.txt');
+  let th, h1, h2;
+  const launches = () => { try { return fs.readFileSync(wf, 'utf8').split('\n').filter(l => l === 'launch').length; } catch { return 0; } };
+  const text = () => { try { return fs.readFileSync(wf + '.text', 'utf8'); } catch { return ''; } };
+  try {
+    th = spawn(process.execPath, [path.join(REPO, 'test/hub-window.mjs'), dir, wf], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: 'ignore' });
+    await waitFor(() => hubInfo(dir), 20000, 100);
+    h1 = cli(['open', P('/static')], { env: { ...HUB_ENV(dir), E2EBOT_OPEN: '1', E2EBOT_LABEL: 'autoopen-one' } });
+    check('k auto-open: the first run prints that it opened the window', !!await waitFor(() => /\[e2ebot\] opened the e2ebot window/.test(h1.out), 60000, 100), h1.out.slice(-300));
+    check('k auto-open: the window shows the run card', !!await waitFor(() => text().includes('autoopen-one'), 30000, 200), text().slice(0, 300));
+    check('k auto-open: open prints loaded <url> and the tab count', h1.out.includes(`loaded ${P('/static')}`) && /streaming 1 tab\(s\); press Ctrl-C to stop/.test(h1.out), h1.out.slice(-300));
+    h2 = cli(['open', P('/static')], { env: { ...HUB_ENV(dir), E2EBOT_OPEN: '1', E2EBOT_LABEL: 'autoopen-two' } });
+    check('k auto-open: a second run prints that the window is already open', !!await waitFor(() => /the e2ebot window is already open: the run shows there/.test(h2.out), 60000, 100), h2.out.slice(-300));
+    check('k auto-open: no second window was launched; the window shows both runs', launches() === 1 && !!await waitFor(() => text().includes('autoopen-two'), 30000, 200), `launches ${launches()} ` + text().slice(0, 300));
+    const x2 = await stop(h2), x1 = await stop(h1);
+    check('k auto-open: both runs stop with SIGINT, print "stopped" once and leave nothing', x1?.code === 130 && x2?.code === 130 && [h1, h2].every(h => h.out.split('stopped').length === 2 && !h.forced && !h.leftover.length), JSON.stringify([x1, x2]) + h1.out.slice(-100));
+    check('k auto-open: the hub (with its window) stops through /ctl and leaves nothing', await hubStop(dir), 'pids ' + hubPids(dir));
+  } finally { await survivors('k', dir, [h1, h2].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); try { th?.kill('SIGKILL'); } catch {} await reap(dir); }
+}
+
 // ---- main ----
 console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub]) {
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub, scenarioAutoOpen]) {
     cur = null;
     try { all.push(...((await sc()) || [])); } catch (e) { if (cur) cur.status = 'crashed'; else { section('?', sc.name); cur.status = 'crashed'; } check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
     for (const h of handles) if (h.exit === null) await stop(h); // a crashed scenario must not leave its run in the hub for the next one

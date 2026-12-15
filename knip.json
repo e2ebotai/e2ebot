@@ -3,6 +3,7 @@
   "entry": [
     "demo/demo.mjs",
     "test/hub-trace.mjs",
+    "test/hub-window.mjs",
     "src/ui/dashboard.js",
     "site/landing.js"
   ],

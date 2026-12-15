@@ -22,14 +22,17 @@ npx e2ebot stop                                      # stop the hub and its UI w
   `E2EBOT_CHROME_EXE` points at a binary). On Linux, `npx playwright-core install-deps chromium` may be needed.
 
 **Before starting it**
-- A run never opens a window. Do not pass `--no-open` or `--port` to `demo`, `open` or `run`: they are unknown options
-  (exit 2). `E2EBOT_PORT` is not read. Any unknown command or option prints the help on stderr and exits 2.
+- `demo`, `open` and `run` open the e2ebot window on the person's screen when no UI is open. Pass `--no-open` to them
+  (or set `E2EBOT_OPEN=0`) unless the person asked for the window. Do not pass `--port`: it is an unknown option (exit 2). `E2EBOT_PORT` is not read. Any unknown command or option prints the help on stderr and exits 2.
 - Every run connects to one local hub (state dir `~/.e2ebot`, `E2EBOT_STATE_DIR` moves it). The first run starts it in
   the background when none runs. The hub **outlives the run** and exits by itself after 10 minutes with no runs and no
   viewers. A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log.
   `E2EBOT_HUB_PORT` (default 3223, `0` = any free port) is read only by the hub a run starts: set it only in tests.
-- Bare `npx e2ebot`, and `stop` talk to the hub; `--no-ui` keeps a run off it. A run never opens or raises the window.
-- A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects, and
+- Bare `npx e2ebot`, and `stop` talk to the hub; `--no-ui` keeps a run off it. Only the library and the Playwright Test fixtures never open the window.
+- A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects, then one of `opened the e2ebot window`,
+  `the e2ebot window is already open: the run shows there`, `--no-open: watch it with "npx e2ebot"` or
+  `could not open the e2ebot window: <why>`. `open` prints `loaded <url>` per URL, `run` prints `running <script>` and
+  `script done`, and a signal prints `stopped`. A run also prints
   `e2ebot UI lost; reconnecting (the JSONL log goes on)` when it loses the hub.
 - Pass `--no-ui` (or `E2EBOT_UI=0`, or `register: false` in the library) to stream nothing: the run keeps only its JSONL
   log and never starts or contacts a hub. `CI` does the same unless `E2EBOT_OPEN=1` or `E2EBOT_UI=1`. A log-only run
@@ -65,7 +68,8 @@ npx e2ebot stop                                      # stop the hub and its UI w
 
 **While it runs**
 - `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
-  Its line `[e2ebot] streaming; Ctrl-C to stop` does not mean every URL loaded: a failed URL is printed before it.
+  Its line `streaming <n> tab(s); press Ctrl-C to stop` does not mean every URL loaded: each URL prints `loaded <url>` or
+  `could not load <url>: <why>` before it.
 - To see what happened without looking at the video (frames are not logged), set `E2EBOT_LOG` to a **new file per run** (it appends, and tab ids
   restart at `tab1` each run). One JSON object per line:
   - `{"type":"tab","tab":{"tabId","url","title","status":"open","win","opener"?}}` (`win`: one id per browser context, tabs
@@ -95,7 +99,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
 | Path | What |
 |---|---|
 | `bin/e2ebot.mjs` | CLI (argument parsing, bare command, `demo`/`open`/`run`/`stop`, internal `__hub-serve`, shutdown) |
-| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `hub.mjs`, `hub-auth.mjs`, `hub-ws.mjs`, `hub-relay.mjs`, `hub-lock.mjs` (the hub: lock, key file, Host/Origin/ticket checks, relay), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
+| `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `cli-window.mjs` (the open rule and the window request shared by the bare command and the runs), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `hub.mjs`, `hub-auth.mjs`, `hub-ws.mjs`, `hub-relay.mjs`, `hub-lock.mjs` (the hub: lock, key file, Host/Origin/ticket checks, relay), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
 | `src/ui/` | the UI (static files served by the hub, shown in the app window); `app-icon.png` is the macOS Dock icon, read from disk by `app-window.mjs`, never served |
 | `site/` | the landing page at https://e2ebot.ai (static): `index.html`, `landing.css`, `landing.js`, `404.html`, `favicon.svg`, `_headers` (CSP), `_redirects` |

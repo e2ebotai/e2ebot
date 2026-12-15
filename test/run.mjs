@@ -1400,7 +1400,7 @@ test('CLI: help, version, errors', async () => {
   let r = await cli(['--help']); assert.equal(r.status, 0); assert.match(r.stdout, /Usage:/);
   r = await cli(['-v']); assert.equal(r.status, 0); assert.equal(r.stdout.trim(), pkg.version);
   r = await cli(['--values']); assert.equal(r.status, 2); assert.match(r.stderr, /only --no-open and --port/); // bare command: any other known option
-  for (const [args, re] of [[['watch'], /unknown command: watch/], [['nope'], /unknown command: nope/], [['demo', '--no-open'], /unknown option: --no-open/], [['open', '--port', '1', 'http://127.0.0.1:1/'], /unknown option: --port/], [['run', '--bogus', 'x.mjs'], /unknown option: --bogus/], [['--bogus'], /unknown option: --bogus/], [['stop', '--bogus'], /unknown option: --bogus/], [['stop', '--no-open'], /unknown option: --no-open/], [['stop', '--port', '1'], /unknown option: --port/], [['watch', '--help'], /unknown command: watch/], [['--no-open', 'demo', '--help'], /unknown option: --no-open/], [['--bogus', '--version'], /unknown option: --bogus/], [['nope', '-h'], /unknown command: nope/]]) {
+  for (const [args, re] of [[['watch'], /unknown command: watch/], [['nope'], /unknown command: nope/], [['open', '--port', '1', 'http://127.0.0.1:1/'], /unknown option: --port/], [['run', '--bogus', 'x.mjs'], /unknown option: --bogus/], [['--bogus'], /unknown option: --bogus/], [['stop', '--bogus'], /unknown option: --bogus/], [['stop', '--no-open'], /unknown option: --no-open/], [['stop', '--port', '1'], /unknown option: --port/], [['watch', '--help'], /unknown command: watch/], [['--no-open', 'demo', '--help'], /unknown option: --no-open/], [['--bogus', '--version'], /unknown option: --bogus/], [['nope', '-h'], /unknown command: nope/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re); assert.match(r.stderr, /Usage:\n/, 'the full help follows'); assert.equal(r.stdout, '');
   }
   for (const [args, re] of [[['nope'], /unknown command/], [['demo', '--bogus'], /unknown option/], [['demo', 'x'], /no arguments/],
@@ -1408,6 +1408,51 @@ test('CLI: help, version, errors', async () => {
     [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /unknown option: --port/], [['demo', '--port'], /unknown option: --port/], [['demo', '--port='], /unknown option: --port=/],
     [['demo', '--block', '--no-ui'], /needs a value/], [['demo', '--block', ' , '], /at least one rule/], [['demo', '--no-open=1'], /unknown option: --no-open=1/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
+  }
+});
+
+test('CLI: --no-open is accepted by demo, open and run (not before the command)', async () => {
+  for (const [args, re] of [[['demo', '--no-open', 'x'], /demo takes no arguments/], [['open', '--no-open'], /open needs at least one URL/], [['run', '--no-open'], /run needs a script/], [['run', '--no-open', ROOT], /not a file/]]) {
+    const r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re); assert.doesNotMatch(r.stderr, /unknown option/);
+  }
+  const r = await cli(['--no-open', 'demo']); assert.equal(r.status, 2); assert.match(r.stderr, /unknown option: --no-open/);
+  assert.match((await cli(['--help'])).stdout, /--no-open +Do not open the e2ebot window\. +Env: E2EBOT_OPEN=0 \(CI sets it\)/);
+});
+
+test('auto-open: the open rule (flag, E2EBOT_OPEN, CI)', async () => {
+  const { noWindow } = await import('../src/cli-window.mjs');
+  assert.equal(noWindow({ noOpen: true, env: { E2EBOT_OPEN: '1' } }), true); // the flag always wins
+  assert.equal(noWindow({ env: {} }), false);
+  assert.equal(noWindow({ env: { E2EBOT_OPEN: '0' } }), true);
+  assert.equal(noWindow({ env: { CI: 'true' } }), true);
+  assert.equal(noWindow({ env: { CI: 'true', E2EBOT_OPEN: '1' } }), false); // E2EBOT_OPEN=1 wins over CI
+  assert.equal(noWindow({ noOpen: false, env: { E2EBOT_OPEN: '1' } }), false);
+});
+
+const fakeLive = (viewers = 0, state = 'connecting') => {
+  const cbs = new Set(); let st = state, v = viewers;
+  return { hub: { get state() { return st; } }, closed: false, onState: cb => { cbs.add(cb); return () => cbs.delete(cb); }, waitViewer: async () => v > 0,
+    set: s => { st = s; for (const cb of [...cbs]) cb(s); } };
+};
+
+test('auto-open: no window while the run is not connected; a viewer means no show; no viewer means one show, once across a reconnect', async () => {
+  const { autoOpen } = await import('../src/cli-window.mjs');
+  const run = async (live, o) => { const said = []; let shows = 0; autoOpen(live, { show: async () => { shows++; return { state: 'open' }; }, say: m => said.push(m), ...o }); return { said, shows: () => shows }; };
+  let live = fakeLive(0), r = await run(live); await sleep(30); assert.equal(r.shows(), 0); assert.deepEqual(r.said, []); // log-only or still connecting
+  live.set('connected'); await sleep(30); assert.equal(r.shows(), 1); assert.deepEqual(r.said, ['opened the e2ebot window']);
+  live.set('connecting'); live.set('connected'); await sleep(30); assert.equal(r.shows(), 1); assert.equal(r.said.length, 1); // a reconnect does not open it again
+  live = fakeLive(1); r = await run(live); live.set('connected'); await sleep(30);
+  assert.equal(r.shows(), 0); assert.deepEqual(r.said, ['the e2ebot window is already open: the run shows there']);
+  live = fakeLive(0, 'connected'); r = await run(live); await sleep(30); assert.equal(r.shows(), 1); // already connected when it starts
+  live = fakeLive(0); r = await run(live, { link: true }); live.set('connected'); await sleep(30);
+  assert.equal(r.shows(), 0); assert.deepEqual(r.said, ['--no-open: watch it with "npx e2ebot"']);
+});
+
+test('auto-open: a failing show prints the link line; a throwing show prints one line; neither throws', async () => {
+  const { autoOpen } = await import('../src/cli-window.mjs');
+  for (const [show, re] of [[async () => ({ state: 'failed', why: 'no browser', url: 'http://127.0.0.1:1/#t=x' }), /^could not open the e2ebot window: no browser\n\[e2ebot\] open this link once \(single use, 60 s\): http:\/\/127\.0\.0\.1:1\/#t=x$/], [async () => { throw new Error('boom\nstack'); }, /^could not open the e2ebot window: boom$/], [async () => undefined, /no answer from the hub$/]]) {
+    const said = []; const live = fakeLive(0, 'connected'); autoOpen(live, { show, say: m => said.push(m) }); await sleep(30);
+    assert.equal(said.length, 1); assert.match(said[0], re);
   }
 });
 

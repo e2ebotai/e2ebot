@@ -59,7 +59,7 @@ export const liveOpts = (o, extra = {}) => ({
 const defaultLog = m => console.log('[e2ebot] ' + m);
 
 /**
- * Connects this run to the hub and streams `context` to it. A run never opens a window.
+ * Connects this run to the hub and streams `context` to it. It never opens a window (the CLI commands ask the hub for one; the library and the fixtures do not).
  * @returns {Promise<{ live: ReturnType<typeof createLive>, attachment: Awaited<ReturnType<typeof attachLive>>,
  *   attach: (ctx: any) => ReturnType<typeof attachLive>, close: () => Promise<void> }>}
  */

@@ -11,14 +11,14 @@ machine: the hub listens on `127.0.0.1` only.
 npx e2ebot demo
 ```
 
-A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects to the hub. It never opens a
-window. The hub ends by itself after 10 minutes with no runs and no viewers.
+A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects to the hub. `demo`, `open` and `run` then open the e2ebot window when no
+UI is open (see below); the library and the Playwright Test fixtures never do. The hub ends by itself after 10 minutes with no runs and no viewers.
 
 ## Upgrading from 0.7 or earlier
 
 e2ebot 0.8 shows the runs in a local window. Update with `npm i -D e2ebot@latest` (and `@e2ebot/test@latest`).
 Start the window with `npx e2ebot`. Remove `E2EBOT_ORIGINS`, `E2EBOT_INDEX_PORT`, `E2EBOT_PORT`, `--port`,
-`--no-open` on runs and the `E2E_BOT_*` names from your scripts; remove `port` from `use: { e2ebot: { … } }` and
+`--no-open` before the command and the `E2E_BOT_*` names from your scripts; remove `port` from `use: { e2ebot: { … } }` and
 rename the fixtures `e2eBot`/`e2eBotLive` to `e2ebot`/`e2ebotLive`. `npx e2ebot watch` is gone. Chrome no longer
 asks for the local network permission; you can remove that permission for e2ebot.ai.
 
@@ -47,7 +47,7 @@ npx e2ebot stop                           Stop the hub and its UI window. Runs t
 
 `npx e2ebot` with no command starts the hub when none runs, then opens the UI window (a Chromium app window with no tabs
 and no address bar, from Playwright's Chromium, installed once when missing; Chrome, then Edge, when that fails) or brings
-the open one to the front, and returns at once. Only this command raises the window; a run never does. With `--no-open`
+the open one to the front, and returns at once. `demo`, `open` and `run` also open it when none is open (a connected UI means one is: they do not open another or take the focus), and print which of these happened: `opened the e2ebot window`, `the e2ebot window is already open: the run shows there`, `--no-open: watch it with "npx e2ebot"` or `could not open the e2ebot window: <why>` with the single-use link. With `--no-open`
 (`E2EBOT_OPEN=0`, or `CI`) it prints a single-use link (60 s) instead. If the window cannot open, it prints that link too.
 `--port` applies only to a hub it starts. On macOS the Dock shows the e2ebot icon; its name stays "Google Chrome for Testing".
 
@@ -67,6 +67,7 @@ Options (only the `E2EBOT_*` names are read). Any unknown command or option prin
 | Option | Env | Meaning |
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
+| `--no-open` | `E2EBOT_OPEN=0` | `demo`, `open`, `run`: do not open the e2ebot window. `CI` sets it unless `E2EBOT_OPEN=1`. A run with `--no-ui` never opens it. |
 | `--no-ui` | `E2EBOT_UI=0` | Do not stream to the e2ebot UI: the run keeps only its JSONL log. `E2EBOT_UI=1` streams even under `CI`. Under `CI` the default is off, unless `E2EBOT_OPEN=1` (a run that is enabled by other means). |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
@@ -202,7 +203,7 @@ Lower-level pieces (`createLive`, `attachLive`) are exported too; see `src/index
 ## AI agents
 
 `AGENTS.md` (also in the npm package, at `node_modules/e2ebot/AGENTS.md`) tells coding agents how to drive the CLI:
-`--no-open` for the bare command, running many runs side by side (`E2EBOT_LABEL`, the shared hub), `--no-ui`, blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
+`--no-open` for the bare command and the runs, running many runs side by side (`E2EBOT_LABEL`, the shared hub), `--no-ui`, blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
 
 ## License
 
