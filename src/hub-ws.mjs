@@ -2,12 +2,12 @@
 // sessions). Admission is decided before ws allocates anything; every failure closes the socket and says little.
 // No run data is relayed yet.
 import crypto from 'node:crypto';
-import { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { serverHello, checkAuth, serverProof, selectProto, HUB_RANGE, canon, exact } from './hub-auth.mjs';
 
 const PATHS = { '/run': { role: 'run', max: 8 << 20 }, '/ctl': { role: 'ctl', max: 4096 }, '/ui': { role: 'ui', max: 65536 } };
 const CAP = { run: 64, ctl: 4 }; // reserved sockets per role; ui is bound by the session cap
-const MAX_PRE = 16, MAX_SESSIONS = 8, MAX_TICKETS = 16, MAX_SPENT = 64, SPENT_MS = 600000;
+const MAX_PRE = 16, MAX_SESSIONS = 8, MAX_RETIRING = 8, MAX_TICKETS = 16, MAX_SPENT = 64, SPENT_MS = 600000;
 const PRE_MSG = 1024, PRE_BYTES = 4096; // before auth: one message at most, and this many raw bytes in all
 export const MAX_CONNECTIONS = 128;
 
@@ -18,10 +18,10 @@ const parse = d => { try { return JSON.parse(d.toString('utf8')); } catch { retu
 const WARN_TWICE = '[e2ebot] hub: a UI link was used twice; if you did not open it twice, stop the hub (npx e2ebot stop)';
 
 /** Sockets of one hub. `ctx`: key (Buffer), generation, port(), rawCheck(req), reject(sock, code), idle, onStop(), stop(), and timing options. */
-export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, uiAuthMs = 5000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000 }) {
+export function createSockets({ key, generation, port, rawCheck, reject, idle, onStop, stop, pingMs = 10000, authMs = 3000, ctlMs = 10000, ticketMs = 60000, closeGraceMs = 1000 }) {
   const wss = Object.fromEntries(Object.entries(PATHS).map(([p, v]) => [p, new WebSocketServer({ noServer: true, maxPayload: v.max, perMessageDeflate: false })]));
   const all = new Set(), reserved = { run: 0, ctl: 0, ui: 0 }, authed = { run: 0, ctl: 0, ui: 0 };
-  const tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
+  const retiring = new Set(), tickets = new Map(), spent = new Map(), sessions = new Map(), seq = { r: 0, k: 0 }, logged = new Map();
   let pre = 0, down = false, hold = 0;
 
   const log = (kind, line) => { const n = performance.now(); if (n - (logged.get(kind) ?? -Infinity) >= 10000) { logged.set(kind, n); console.error(line); } };
@@ -30,14 +30,21 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     try { c.ws.close(code, why); } catch {}
     const t = setTimeout(() => c.ws.terminate(), 1000); t.unref(); c.ws.once('close', () => clearTimeout(t));
   };
+  const kill = c => { c.dead = true; c.ws.terminate(); }; // dead first: nothing already buffered in ws may act after this
+  // A socket that was replaced or evicted waits for its close reply; at most MAX_RETIRING wait, the oldest is cut first.
+  const retire = (c, code) => {
+    retiring.add(c); c.ws.once('close', () => retiring.delete(c));
+    while (retiring.size > MAX_RETIRING) { const o = retiring.values().next().value; retiring.delete(o); kill(o); }
+    drop(c, code);
+  };
   const deny = c => { log(c.path, `[e2ebot] hub: rejected ${c.path} auth`); drop(c, 4401); };
   const send = (c, m) => c.ws.send(JSON.stringify(m));
 
   const hb = setInterval(() => {
     for (const c of all) {
-      if (c.ping) { c.ws.terminate(); continue; } // no pong with the last payload: dead or hostile
+      if (c.ping) { kill(c); continue; } // no pong with the last payload: dead or hostile
       c.ping = crypto.randomBytes(8);
-      try { c.ws.ping(c.ping); } catch { c.ws.terminate(); }
+      try { c.ws.ping(c.ping); } catch { kill(c); }
     }
   }, pingMs);
   hb.unref();
@@ -50,10 +57,9 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
   function attach(c, s) { c.sess = s; s.c = c; authenticated(c); }
 
   function preAuth(c, data, isBinary) {
-    if (c.dead) return;
-    if (isBinary || data.length > PRE_MSG) return c.ws.terminate();
+    if (isBinary || data.length > PRE_MSG) return kill(c);
     const m = parse(data);
-    if (m === undefined) return c.ws.terminate();
+    if (m === undefined) return kill(c);
     if (c.role === 'ui') return uiAuth(c, m);
     const f = checkAuth(key, m, { path: c.path, gen: generation, sn: c.sn, sp: HUB_RANGE });
     if (!f) return deny(c);
@@ -71,10 +77,11 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (m.t === 'session') {
       s = sessions.get(d);
       if (!s) return deny(c);
-      if (s.c) { const old = s.c; old.sess = null; s.c = null; drop(old, 4409); } // one active socket per session
+      if (s.c) { const old = s.c; old.sess = null; s.c = null; retire(old, 4409); } // one active socket per session
     } else {
       for (const [k, v] of spent) if (now - v.t > SPENT_MS) spent.delete(k);
       const exp = tickets.get(d);
+      if (exp !== undefined && exp < now) { tickets.delete(d); return deny(c); } // expired: never "spent"
       if (exp === undefined) {
         const sp = spent.get(d);
         if (sp && !sp.warned) { sp.warned = true; console.error(WARN_TWICE); }
@@ -83,11 +90,10 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
       // One synchronous step: consume the ticket, make room, create the session, attach the socket.
       tickets.delete(d); spent.set(d, { t: now, warned: false });
       while (spent.size > MAX_SPENT) spent.delete(spent.keys().next().value);
-      if (exp < now) return deny(c);
       if (sessions.size >= MAX_SESSIONS) {
         const [od, os] = sessions.entries().next().value;
         sessions.delete(od);
-        if (os.c) { os.c.sess = null; drop(os.c, 4401); }
+        if (os.c) { os.c.sess = null; retire(os.c, 4401); }
       }
       token = rand(32); s = { c: null }; sessions.set(dg(token), s);
     }
@@ -107,7 +113,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     }
     if (exact(m, 't', 'focus') && m.t === 'show' && typeof m.focus === 'boolean') return send(c, { t: 'show', state: 'unsupported' });
     if (exact(m, 't', 'reason') && m.t === 'stop' && m.reason === 'cli') {
-      try { onStop(); } catch (e) { console.error('[e2ebot] hub: could not write the stop marker: ' + e.message); }
+      try { onStop(); } catch (e) { console.error('[e2ebot] hub: could not write the stop marker: ' + e.message); return send(c, { t: 'error', why: 'marker' }); } // the hub keeps running
       send(c, { t: 'bye' });
       return stop();
     }
@@ -126,19 +132,31 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (role === 'ui' ? h.origin !== `http://127.0.0.1:${port()}` : h.origin !== undefined) return no(403);
     if (req.method !== 'GET' || h.upgrade?.toLowerCase() !== 'websocket' || !/(^|,)\s*upgrade\s*(,|$)/i.test(h.connection ?? '')
       || h['sec-websocket-version'] !== '13' || !/^[A-Za-z0-9+/]{22}==$/.test(h['sec-websocket-key'] ?? '')) return no(400);
+    if (head.length > PRE_BYTES) return sock.destroy(); // bytes sent with the request count against the pre-auth budget
+    // We negotiate no subprotocol and no extension. Browsers offer permessage-deflate on every WebSocket: on /ui ws ignores
+    // that offer (perMessageDeflate is off), so it is accepted there; elsewhere any offer is refused.
+    if (h['sec-websocket-protocol'] !== undefined || (role !== 'ui' && h['sec-websocket-extensions'] !== undefined)) return no(400);
     if (pre >= MAX_PRE || (role !== 'ui' && reserved[role] >= CAP[role])) return no(503);
     pre++; reserved[role]++;
+    // The byte budget is installed before ws sees the socket (prepended: ws's receiver is not first). ws replays `head`
+    // through the socket as one 'data' chunk: that part is counted once, at upgrade time.
+    const st = { bytes: head.length, replay: head.length, c: null };
+    const budget = d => {
+      const n = Math.min(st.replay, d.length); st.replay -= n; st.bytes += d.length - n;
+      if (st.bytes > PRE_BYTES) { if (st.c) st.c.dead = true; sock.destroy(); }
+    };
+    sock.prependListener('data', budget);
     let started = false;
-    wss[p].handleUpgrade(req, sock, head, ws => { started = true; start(ws, sock, head, p, role); });
-    if (!started) { pre--; reserved[role]--; }
+    wss[p].handleUpgrade(req, sock, head, ws => { started = true; start(ws, sock, p, role, st, budget); });
+    if (!started) { sock.off('data', budget); pre--; reserved[role]--; }
   }
 
-  function start(ws, sock, head, path, role) {
-    const c = { ws, role, path, authed: false, dead: false, ping: null, sess: null, bytes: head.length };
+  function start(ws, sock, path, role, st, budget) {
+    const c = { ws, role, path, authed: false, dead: st.bytes > PRE_BYTES, ping: null, sess: null };
+    st.c = c;
     c.gone = new Promise(r => ws.once('close', r));
     all.add(c);
-    const budget = d => { c.bytes += d.length; if (c.bytes > PRE_BYTES) sock.destroy(); }; // stops a big frame before ws buffers it
-    sock.on('data', budget); c.stopBudget = () => sock.off('data', budget);
+    c.stopBudget = () => sock.off('data', budget);
     ws.on('error', () => {});
     ws.on('pong', d => { if (c.ping && d.equals(c.ping)) c.ping = null; }); // only the outstanding payload counts
     ws.on('close', () => {
@@ -148,13 +166,12 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
       if (c.sess?.c === c) c.sess.c = null;
     });
     ws.on('message', (data, isBinary) => {
-      if (down) return;
+      if (down || c.dead || ws.readyState !== WebSocket.OPEN) return;
       if (!c.authed) return preAuth(c, data, isBinary);
-      if (c.dead) return;
       if (role === 'ctl') return ctlCommand(c, data);
-      if (isBinary || parse(data) === undefined) ws.terminate(); // run and ui send nothing yet; valid JSON is ignored
+      if (isBinary || parse(data) === undefined) kill(c); // run and ui send nothing yet; valid JSON is ignored
     });
-    c.authTimer = setTimeout(() => deny(c), role === 'ui' ? uiAuthMs : authMs);
+    c.authTimer = setTimeout(() => deny(c), authMs);
     if (role !== 'ui') { const h = serverHello(generation); c.sn = h.sn; send(c, h.msg); }
   }
 

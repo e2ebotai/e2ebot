@@ -56,23 +56,28 @@ function rawCheck(req, port) {
   return 0;
 }
 
-export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600000, checkMs = 1000, ...timing } = {}) {
+const posInt = (name, v) => { if (v !== undefined && !(Number.isInteger(v) && v > 0)) throw new TypeError(`e2ebot: hub option ${name} must be a positive integer`); return v; };
+
+/** Timing options (ms, positive integers): pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs, checkMs. Anything else is ignored. `_writeMarker` is a test hook. */
+export async function startHub({ dir = stateDir(), port = HUB_PORT, pingMs, authMs, ticketMs, ctlMs, closeGraceMs, idleMs = 600000, checkMs = 1000, _writeMarker } = {}) {
   if (!Number.isInteger(port) || (port !== 0 && (port < 1024 || port > 65535))) throw new TypeError('e2ebot: hub port must be 0 or 1024-65535');
+  const timing = Object.fromEntries(Object.entries({ pingMs, authMs, ticketMs, ctlMs, closeGraceMs }).map(([k, v]) => [k, posInt(k, v)]).filter(([, v]) => v !== undefined));
+  posInt('idleMs', idleMs); posInt('checkMs', checkMs);
   const real = trustedDir(dir, { create: true });
   const generation = crypto.randomBytes(16).toString('hex');
   const info = path.join(real, 'ui.json');
   // Held until close(): only the holder writes or removes ui.json, so one found now is stale and is overwritten.
   const lock = await acquireHubLock(real);
   const stopFile = path.join(real, 'stopped.json'), key = crypto.randomBytes(32);
-  const idle = idleClock(idleMs);
-  let server, bound, close;
-  const sockets = createSockets({
-    key, generation, port: () => bound, idle, ...timing,
-    rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound)),
-    onStop: () => writePrivateJson(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'),
-  });
+  let server, bound, close, sockets, idle;
+  const conns = new Set(); // every accepted TCP socket, upgraded or rejected ones included
   try {
-    try { fs.unlinkSync(stopFile); } catch {} // a new generation starts clean
+    sockets = createSockets({
+      key, generation, port: () => bound, idle: (idle = idleClock(idleMs)), ...timing,
+      rawCheck: req => rawCheck(req, bound), reject: (sock, code) => rawReject(sock, code, securityHeaders(bound)),
+      onStop: () => (_writeMarker ?? writePrivateJson)(stopFile, { generation, ts: Date.now() }), stop: () => close('stop'),
+    });
+    try { fs.unlinkSync(stopFile); } catch (e) { if (e.code !== 'ENOENT') throw e; } // a new generation starts clean
     const reply = (res, code, type, body, extra) => res.writeHead(code, { ...securityHeaders(bound), ...extra, ...(type && { 'Content-Type': type + (type.startsWith('text/') ? '; charset=utf-8' : '') }) }).end(body);
     const handler = (req, res) => {
       const bad = rawCheck(req, bound);
@@ -89,6 +94,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
     // requireHostHeader off: a request without Host reaches rawCheck (421) instead of Node's headerless 400.
     server = http.createServer({ headersTimeout: 5000, requestTimeout: 10000, keepAliveTimeout: 5000, connectionsCheckingInterval: 1000, requireHostHeader: false }, handler);
     server.maxConnections = MAX_CONNECTIONS;
+    server.on('connection', sock => { conns.add(sock); sock.on('close', () => conns.delete(sock)); });
     server.on('upgrade', sockets.upgrade);
     server.maxHeadersCount = 50; // only a property works; rawCheck rejects a list that hit the cap
     // Expect: 100-continue and other expectations: never answer 100, always reject.
@@ -102,7 +108,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
     try { await listen(port); } catch (e) { if (e.code !== 'EADDRINUSE') throw e; await listen(0); }
     bound = server.address().port;
     writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: key.toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
-  } catch (e) { await sockets.shutdown('close'); server?.close(); server?.closeAllConnections?.(); await lock.release(); throw e; }
+  } catch (e) { await sockets?.shutdown('close'); for (const c of conns) c.destroy(); server?.close(); server?.closeAllConnections?.(); await lock.release(); throw e; }
 
   let done, timer, closing = null;
   const closed = new Promise(r => { done = r; });
@@ -110,6 +116,7 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, idleMs = 600
   close = (reason = 'close') => closing ??= (async () => {
     clearInterval(timer);
     await sockets.shutdown(reason);
+    for (const c of conns) c.destroy(); // survivors after the grace (a rejected upgrade whose peer does not read, ...)
     await new Promise(r => { if (!server.listening) return r(); server.close(() => r()); server.closeAllConnections(); });
     if (readHubInfo(real)?.generation === generation) try { fs.unlinkSync(info); } catch {}
     await lock.release(); // last: a new hub can only start after ui.json is gone
