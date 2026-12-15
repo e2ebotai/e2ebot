@@ -295,69 +295,9 @@ test('parsePort, envOptions, splitList', () => {
   for (const bad of ['-1', '65536', '1.5', 'abc', '', ' ', '1e3']) assert.throws(() => parsePort(bad));
   assert.deepEqual(splitList(' a, ,b '), ['a', 'b']);
   const e = envOptions({ E2EBOT_BLOCK: '/login,/mfa', E2EBOT_VALUES: '1', CI: 'true' });
-  assert.deepEqual(e, { block: ['/login', '/mfa'], values: true, open: false });
-  assert.equal(envOptions({ CI: '1', E2EBOT_OPEN: '1' }).open, true);
-  assert.deepEqual(envOptions({ E2EBOT_ORIGINS: 'x', E2EBOT_INDEX_PORT: 'x' }), {}, 'the origins and the index port are not read');
-  for (const v of ['9000', 'x']) assert.throws(() => envOptions({ E2EBOT_PORT: v }), /--port was removed in 0\.8/);
-  assert.equal(envOptions({ E2EBOT_PORT: '' }).port, undefined);
-  assert.deepEqual(mergeOptions({ port: 0, block: ['/b'], values: undefined }, { E2EBOT_PORT: 'bad', E2EBOT_BLOCK: '/a', E2EBOT_VALUES: '1' }),
-    { port: 0, block: ['/a', '/b'], values: true });
-  assert.throws(() => mergeOptions({}, { E2EBOT_PORT: 'bad' }), /--port was removed in 0\.8/);
-});
-
-test('legacy E2E_BOT_* names: honored with one warning, new name wins', async () => {
-  const run = env => new Promise(res => {
-    const c = spawn(process.execPath, ['--input-type=module', '-e',
-      `import { envOptions } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/index.mjs')).href)}; envOptions(); console.log(JSON.stringify(envOptions()));`],
-      { env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = ''; c.stdout.on('data', d => out += d); c.stderr.on('data', d => err += d);
-    c.on('close', () => res({ o: JSON.parse(out), err }));
-  });
-  const legacy = await run({ E2E_BOT_BLOCK: '/old' });
-  assert.deepEqual(legacy.o.block, ['/old'], 'legacy BLOCK is honored');
-  assert.equal(legacy.err.trim(), '[e2ebot] E2E_BOT_BLOCK is deprecated; use E2EBOT_BLOCK', 'warned once');
-  const both = await run({ E2E_BOT_BLOCK: '/old', E2EBOT_BLOCK: '/new' });
-  assert.deepEqual(both.o.block, ['/new'], 'new name wins');
-  assert.equal(both.err, '', 'no warning when the new name is set');
-});
-
-test('legacy env: empty new value does not hide a legacy one; unrelated names ignored; bad legacy port with explicit port', async () => {
-  const run = (env, code) => new Promise(res => {
-    const c = spawn(process.execPath, ['--input-type=module', '-e',
-      `import * as m from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/index.mjs')).href)}; import { withLegacyEnv } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href)}; ${code}`],
-      { env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = ''; c.stdout.on('data', d => out += d); c.stderr.on('data', d => err += d);
-    c.on('close', () => res({ o: out && JSON.parse(out), err }));
-  });
-  const eo = 'console.log(JSON.stringify(m.envOptions()))';
-  const empty = await run({ E2EBOT_BLOCK: '', E2E_BOT_BLOCK: '/login' }, eo);
-  assert.deepEqual(empty.o.block, ['/login'], 'an empty E2EBOT_BLOCK must not hide the legacy rule');
-  assert.match(empty.err, /E2E_BOT_BLOCK is deprecated/);
-  const other = await run({ E2E_BOT_PASSWORD: 'x' }, eo);
-  assert.deepEqual(other.o, {}, 'unrelated E2E_BOT_ name has no effect');
-  assert.equal(other.err, '', 'and no warning');
-  const emptyOld = await run({ E2E_BOT_BLOCK: '' }, eo);
-  assert.equal(emptyOld.err, '', 'empty legacy value: no warning');
-  const off = await run({ E2E_BOT: '0' }, 'console.log(JSON.stringify(withLegacyEnv()))');
-  assert.equal(off.o.E2EBOT, '0', 'legacy bare E2E_BOT=0 is read (as test.mjs does)');
-  const port = await run({}, `console.log(JSON.stringify(m.mergeOptions({ port: 0 }, { E2E_BOT_PORT: 'bad' })))`);
-  assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');
-  const blank = await run({ E2EBOT_BLOCK: ' , ', E2E_BOT_BLOCK: '/login' }, eo);
-  assert.deepEqual(blank.o.block, ['/login'], 'a blank or comma-only E2EBOT_BLOCK must not hide the legacy rule');
-  // A blank port value still fails closed (the 0.8 error).
-  const lport = await run({ E2E_BOT_PORT: ' ' }, 'try { m.envOptions(); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
-  assert.match(lport.o, /--port was removed in 0\.8/, 'blank legacy E2E_BOT_PORT still throws');
-  const nport = await run({ E2EBOT_PORT: ' ', E2E_BOT_PORT: '9000' }, 'try { console.log(JSON.stringify(m.envOptions())); } catch (e) { console.log(JSON.stringify(e.message)); }');
-  assert.match(nport.o, /--port was removed in 0\.8/, 'blank new E2EBOT_PORT is not masked by a legacy value');
-  // Windows: process.env lookups ignore case. mergeOptions with an explicit port must keep them (no spread copy).
-  const readKeys = [];
-  const winEnv = new Proxy({ e2ebot_block: '/login', ci: '1', e2e_bot_port: 'bad' }, { get: (t, k) => { if (typeof k !== 'string') return undefined; readKeys.push(k.toLowerCase()); return t[k.toLowerCase()]; } });
-  const errs = []; const origErr = console.error; console.error = (...a) => errs.push(a.join(' '));
-  let w; try { w = mergeOptions({ port: 0 }, winEnv); } finally { console.error = origErr; }
-  assert.deepEqual(errs, [], 'an explicit port neither reads nor warns about E2E_BOT_PORT');
-  assert.ok(readKeys.includes('e2ebot_block') && !readKeys.some(k => /port/.test(k)), 'an explicit port does not read any port variable');
-  assert.deepEqual(w.block, ['/login'], 'case-insensitive env keeps its block rule with an explicit port');
-  assert.equal(w.open, false, 'and its CI');
+  assert.deepEqual(e, { block: ['/login', '/mfa'], values: true });
+  assert.deepEqual(envOptions({ E2EBOT_ORIGINS: 'x', E2EBOT_INDEX_PORT: 'x', E2EBOT_OPEN: '0', E2EBOT_PORT: '9000', E2E_BOT_BLOCK: '/old' }), {}, 'only the current names a run reads');
+  assert.deepEqual(mergeOptions({ block: ['/b'], values: undefined }, { E2EBOT_PORT: 'bad', E2EBOT_BLOCK: '/a', E2EBOT_VALUES: '1' }), { block: ['/a', '/b'], values: true });
 });
 
 // ---- live server -------------------------------------------------------------------------------------------------
@@ -1459,24 +1399,26 @@ test('CLI: help, version, errors', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   let r = await cli(['--help']); assert.equal(r.status, 0); assert.match(r.stdout, /Usage:/);
   r = await cli(['-v']); assert.equal(r.status, 0); assert.equal(r.stdout.trim(), pkg.version);
-  r = await cli(['--values']); assert.equal(r.status, 2); assert.match(r.stderr, /only --no-open and --port/); // bare command: any other option
+  r = await cli(['--values']); assert.equal(r.status, 2); assert.match(r.stderr, /only --no-open and --port/); // bare command: any other known option
+  for (const [args, re] of [[['watch'], /unknown command: watch/], [['nope'], /unknown command: nope/], [['demo', '--no-open'], /unknown option: --no-open/], [['open', '--port', '1', 'http://127.0.0.1:1/'], /unknown option: --port/], [['run', '--bogus', 'x.mjs'], /unknown option: --bogus/], [['--bogus'], /unknown option: --bogus/], [['stop', '--bogus'], /unknown option: --bogus/]]) {
+    r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re); assert.match(r.stderr, /Usage:\n/, 'the full help follows'); assert.equal(r.stdout, '');
+  }
   for (const [args, re] of [[['nope'], /unknown command/], [['demo', '--bogus'], /unknown option/], [['demo', 'x'], /no arguments/],
     [['open'], /at least one URL/], [['open', 'not a url'], /not a URL/], [['run'], /needs a script/], [['run', 'missing.mjs'], /not readable/],
-    [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /--port was removed/], [['demo', '--port'], /--port was removed/], [['demo', '--port='], /--port was removed/],
-    [['demo', '--block', '--no-open'], /needs a value/], [['demo', '--block', ' , '], /at least one rule/], [['demo', '--no-open=1'], /unknown option/]]) {
+    [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /unknown option: --port/], [['demo', '--port'], /unknown option: --port/], [['demo', '--port='], /unknown option: --port=/],
+    [['demo', '--block', '--no-ui'], /needs a value/], [['demo', '--block', ' , '], /at least one rule/], [['demo', '--no-open=1'], /unknown option: --no-open=1/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
   }
-  r = await cli(['demo'], { E2EBOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /--port was removed/);
 });
 
-test('CLI (hub mode): --port, E2EBOT_PORT and E2E_BOT_PORT exit 2 before any browser starts; a script arg named --port is still the script\'s', async () => {
+test('CLI (hub mode): --port on demo/open/run is an unknown option; E2EBOT_PORT is not read; a script arg named --port is still the script\'s', async () => {
   const hub = { E2EBOT_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-cliport-')) };
   const script = path.join(hub.E2EBOT_STATE_DIR, 's.mjs'); fs.writeFileSync(script, 'export default async ({ args }) => { console.log("ARGS " + JSON.stringify(args)); };\n');
-  for (const [args, env] of [[['run', '--port', '1', script], {}], [['open', '--port=0', 'http://127.0.0.1:1/'], {}], [['demo', '--port', '3000'], {}], [['demo', '--port', '70000'], {}], [['demo', '--port'], {}], [['run', '--port=', script], {}], [['run', script], { E2EBOT_PORT: '1' }], [['run', script], { E2E_BOT_PORT: '1' }]]) {
-    const r = await cli(args, { ...hub, ...env }); assert.equal(r.status, 2, args.join(' ') + JSON.stringify(env)); assert.match(r.stderr, /--port was removed in 0\.8/);
+  for (const args of [['run', '--port', '1', script], ['open', '--port=0', 'http://127.0.0.1:1/'], ['demo', '--port', '3000'], ['demo', '--port'], ['--port', '1', 'run', script], ['--no-open', 'open', 'http://127.0.0.1:1/']]) {
+    const r = await cli(args, hub); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, /^e2ebot: unknown option: --(port|no-open)/); assert.match(r.stderr, /Usage:/);
   }
   const ok = await cli(['run', '--no-ui', script, '--port', '1'], hub); assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /ARGS \["--port","1"\]/);
-  const blank = await cli(['run', '--no-ui', script], { ...hub, E2EBOT_PORT: '' }); assert.equal(blank.status, 0, 'a blank E2EBOT_PORT is ignored');
+  const env = await cli(['run', '--no-ui', script], { ...hub, E2EBOT_PORT: 'abc', E2E_BOT_PORT: 'abc' }); assert.equal(env.status, 0, 'E2EBOT_PORT is not read'); assert.doesNotMatch(env.stderr, /port|deprecated/i);
   assert.deepEqual(fs.readdirSync(hub.E2EBOT_STATE_DIR).filter(f => f === 'ui.json'), [], '--no-ui starts no hub');
 });
 
@@ -1495,7 +1437,7 @@ test('CLI run: script gets args (including option-like ones) and exits 0', async
 
 test('CLI demo: streams, keeps the login tab dark, SIGINT ends the run (run-removed) and exits 130', async () => {
   const dir = hubDir(), env = cliHub(dir);
-  const ch = spawn(process.execPath, [BIN, 'demo', '--no-open'], { env });
+  const ch = spawn(process.execPath, [BIN, 'demo'], { env });
   let out = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { out += d; });
   const views = new Set();
   try {
@@ -1589,56 +1531,6 @@ test('launchPersistentChromium: two processes racing for one new profile: exactl
 });
 
 // ---- Playwright Test fixture -------------------------------------------------------------------------------------
-test('fixture: legacy e2eBot option still honored (block rules kept, warning once); both set combine rules', async () => {
-  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-')), he = cliHub(hubDir()); // the workers start a hub: its own dir, stopped in the finally
-  try {
-    const spec = `import { test, expect } from 'e2ebot/test';
-test('t', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')});
-  console.log('BLOCK=' + JSON.stringify(e2ebotLive ? e2ebotLive.options.block : null) + ' VALUES=' + JSON.stringify(e2ebotLive ? e2ebotLive.options.values : null)); expect(1).toBe(1); });
-test('t2', async ({ e2eBotLive }) => { console.log('ALIAS=' + (e2eBotLive ? 'live' : 'off')); });
-let seen = 'unset';
-test.beforeAll(async ({ e2eBotLive }) => { seen = e2eBotLive ? 'live' : 'off'; });
-test('t3', async () => { console.log('BEFOREALL=' + seen); });`;
-    fs.writeFileSync(path.join(dir, 't.spec.mjs'), spec);
-    const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
-    const run = use => { fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: ${use} };`);
-      return exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '', E2EBOT_STATE_DIR: he.E2EBOT_STATE_DIR, E2EBOT_HUB_PORT: '0' } }); };
-    let r = await run(`{ e2eBot: { open: false, block: ['/legacy'] } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/legacy"\]/);
-    assert.equal((r.stderr.match(/e2eBot option is deprecated; use e2ebot/g) || []).length, 1, r.stderr);
-    assert.match(r.stdout, /ALIAS=live/);
-    assert.match(r.stdout, /BEFOREALL=live/, 'the deprecated e2eBotLive alias is worker-scoped');
-    r = await run(`{ e2eBot: { open: false, block: ['/legacy'] }, e2ebot: { block: ['/new'], open: false } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /BLOCK=\["\/legacy","\/new"\]/, r.stdout + r.stderr);
-    r = await run(`{ e2eBot: { enabled: false }, e2ebot: { open: false } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=null/, r.stdout);
-    r = await run(`{ e2eBot: { open: false }, e2ebot: { enabled: false } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=null/, r.stdout);
-    r = await run(`{ e2ebot: { open: false, block: ['/new'] } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/new"\]/, r.stdout);
-    assert.doesNotMatch(r.stderr, /deprecated/);
-    r = await run(`{ e2eBot: { open: false, values: false }, e2ebot: { values: true } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /VALUES=true/, 'e2ebot overrides a scalar of e2eBot');
-    r = await run(`{ e2eBot: { open: false, values: true }, e2ebot: { values: undefined } }`);
-    assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /VALUES=true/, 'an undefined e2ebot value does not clobber e2eBot');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); await cliOut(['stop'], he).catch(() => {}); }
-});
-
-test('mergeFixtureOptions: undefined entries do not clobber; e2ebot wins; enabled:false sticks', async () => {
-  const { mergeFixtureOptions } = await import(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href);
-  const warns = []; const origErr = console.error; console.error = (...a) => warns.push(a.join(' '));
-  try {
-    assert.equal(mergeFixtureOptions({ values: undefined }, { values: false }).values, false);
-    assert.equal(mergeFixtureOptions({ values: true }, { values: false }).values, true);
-    assert.equal(mergeFixtureOptions({}, { enabled: false }).enabled, false);
-    assert.equal(mergeFixtureOptions({ enabled: false }, {}).enabled, false);
-    assert.equal(mergeFixtureOptions({ enabled: true }, { enabled: false }).enabled, false, 'legacy enabled:false beats e2ebot enabled:true');
-    assert.equal(mergeFixtureOptions({ enabled: false }, { enabled: true }).enabled, false, 'e2ebot enabled:false beats legacy enabled:true');
-  } finally { console.error = origErr; }
-  assert.equal(warns.filter(w => /e2eBot option is deprecated/.test(w)).length, 1, 'the deprecation warning is printed once');
-});
-
 // ---- labels ---
 const mode = f => fs.statSync(f).mode & 0o777;
 test('cleanLabel strips control characters, trims and caps', () => {
@@ -3895,14 +3787,14 @@ test('b3 #17 frame() works without a token for a synchronous producer', () => cl
 
 
 // ---- B3 commit B: precedence, demo stop, hub gaps ---------------------------------------------------------------------
-const withEnv = async (env, fn) => { const keys = ['E2EBOT', 'CI', 'E2EBOT_UI', 'E2EBOT_OPEN', 'E2E_BOT', 'E2E_BOT_LIVE'], old = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+const withEnv = async (env, fn) => { const keys = ['E2EBOT', 'CI', 'E2EBOT_UI', 'E2EBOT_OPEN'], old = Object.fromEntries(keys.map(k => [k, process.env[k]]));
   for (const k of keys) delete process.env[k]; Object.assign(process.env, env); try { return await fn(); } finally { for (const k of keys) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } } };
-const fixtureOn = (opt, env) => withEnv(env, async () => { let on = null; await e2eFixtures.e2ebotLive[0]({ e2ebot: { ui: false, open: false, ...opt }, e2eBot: undefined }, async v => { on = v !== null; return undefined; }, { parallelIndex: 0 }); return on; });
+const fixtureOn = (opt, env) => withEnv(env, async () => { let on = null; await e2eFixtures.e2ebotLive[0]({ e2ebot: { ui: false, open: false, ...opt } }, async v => { on = v !== null; return undefined; }, { parallelIndex: 0 }); return on; });
 // The fixture outcome without forcing `ui: false`: 'off' (no fixture), 'log-only' (JSONL only) or 'stream' (connected to the hub).
 const fixtureOutcome = async (opt, env) => { const fh = await fhRun(() => {}); const keep = { S: process.env.E2EBOT_STATE_DIR }; let out = null;
   process.env.E2EBOT_STATE_DIR = fh.dir;
   try {
-    await withEnv(env, () => e2eFixtures.e2ebotLive[0]({ e2ebot: { open: false, ...opt }, e2eBot: undefined }, async v => { if (v === null) { out = 'off'; return undefined; } await sleep(300); out = v.live.hub.state === 'connected' ? 'stream' : v.live.hub.state; return undefined; }, { parallelIndex: 0 }));
+    await withEnv(env, () => e2eFixtures.e2ebotLive[0]({ e2ebot: { open: false, ...opt } }, async v => { if (v === null) { out = 'off'; return undefined; } await sleep(300); out = v.live.hub.state === 'connected' ? 'stream' : v.live.hub.state; return undefined; }, { parallelIndex: 0 }));
   } finally { for (const [k, v] of [['E2EBOT_STATE_DIR', keep.S]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } await fh.stop(); }
   return out; };
 test('b3 #18 fixture rules: enabled:false wins over E2EBOT=1; E2EBOT=0 off; under CI only E2EBOT=1 or E2EBOT_UI=1 enable it (E2EBOT_OPEN only picks the UI of an enabled run)', async () => {
@@ -4551,10 +4443,3 @@ test('CLI stop: no hub exits 0; a running hub stops (pid gone, port closed, stop
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('CLI watch alias: prints the deprecation line and a #t= link like the bare command', async () => {
-  const dir = hubDir(), env = cliHub(dir);
-  try {
-    const r = await cliOut(['watch', '--no-open'], env); assert.equal(r.code, 0, r.e);
-    assert.match(r.e, /\[e2ebot\] "watch" is deprecated; use "npx e2ebot"/); assert.match(r.o, /UI link \(single use, 60 s\): http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{22}/);
-  } finally { await cliOut(['stop'], env).catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); }
-});

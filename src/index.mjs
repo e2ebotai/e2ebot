@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { attachLive, blockMatcher, cleanUrl } from './attach.mjs';
 import { createHubClient, resolveUi } from './hub-client.mjs';
-import { withLegacyEnv } from './legacy-env.mjs';
 import { installChromium, openUrl } from './app-window.mjs';
 
 export { attachLive, openUrl, blockMatcher, cleanUrl };
@@ -21,25 +20,19 @@ export function parsePort(v, fallback = 0) {
  * `ui: false` (or `register: false`) gives a log-only run.
  */
 export function createLive(o = {}) {
-  if (o.port !== undefined && o.port !== null) throw new TypeError('e2ebot: --port was removed in 0.8: runs connect to the e2ebot hub');
   return createHubClient({ runId: o.runId, label: o.label, interactive: o.interactive, logFile: o.logFile, dir: o.stateDir, ui: resolveUi(o), _spawn: o._spawn, timing: o.timing });
 }
 
 export const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
 const flag = v => v === '1' || v === 'true';
-const portGone = () => { throw new Error('e2ebot: --port was removed in 0.8: runs connect to the e2ebot hub'); };
 const off = v => ['0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase());
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
-export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
-  const env = withLegacyEnv(rawEnv, { skip: skipPort ? ['_PORT'] : [] });
+export function envOptions(env = process.env) {
   const o = {};
-  if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') portGone();
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
-  if (rawEnv.E2EBOT_LABEL) o.label = rawEnv.E2EBOT_LABEL;
-  if (env.E2EBOT_OPEN === '0' || env.CI) o.open = false;
-  if (env.E2EBOT_OPEN === '1') o.open = true;
+  if (env.E2EBOT_LABEL) o.label = env.E2EBOT_LABEL;
   if (flag(env.E2EBOT_VALUES)) o.values = true;
   if (flag(env.E2EBOT_FULL_URLS)) o.fullUrls = true;
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
@@ -50,18 +43,16 @@ export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
 
 /**
  * Explicit options over E2EBOT_* variables (undefined options do not count). Block rules from both are combined.
- * An explicit port skips E2EBOT_PORT entirely, so a bad value there does not matter.
  */
 export function mergeOptions(opts = {}, env = process.env) {
   const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
   // env is never spread: a copy of Windows' process.env would lose its case-insensitive lookups.
-  const eo = envOptions(env, { skipPort: own.port !== undefined });
+  const eo = envOptions(env);
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 
-/** The createLive() options of merged options `o`. A port is passed on so createLive() rejects it. */
+/** The createLive() options of merged options `o`. */
 export const liveOpts = (o, extra = {}) => ({
-  ...(o.port !== undefined && { port: o.port }),
   logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, register: o.register, ui: o.ui, stateDir: o.stateDir, ...extra,
 });
 
@@ -122,7 +113,7 @@ export async function liveView(context, opts = {}) {
 export async function launchChromium(opts = {}) {
   const { chromium } = await import('playwright-core');
   const o = { headless: true, ...opts };
-  if (!o.executablePath && withLegacyEnv().E2EBOT_CHROME_EXE) o.executablePath = withLegacyEnv().E2EBOT_CHROME_EXE;
+  if (!o.executablePath && process.env.E2EBOT_CHROME_EXE) o.executablePath = process.env.E2EBOT_CHROME_EXE;
   try { return await chromium.launch(o); } catch (e) {
     if (o.executablePath || o.channel || !/Executable doesn't exist|playwright install/i.test(e.message)) throw e;
     await installChromium();
@@ -141,7 +132,7 @@ export async function launchPersistentChromium(dir, opts = {}) {
   dir = path.resolve(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const o = { headless: true, ...opts };
-  if (!o.executablePath && withLegacyEnv().E2EBOT_CHROME_EXE) o.executablePath = withLegacyEnv().E2EBOT_CHROME_EXE;
+  if (!o.executablePath && process.env.E2EBOT_CHROME_EXE) o.executablePath = process.env.E2EBOT_CHROME_EXE;
   // Another browser holds the profile when Chromium's SingletonLock (Linux, Windows: a symlink "<host>-<pid>") or our own
   // lock file names a live pid. Chromium on macOS keeps its lock elsewhere, hence the second file, which also makes two
   // e2ebot runs refuse each other. A stale lock (dead pid) is ignored.

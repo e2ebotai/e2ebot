@@ -16,8 +16,6 @@ export type PageLike = object;
 export type BlockRule = string | RegExp | ((url: string) => boolean);
 
 export interface LiveServerOptions {
-  /** @deprecated Removed in 0.8: a run connects to the e2ebot hub, so `createLive()` and `liveView()` throw a TypeError when it is set. */
-  port?: number;
   /**
    * Append the run's text messages (tab, event, blocked, closed) to this JSONL file, one JSON object per line.
    * Not frames, not snapshots. The file is created (or made) private: mode 0600.
@@ -114,8 +112,6 @@ export interface Attachment {
 }
 
 export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 'live'> {
-  /** @deprecated Accepted and ignored: a run never opens a window. */
-  open?: boolean;
   /** Aborts the start-up: the server is closed and liveView() rejects. */
   signal?: AbortSignal;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// e2ebot CLI: watch headless Chromium tabs live at https://e2ebot.ai.
+// e2ebot CLI: stream headless Chromium tabs to the e2ebot UI (through a local hub).
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -8,7 +8,6 @@ import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub
 import { connectHub } from '../src/hub-auth.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
-import { withLegacyEnv } from '../src/legacy-env.mjs';
 import { installChromium } from '../src/app-window.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -23,13 +22,11 @@ Usage:
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
   npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log.
-  npx e2ebot watch [--port <n>] [--no-open] Deprecated alias of npx e2ebot.
 
 Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
                      streamed, e.g. login pages; the card header only names the origin and the rule.
                      Added to E2EBOT_BLOCK.
-  --no-open          Accepted and ignored: a run never opens a window.   Env: E2EBOT_OPEN=0
   --no-ui            Do not stream to the e2ebot UI; keep only the JSONL log.
                                                                          Env: E2EBOT_UI=0 (CI sets it)
   --values           Show typed field values in the event log (secret-looking fields stay masked).
@@ -53,8 +50,8 @@ E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).
 Every run streams to one local hub, which the first run starts and which ends by itself when idle.`;
 
 function fail(msg) { console.error('e2ebot: ' + msg + '\nRun "npx e2ebot --help" for usage.'); process.exit(2); }
-
-const PORT_GONE = '--port was removed in 0.8: runs connect to the e2ebot hub';
+function failHelp(msg) { console.error('e2ebot: ' + msg + '\n\n' + HELP); process.exit(2); }
+const RUNS = ['demo', 'open', 'run']; // --port and --no-open belong to the bare command only
 function parse(argv) {
   const o = { block: [], positionals: [], rest: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -71,22 +68,22 @@ function parse(argv) {
     };
     if (k === '--block') { const r = splitList(val()); if (!r.length) fail('--block needs at least one rule'); o.block.push(...r); }
     else if (k === '--port') {
-      if (['demo', 'open', 'run'].includes(o.positionals[0])) fail(PORT_GONE); // rejected before its value is parsed
+      if (RUNS.includes(o.positionals[0])) failHelp(`unknown option: ${a}`); // rejected before its value is parsed
       try { o.port = parsePort(val()); } catch (e) { o.portBad = e.message.replace('e2ebot: ', ''); o.portSeen = true; }
-      o.portSeen = true;
+      o.portSeen = true; o.badFlag ??= a;
     }
     else if (k === '--no-ui' && inline === undefined) o.ui = false;
     else if (k === '--state-dir') o.stateDir = val();
     else if (k === '--replaces') o.replaces = val();
     else if (k === '--profile') o.profile = val();
-    else if (k === '--no-open' && inline === undefined) o.open = false;
+    else if (k === '--no-open' && inline === undefined) { if (RUNS.includes(o.positionals[0])) failHelp(`unknown option: ${a}`); o.open = false; o.badFlag ??= a; }
     else if (k === '--values' && inline === undefined) o.values = true;
     else if (k === '--full-urls' && inline === undefined) o.fullUrls = true;
     else if (k === '--interactive' && inline === undefined) o.interactive = true;
     else if (k === '--no-interactive' && inline === undefined) o.interactive = false;
     else if ((k === '-h' || k === '--help') && inline === undefined) o.help = true;
     else if ((k === '-v' || k === '--version') && inline === undefined) o.version = true;
-    else fail(`unknown option ${a}`);
+    else failHelp(`unknown option: ${a}`);
   }
   return o;
 }
@@ -95,16 +92,15 @@ const o = parse(process.argv.slice(2));
 if (o.help) { console.log(HELP); process.exit(0); }
 if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
-if (cmd && !['demo', 'open', 'run', 'watch', 'stop', '__hub-serve'].includes(cmd)) fail(`unknown command "${cmd}"`);
+if (cmd && ![...RUNS, 'stop', '__hub-serve'].includes(cmd)) failHelp(`unknown command: ${cmd}`);
+if (RUNS.includes(cmd) && o.badFlag) failHelp(`unknown option: ${o.badFlag}`); // an option given before the command
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
-if ((cmd === 'watch' || cmd === 'stop') && pos.length) fail(`${cmd} takes no arguments`);
+if (cmd === 'stop' && pos.length) fail('stop takes no arguments');
 if (cmd === 'stop' && (o.positionals.length > 1 || o.port !== undefined || o.portSeen || ['block', 'ui', 'open', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined && !(Array.isArray(o[k]) && !o[k].length)))) fail('stop takes no options');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
-// --port stays for the bare command, `watch` and the internal hub command only. Script args are never parsed (parse() stops at them).
-if (['demo', 'open', 'run'].includes(cmd) && (o.portSeen || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail(PORT_GONE);
 if (o.portBad) fail(o.portBad);
-// ---- watch: one page for every run --------------------------------------------------------------------------------
+// ---- hub: the internal server, `stop` and the bare command --------------------------------------------------------------------------------
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 if (cmd === '__hub-serve') {
@@ -133,11 +129,11 @@ if (cmd === '__hub-serve') {
   k.ws.close();
   if (!gone()) { console.error('e2ebot: the hub did not stop in 5 s'); process.exit(1); }
   console.log(`[e2ebot] hub stopped (pid ${pid})`); process.exit(0);
-} else if (!cmd || cmd === 'watch') {
-  if (cmd === 'watch') console.error('[e2ebot] "watch" is deprecated; use "npx e2ebot"');
+} else if (!cmd) {
   // ---- bare command: the UI window of the hub --------------------------------------------------------------------------
   if (o.block.length || ['ui', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined)) fail('with no command only --no-open and --port are accepted');
-  let link; try { link = mergeOptions({ open: o.open }).open === false; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+  // Link mode: --no-open, E2EBOT_OPEN=0 or CI print a single-use link; E2EBOT_OPEN=1 (without --no-open) wins over CI.
+  const link = o.open === false || (process.env.E2EBOT_OPEN !== '1' && (process.env.E2EBOT_OPEN === '0' || !!process.env.CI));
   const dir = trustedDir(stateDir(), { create: true });
   const open = () => connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
   const ask = async (m, ms) => { // one short /ctl socket per question (it lives 10 s)
@@ -154,7 +150,7 @@ if (cmd === '__hub-serve') {
     const info = readHubInfo(dir);
     if (link) console.log(`[e2ebot] UI link (single use, 60 s): http://127.0.0.1:${info.port}/#t=${(await ask({ t: 'ticket' }, 9000)).v}`);
     else {
-      if (!withLegacyEnv().E2EBOT_CHROME_EXE && !fs.existsSync((await import('playwright-core')).chromium.executablePath())) await installChromium().catch(e => console.log('[e2ebot] ' + e.message.split('\n')[0]));
+      if (!process.env.E2EBOT_CHROME_EXE && !fs.existsSync((await import('playwright-core')).chromium.executablePath())) await installChromium().catch(e => console.log('[e2ebot] ' + e.message.split('\n')[0]));
       const r = await ask({ t: 'show', focus: true }, 9000);
       if (!r) console.log('[e2ebot] the UI window is still starting');
       else if (r.state === 'open') console.log(`[e2ebot] UI window open (hub http://127.0.0.1:${info.port}, pid ${info.pid})`);
@@ -164,7 +160,7 @@ if (cmd === '__hub-serve') {
   process.exit(0);
 }
 // Options here plus E2EBOT_* (validated now, so a bad env value fails before anything starts).
-let opts; try { opts = mergeOptions({ port: o.port, open: o.open, ui: o.ui, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
+let opts; try { opts = mergeOptions({ ui: o.ui, values: o.values, fullUrls: o.fullUrls, interactive: o.interactive, profile: o.profile, block: o.block }); } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
 const interactive = cmd === 'demo' ? opts.interactive ?? true : opts.interactive; // demo: on unless turned off explicitly
 
 let scriptUrl = null;
@@ -210,7 +206,7 @@ try {
   const context = opts.profile ? browser : await browser.newContext();
   const firstPage = async () => (opts.profile && context.pages()[0]) || context.newPage();
   // liveView() adds E2EBOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  viewStart = liveView(context, { open: o.open, ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  viewStart = liveView(context, { ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
 

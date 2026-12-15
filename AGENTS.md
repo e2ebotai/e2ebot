@@ -12,24 +12,23 @@ npx e2ebot demo [options]                            # built-in demo, ~60 s, the
 npx e2ebot open [options] <url...>                   # opens absolute URLs (https://…), streams until stopped
 npx e2ebot run  [options] <script.mjs> [args...]     # runs your script, exits when it returns
 npx e2ebot stop                                      # stop the hub and its UI window
-npx e2ebot watch [--port <n>] [--no-open]            # deprecated alias of bare npx e2ebot
 ```
 
 - **Options go before the script.** In `run`, everything after `<script.mjs>` is passed to the script as `args`
-  untouched: `run s.mjs --no-open` does NOT turn opening off.
+  untouched: in `run s.mjs --no-open`, the script gets `--no-open`.
 - A `run` script default-exports `async ({ context, page, live, args }) => { ... }` and runs as ordinary Node code
   with the user's privileges.
 - Needs Node >= 20. Chromium comes from Playwright and is downloaded on first use if missing (not when
   `E2EBOT_CHROME_EXE` points at a binary). On Linux, `npx playwright-core install-deps chromium` may be needed.
 
 **Before starting it**
-- A run never opens a window, so `--no-open` and `E2EBOT_OPEN=0` are accepted and change nothing. Do not pass `--port`,
-  and do not set `E2EBOT_PORT`: both exit 2 on `demo`, `open` and `run` (they were removed in 0.8).
+- A run never opens a window. Do not pass `--no-open` or `--port` to `demo`, `open` or `run`: they are unknown options
+  (exit 2). `E2EBOT_PORT` is not read. Any unknown command or option prints the help on stderr and exits 2.
 - Every run connects to one local hub (state dir `~/.e2ebot`, `E2EBOT_STATE_DIR` moves it). The first run starts it in
   the background when none runs. The hub **outlives the run** and exits by itself after 10 minutes with no runs and no
   viewers. A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log.
   `E2EBOT_HUB_PORT` (default 3223, `0` = any free port) is read only by the hub a run starts: set it only in tests.
-- Bare `npx e2ebot`, `stop` and `watch` (deprecated alias) talk to the hub; `--no-ui` keeps a run off it. A run never opens or raises the window.
+- Bare `npx e2ebot`, and `stop` talk to the hub; `--no-ui` keeps a run off it. A run never opens or raises the window.
 - A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it connects, and
   `e2ebot UI lost; reconnecting (the JSONL log goes on)` when it loses the hub.
 - Pass `--no-ui` (or `E2EBOT_UI=0`, or `register: false` in the library) to stream nothing: the run keeps only its JSONL
@@ -53,7 +52,7 @@ npx e2ebot watch [--port <n>] [--no-open]            # deprecated alias of bare 
   stays), and console and error text **as is**
   (first 200 characters). Typed values of non-secret fields are dropped unless `--values` is on; `demo` turns
   `--values` on for its own pages.
-  Check the environment too: an inherited `E2EBOT_VALUES=1`, `E2EBOT_FULL_URLS=1` or `E2EBOT_BLOCK` applies, and so do the legacy `E2E_BOT_*` names.
+  Check the environment too: an inherited `E2EBOT_VALUES=1`, `E2EBOT_FULL_URLS=1` or `E2EBOT_BLOCK` applies. Only `E2EBOT_*` names are read.
   Do not turn on `--values` or `--full-urls` unless asked.
 - `--interactive` (or `E2EBOT_INTERACTIVE=1`) lets the person drive a tab from the e2ebot UI (human checks, forms).
   Use it only when the person asked to take over. `demo` turns it on by default (and ends with a 5 minute human check):
@@ -95,7 +94,7 @@ npx e2ebot watch [--port <n>] [--no-open]            # deprecated alias of bare 
 
 | Path | What |
 |---|---|
-| `bin/e2ebot.mjs` | CLI (argument parsing, bare command, `demo`/`open`/`run`/`stop`/`watch`, internal `__hub-serve`, shutdown) |
+| `bin/e2ebot.mjs` | CLI (argument parsing, bare command, `demo`/`open`/`run`/`stop`, internal `__hub-serve`, shutdown) |
 | `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `hub.mjs`, `hub-auth.mjs`, `hub-ws.mjs`, `hub-relay.mjs`, `hub-lock.mjs` (the hub: lock, key file, Host/Origin/ticket checks, relay), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
 | `src/ui/` | the UI (static files served by the hub, shown in the app window) |
@@ -108,7 +107,7 @@ Commands:
 ```bash
 npm test                 # whole suite, headless; run it after every change
 npm run check            # eslint, tsc (.d.ts), jscpd, knip, shellcheck, shfmt; the pre-commit hook runs it
-npm run demo -- --no-open
+npm run demo
 npm run e2e             # headless end-to-end run of the CLI, the dashboard and the hub (test/e2e.mjs; section j is the hub)
 npm pack --dry-run       # what would be published (files: bin, src, demo, README.md, AGENTS.md, LICENSE)
 ```

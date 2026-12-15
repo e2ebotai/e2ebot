@@ -4,7 +4,6 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { launchPersistentChromium } from './index.mjs';
-import { withLegacyEnv } from './legacy-env.mjs';
 
 // The Chromium build matching the installed playwright-core: installed once (~150 MB) when missing.
 export async function installChromium() {
@@ -42,7 +41,7 @@ export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openU
 
   async function attempt(channel) {
     const { chromium } = await import('playwright-core');
-    const exe = withLegacyEnv().E2EBOT_CHROME_EXE || chromium.executablePath();
+    const exe = process.env.E2EBOT_CHROME_EXE || chromium.executablePath();
     const ctx = await launch(path.join(dir, channel ? 'ui-profile-' + channel : 'ui-profile'), {
       headless, viewport: null, chromiumSandbox: true, acceptDownloads: false, serviceWorkers: 'block', ignoreDefaultArgs: ['--enable-automation'],
       handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, args: ['--app=data:text/html,', '--window-size=1280,900'],

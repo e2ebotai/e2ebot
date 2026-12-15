@@ -15,7 +15,7 @@ A run prints `run-… streaming to the e2ebot UI on 127.0.0.1:<port>` when it co
 window. The hub ends by itself after 10 minutes with no runs and no viewers.
 
 **Update to 0.8.0 from 0.5 to 0.7.** Version 0.8 has no compatibility mode. A run has no server and no port of its
-own: it connects to the hub. `--port` and `E2EBOT_PORT` exit with code 2 on `demo`, `open` and `run`.
+own: it connects to the hub. `--port` is an unknown option on `demo`, `open` and `run`, and `E2EBOT_PORT` is not read.
 
 ## Install
 
@@ -36,7 +36,6 @@ npx e2ebot demo [options]                 Built-in demo: local test pages driven
 npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
 npx e2ebot run [options] <script.mjs> [script args...]
 npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log.
-npx e2ebot watch [--port <n>] [--no-open] Deprecated alias of npx e2ebot.
 ```
 
 `npx e2ebot` with no command starts the hub when none runs, then opens the UI window (a Chromium app window with no tabs
@@ -56,12 +55,11 @@ export default async ({ context, page, live, args }) => {
 };
 ```
 
-Options (the older `E2E_BOT_*` names (and bare `E2E_BOT`) still work, with a deprecation warning on stderr; `E2EBOT_*` wins when both are set):
+Options (only the `E2EBOT_*` names are read). Any unknown command or option prints `e2ebot: unknown command: <x>` or `e2ebot: unknown option: <x>`, then the help, on stderr, and exits 2:
 
 | Option | Env | Meaning |
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
-| `--no-open` | `E2EBOT_OPEN=0` | Accepted and ignored: a run never opens a window. |
 | `--no-ui` | `E2EBOT_UI=0` | Do not stream to the e2ebot UI: the run keeps only its JSONL log. `E2EBOT_UI=1` streams even under `CI`. Under `CI` the default is off, unless `E2EBOT_OPEN=1` (a run that is enabled by other means). |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |
@@ -92,7 +90,7 @@ stopped: the runs that were connected to it keep only their JSONL log.
 A run captures frames only while a viewer watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.
 
-`npx e2ebot stop` stops the hub and closes its UI window. `npx e2ebot watch` is a deprecated alias of `npx e2ebot`.
+`npx e2ebot stop` stops the hub and closes its UI window.
 
 ### Taking control of a tab (`--interactive`)
 
@@ -137,7 +135,6 @@ Options go in `playwright.config`:
 use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 ```
 
-- The legacy option `e2eBot` and fixture `e2eBotLive` still work: `e2eBot` is read with a warning, its block rules are combined with those of `e2ebot`, and `enabled: false` in either turns streaming off. Use the new names.
 - Options from `playwright.config` win over `E2EBOT_*` variables; block rules from both are combined.
 - Off when `CI` is set, unless `E2EBOT=1` or `E2EBOT_UI=1`. `E2EBOT_OPEN=1` does not turn the fixture on: it only lets a run that is on stream under `CI`. `E2EBOT=1` alone under `CI` keeps only the JSONL log; add `E2EBOT_OPEN=1` or use `E2EBOT_UI=1` to stream. `enabled: false` in the fixture options wins over `E2EBOT=1`. `E2EBOT=0` turns it off everywhere. `ui: false` (or `register: false`) keeps only the JSONL log.
 - Every parallel worker is one run of the hub, labelled `<label> · w<N>`. There is no port option: `port` disables the fixture for the worker with a warning.
@@ -198,7 +195,7 @@ Lower-level pieces (`createLive`, `attachLive`) are exported too; see `src/index
 ## AI agents
 
 `AGENTS.md` (also in the npm package, at `node_modules/e2ebot/AGENTS.md`) tells coding agents how to drive the CLI:
-`--no-open`, running many runs side by side (`E2EBOT_LABEL`, the shared hub), `--no-ui`, blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
+`--no-open` for the bare command, running many runs side by side (`E2EBOT_LABEL`, the shared hub), `--no-ui`, blocking secret pages, reading the run from an `E2EBOT_LOG` JSONL file, and exit codes.
 
 ## License
 

@@ -68,14 +68,12 @@ function descendants(pid) {
 }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-// An older checkout has bin/e2e.bot.mjs and reads E2E_BOT_*: set both name families.
 const BIN = ['bin/e2ebot.mjs', 'bin/e2e.bot.mjs'].find(f => fs.existsSync(path.join(REPO, f)));
-const bothEnv = e => Object.fromEntries(Object.entries(e).flatMap(([k, v]) => [[k, v], [k.replace(/^E2EBOT/, 'E2E_BOT'), v]]));
 // Every run is a client of the hub of STATE_DIR (E2EBOT_HUB_PORT=0: a free port, never a hub of another project).
 const handles = []; // every CLI run: its raw output is checked for tickets at the end
 function cli(args, { env = {}, label } = {}) {
   const proc = spawn('node', [path.join(REPO, BIN), ...args], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...bothEnv({ E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, E2EBOT_HUB_PORT: '0', ...env }) }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_OPEN: '0', E2EBOT_STATE_DIR: STATE_DIR, E2EBOT_HUB_PORT: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   started.add(proc);
   const h = { proc, out: '', label, exit: null }; handles.push(h);
@@ -156,7 +154,7 @@ async function checkStructure(step, page, nTabs, nRows) {
 // ---- scenarios ----
 async function scenarioDemo() {
   section('a', 'demo');
-  const h = cli(['demo', '--no-open']); const port = await h.port;
+  const h = cli(['demo']); const port = await h.port;
   if (!check('a demo: hub port printed', !!port, port || h.out.slice(-300))) { await stop(h); return; }
   const d = await dash('demo');
   check('a demo: dashboard connected', d.connected);
@@ -180,7 +178,7 @@ async function scenarioDemo() {
 
 async function scenarioOpen() {
   section('b', 'open --block /login');
-  const h = cli(['open', '--no-open', '--block', '/login', P('/home?auto'), P('/login?token=abc123')]); const port = await h.port;
+  const h = cli(['open', '--block', '/login', P('/home?auto'), P('/login?token=abc123')]); const port = await h.port;
   if (!check('b open: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('open');
   check('b open: dashboard connected', d.connected);
@@ -200,7 +198,7 @@ async function scenarioOpen() {
   report('open', d.issues); await d.ctx.close();
   // A static page emits no screencast frames by itself: the fallback must keep it alive. Wait for its header to show /static and for its
   // `load` event, settle, then the counter must advance in two separate 3 s windows (fallback fires ~1/s), canvas <= 1600x1200.
-  const h2 = cli(['open', '--no-open', P('/static')]); let d2;
+  const h2 = cli(['open', P('/static')]); let d2;
   try {
     const port2 = await h2.port;
     if (check('b static: hub port printed', !!port2, h2.out.slice(-300))) {
@@ -238,7 +236,7 @@ async function scenarioRun() {
   await new Promise(r => setTimeout(r, 4000));
   console.log('script-done-marker');
 };`);
-  const h = cli(['run', '--no-open', script, 'x', '--no-open']); const port = await h.port;
+  const h = cli(['run', script, 'x', '--no-open']); const port = await h.port;
   if (!check('c run: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('run');
   check('c run: dashboard connected', d.connected);
@@ -268,7 +266,7 @@ async function scenarioInteractive() {
   section('d', 'interactive (take control, popup follow, typing, reload, give back)');
   if (!hasInteractive()) { na('d interactive: this checkout has no --interactive / tiles'); return []; }
   const logFile = path.join(RUN, 'interactive.jsonl');
-  const h = cli(['open', '--interactive', '--no-open', P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
+  const h = cli(['open', '--interactive', P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
   if (!check('d interactive: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('interactive', { viewport: { width: 1300, height: 900 } }); const page = d.page;
   check('d interactive: dashboard connected', d.connected);
@@ -325,7 +323,7 @@ const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, name), sca
 async function scenarioTiles() {
   section('e', 'one window, several tabs side by side (open, no --interactive)');
   if (!hasInteractive()) { na('e tiles: this checkout has no tiles'); return []; }
-  const h = cli(['open', '--no-open', P('/home?auto'), P('/slow'), P('/static')]); const port = await h.port;
+  const h = cli(['open', P('/home?auto'), P('/slow'), P('/static')]); const port = await h.port;
   if (!check('e tiles: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('tiles', { viewport: { width: 1440, height: 900 } }); const page = d.page;
   check('e tiles: dashboard connected', d.connected);
@@ -375,7 +373,7 @@ export default async ({ context, page, live }) => {
   await (await c2.newPage()).goto(${JSON.stringify(P('/slow'))});
   await new Promise(r => setTimeout(r, 240000));
 };`);
-  const h = cli(['run', '--interactive', '--no-open', script], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
+  const h = cli(['run', '--interactive', script], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
   if (!check('f windows: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('windows', { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 }); const page = d.page;
   check('f windows: dashboard connected', d.connected);
@@ -445,7 +443,7 @@ async function scenarioScroll() {
   for (let i = 0; i < 5; i++) await (await context.newPage()).goto(${JSON.stringify(P('/slow'))});
   await new Promise(r => setTimeout(r, 120000));
 };`);
-  const h = cli(['run', '--interactive', '--no-open', script]); const port = await h.port;
+  const h = cli(['run', '--interactive', script]); const port = await h.port;
   if (!check('h scroll: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('scroll', { viewport: { width: 1000, height: 700 } }); const page = d.page;
   await waitFor(() => page.evaluate(() => document.querySelectorAll('.tile').length === 6), 30000);
@@ -495,7 +493,7 @@ async function scenarioOptOut() {
   if (!hasInteractive()) { na('g opt-out: this checkout has no tiles / --interactive (master)'); return []; } // on this checkout it always runs
   const issues = [];
   for (const [name, args, env, want] of [['demo --no-interactive', ['demo', '--no-interactive'], {}, false], ['demo E2EBOT_INTERACTIVE=Off', ['demo'], { E2EBOT_INTERACTIVE: 'Off' }, false], ['demo E2EBOT_INTERACTIVE=1', ['demo'], { E2EBOT_INTERACTIVE: '1' }, true], ['open (no flag)', ['open', P('/static')], {}, false]]) {
-    const h = cli([...args, '--no-open'], { env }); const port = await h.port;
+    const h = cli(args, { env }); const port = await h.port;
     if (!check(`g ${name}: hub port printed`, !!port, h.out.slice(-300))) { await stop(h); continue; }
     const d = await dash('opt-out ' + name); // the run section shows an enabled Take button only for an interactive run
     const ts = await waitFor(async () => { const t = await takeState(d.page); return (want ? t.enabled >= 1 : t.enabled === 0 && t.disabled >= 1) && t; }, 15000, 200) || await takeState(d.page);
@@ -689,7 +687,7 @@ async function scenarioHub() {
     rp = cli(['run', okS, '--port', '1'], { env: HUB_ENV(dir3) }); const xp = await rp.exited;
     check('j hub: run s.mjs --port 1 passes the arg to the script (args inspected)', xp.code === 0 && /ARGS \["--port","1"\]/.test(rp.out), JSON.stringify(xp) + rp.out.slice(-200));
     rq = cli(['run', '--port', '1', okS], { env: HUB_ENV(dir3) }); const xq = await rq.exited;
-    check('j hub: --port before the script exits 2 (removed in 0.8)', xq.code === 2 && /--port was removed/.test(rq.out), JSON.stringify(xq) + rq.out.slice(-200));
+    check('j hub: --port before the script exits 2 (unknown option)', xq.code === 2 && /--port/.test(rq.out), JSON.stringify(xq) + rq.out.slice(-200));
     check('j hub: the hub of the finished runs stops with /ctl and leaves nothing', await hubStop(dir3), 'pids ' + hubPids(dir3));
   } finally { await survivors('case 3', dir3, [r0, r1, rp, rq].filter(Boolean)); for (const r of [r0, r1, rp, rq]) if (r) await stop(r).catch(() => {}); await reap(dir3); }
   // after a hub stop the run goes log-only and its JSONL keeps growing

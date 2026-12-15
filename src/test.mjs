@@ -8,7 +8,6 @@
 // Extra options: `label` (default: folder + git branch, then ' · w<N>'); E2EBOT_LABEL.
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
-import { withLegacyEnv, mergeFixtureOptions } from './legacy-env.mjs';
 import { createLive, attachLive, mergeOptions, liveOpts } from './index.mjs';
 import { defaultLabel } from './state-files.mjs';
 
@@ -18,10 +17,8 @@ const workerLog = (file, n) => { if (!file || !n) return file; const x = path.ex
 
 export const fixtures = {
   e2ebot: [{}, { option: true, scope: 'worker' }],
-  e2eBot: [undefined, { option: true, scope: 'worker' }], // deprecated: use e2ebot
-  e2ebotLive: [async ({ e2ebot, e2eBot }, use, workerInfo) => {
-    const opt = mergeFixtureOptions(e2ebot, e2eBot);
-    const env = withLegacyEnv();
+  e2ebotLive: [async ({ e2ebot: opt }, use, workerInfo) => {
+    const env = process.env;
     const on = opt?.enabled !== false && (env.E2EBOT === '1' || (env.E2EBOT !== '0' && (!env.CI || process.env.E2EBOT_UI === '1'))); // enabled: false wins over E2EBOT=1
     if (!on) return use(null);
     let o, live;
@@ -36,7 +33,6 @@ export const fixtures = {
       await use({ live, options: o });
     } finally { await live.close(); }
   }, { scope: 'worker' }],
-  e2eBotLive: [async ({ e2ebotLive }, use) => use(e2ebotLive), { scope: 'worker' }], // deprecated alias of e2ebotLive
   context: async ({ context, e2ebotLive }, use) => {
     if (!e2ebotLive) return use(context);
     const { live, options: o } = e2ebotLive;

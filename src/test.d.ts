@@ -12,17 +12,9 @@ export interface E2ebotOptions extends Omit<LiveViewOptions, 'log' | 'runId' | '
 export type E2ebotWorkerFixtures = {
   e2ebot: E2ebotOptions;
   e2ebotLive: { live: LiveServer; options: E2ebotOptions } | null;
-  /** @deprecated Use `e2ebot`. Still read (block rules combined, `enabled: false` honored), with a warning. */
-  e2eBot: E2ebotOptions | undefined;
-  /** @deprecated Use `e2ebotLive`. */
-  e2eBotLive: { live: LiveServer; options: E2ebotOptions } | null;
 };
 
 /** Merge into your own test: `const test = base.extend<{}, E2ebotWorkerFixtures>(fixtures)`. */
 export const fixtures: Fixtures<{}, E2ebotWorkerFixtures, PlaywrightTestArgs & PlaywrightTestOptions, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
 export const test: TestType<PlaywrightTestArgs & PlaywrightTestOptions, PlaywrightWorkerArgs & PlaywrightWorkerOptions & E2ebotWorkerFixtures>;
 
-/** @deprecated Use `E2ebotOptions`. */
-export type E2EBotOptions = E2ebotOptions;
-/** @deprecated Use `E2ebotWorkerFixtures`. */
-export type E2EBotWorkerFixtures = E2ebotWorkerFixtures;
