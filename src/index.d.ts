@@ -152,7 +152,7 @@ export interface BlockMatch {
 export function blockMatcher(rules?: BlockRule[]): BlockMatch;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
 /** `profile` (E2EBOT_PROFILE) is read by the CLI only. */
-export function envOptions(env?: Record<string, string | undefined>, opts?: { skipPort?: boolean }): Partial<LiveViewOptions> & { profile?: string };
+export function envOptions(env?: Record<string, string | undefined>): Partial<LiveViewOptions> & { profile?: string };
 /** Explicit options over E2EBOT_* variables (undefined ones do not count); block rules from both are combined. */
 export function mergeOptions<T extends object & { [K in keyof T]: K extends keyof LiveViewOptions ? LiveViewOptions[K] : unknown } = {}>(opts?: T, env?: Record<string, string | undefined>): Omit<T, keyof LiveViewOptions> & Omit<LiveViewOptions, 'block'> & { block: BlockRule[] };
 export function splitList(s: string | undefined): string[];

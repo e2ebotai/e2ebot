@@ -20,7 +20,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 let failures = 0;
 // The UI ticket (#t=) is a secret too: every printed line has it redacted, and the run ends with a guard.
 // openHubDash records each ticket it takes from /ctl; any printed line or CLI output that holds one fails the run.
-const printed = [], tickets = new Set(); const rawLog = console.log.bind(console);
+const printed = [], tickets = new Set();
+const windows = t => { const w = []; for (let i = 0; i + 12 <= t.length; i++) w.push(t.slice(i, i + 12)); return w; };
+const holdsTicket = text => [...tickets].some(t => windows(t).some(w => text.includes(w)));
+const rawLog = console.log.bind(console);
 const redact = s => { s = s.replace(/#t=\S+/g, '#t=<redacted>'); for (const t of tickets) s = s.split(t).join('<redacted>'); return s; };
 console.log = (...a) => { const t = redact(a.map(x => typeof x === 'string' ? x : String(x)).join(' ')); printed.push(t); rawLog(t); };
 const ALLOW_NA = process.argv.includes('--allow-na') || process.env.E2E_ALLOW_NA === '1';
@@ -781,7 +784,7 @@ cur = null; // the summary checks below belong to no section
 const bad = all.filter(i => !ALLOWED.some(re => re.test(i)));
 console.log(`\nDashboard console/network issues total: ${all.length} (${bad.length} unexpected)`); for (const i of all) console.log('  ' + i);
 check('no unexpected dashboard console errors, page errors or failed requests', bad.length === 0, bad.slice(0, 3).join(' | '));
-check('no printed harness line holds an unredacted #t= ticket, and no CLI output holds one', tickets.size > 0 && !printed.some(l => /#t=(?!<redacted>)/.test(l)) && handles.every(h => !/#t=/.test(h.out) && ![...tickets].some(t => h.out.includes(t))), `${tickets.size} tickets issued`);
+check('no printed harness line holds an unredacted #t= ticket, and no CLI output holds one', tickets.size > 0 && !printed.some(l => /#t=(?!<redacted>)/.test(l)) && !holdsTicket(printed.join('\n')) && handles.every(h => !/#t=/.test(h.out) && !holdsTicket(h.out)), `${tickets.size} tickets issued`);
 cur = null;
 for (const x of sections) {
   if (x.status === 'n/a' && !ALLOW_NA) check(`section ${x.letter} (${x.title}) is n/a`, false, x.reason + ' (use --allow-na for old checkouts)');

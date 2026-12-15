@@ -61,6 +61,7 @@ function parse(argv) {
     if (a === '--') { o.positionals.push(...argv.slice(i + 1, isRun ? i + 2 : undefined)); if (isRun) o.rest = argv.slice(i + 2); break; }
     if (!a.startsWith('-') || a === '-') { o.positionals.push(a); continue; }
     const [k, inline] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, undefined];
+    if (!['-h', '--help', '-v', '--version'].includes(k)) o.firstOpt ??= a;
     const val = () => {
       if (inline !== undefined) { if (inline === '') fail(`${k} needs a value`); return inline; }
       if (i + 1 >= argv.length || argv[i + 1].startsWith('-')) fail(`${k} needs a value`);
@@ -89,14 +90,14 @@ function parse(argv) {
 }
 
 const o = parse(process.argv.slice(2));
-if (o.help) { console.log(HELP); process.exit(0); }
-if (o.version) { console.log(VERSION); process.exit(0); }
 const [cmd, ...pos] = o.positionals;
 if (cmd && ![...RUNS, 'stop', '__hub-serve'].includes(cmd)) failHelp(`unknown command: ${cmd}`);
 if (RUNS.includes(cmd) && o.badFlag) failHelp(`unknown option: ${o.badFlag}`); // an option given before the command
+if (cmd === 'stop' && o.firstOpt) failHelp(`unknown option: ${o.firstOpt}`);
+if (o.help) { console.log(HELP); process.exit(0); }
+if (o.version) { console.log(VERSION); process.exit(0); }
 if (cmd === 'demo' && pos.length) fail('demo takes no arguments');
 if (cmd === 'stop' && pos.length) fail('stop takes no arguments');
-if (cmd === 'stop' && (o.positionals.length > 1 || o.port !== undefined || o.portSeen || ['block', 'ui', 'open', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined && !(Array.isArray(o[k]) && !o[k].length)))) fail('stop takes no options');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
 if (o.portBad) fail(o.portBad);
