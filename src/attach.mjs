@@ -127,7 +127,7 @@ const frameOf = r => { try { return r.frame(); } catch { return null; } };
 
 /**
  * @param {import('playwright-core').BrowserContext} ctx
- * @param {{ live: ReturnType<typeof import('./live-server.mjs').createLive>, block?: Array<string|RegExp|((url: string) => boolean)>,
+ * @param {{ live: ReturnType<typeof import('./index.mjs').createLive>, block?: Array<string|RegExp|((url: string) => boolean)>,
  *   values?: boolean, fullUrls?: boolean, fallbackShots?: boolean, emulateFocus?: boolean, log?: (msg: string) => void }} opts
  */
 export async function attachLive(ctx, { live, block = [], values = false, fullUrls = false, fallbackShots = true, emulateFocus = true, log = () => {}, _test }) {

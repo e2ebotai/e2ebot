@@ -1,29 +1,42 @@
 // Library entry: liveView() for any Playwright BrowserContext, plus the building blocks.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createLive, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN } from './live-server.mjs';
 import { attachLive, blockMatcher, cleanUrl } from './attach.mjs';
+import { createHubClient, resolveUi } from './hub-client.mjs';
 import { showDashboard, openUrl } from './dashboard.mjs';
 import { withLegacyEnv } from './legacy-env.mjs';
 import { installChromium } from './app-window.mjs';
-import { ensureRunsIndex, RUNS_PORT } from './runs.mjs';
 
-export { createLive, attachLive, showDashboard, openUrl, blockMatcher, cleanUrl, parsePort, parseOrigins, DEFAULT_PORT, DEFAULT_ORIGIN };
+export { attachLive, showDashboard, openUrl, blockMatcher, cleanUrl };
+
+/** Validates a TCP port (0 to 65535); `undefined` and `null` give `fallback`. */
+export function parsePort(v, fallback = 0) {
+  if (v === undefined || v === null) return fallback;
+  const s = String(v).trim();
+  if (!/^\d{1,5}$/.test(s) || +s > 65535) throw new Error(`e2ebot: invalid port "${v}"`);
+  return +s;
+}
+
+/**
+ * The live view of one run: a client of the e2ebot hub of the state dir (hub-client.mjs).
+ * `ui: false` (or `register: false`) gives a log-only run.
+ */
+export function createLive(o = {}) {
+  if (o.port !== undefined && o.port !== null) throw new TypeError('e2ebot: --port was removed in 0.8: runs connect to the e2ebot hub');
+  return createHubClient({ runId: o.runId, label: o.label, interactive: o.interactive, logFile: o.logFile, dir: o.stateDir, ui: resolveUi(o), _spawn: o._spawn, timing: o.timing });
+}
 
 export const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
 const flag = v => v === '1' || v === 'true';
-/** True with the internal 0.7 switch (see createLive()); read at call time. */
-export const isLegacyLive = () => process.env.E2EBOT_LEGACY_LIVE === '1';
 const portGone = () => { throw new Error('e2ebot: --port was removed in 0.8: runs connect to the e2ebot hub'); };
 const off = v => ['0', 'false', 'no', 'off'].includes(String(v).trim().toLowerCase());
 
 /** Options read from E2EBOT_* environment variables (explicit options win over these). */
-export function envOptions(rawEnv = process.env, { skipPort = false, index = true } = {}) { // index: read the runs index settings (E2EBOT_INDEX_PORT); mergeOptions turns it off in hub mode
+export function envOptions(rawEnv = process.env, { skipPort = false } = {}) {
   const env = withLegacyEnv(rawEnv, { skip: skipPort ? ['_PORT'] : [] });
   const o = {};
-  if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') o.port = isLegacyLive() ? parsePort(env.E2EBOT_PORT) : portGone();
+  if (!skipPort && env.E2EBOT_PORT !== undefined && env.E2EBOT_PORT !== '') portGone();
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
-  if (env.E2EBOT_ORIGINS) o.origins = env.E2EBOT_ORIGINS;
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
   if (rawEnv.E2EBOT_LABEL) o.label = rawEnv.E2EBOT_LABEL;
   if (env.E2EBOT_OPEN === '0' || env.CI) o.open = false;
@@ -33,8 +46,6 @@ export function envOptions(rawEnv = process.env, { skipPort = false, index = tru
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
   else if (off(env.E2EBOT_INTERACTIVE)) o.interactive = false; // an explicit "no": the demo then stays view only
   if (env.E2EBOT_PROFILE) o.profile = env.E2EBOT_PROFILE; // used by the CLI only
-  if (index && rawEnv.E2EBOT_INDEX_PORT !== undefined && rawEnv.E2EBOT_INDEX_PORT !== '') o.indexPort = parsePort(rawEnv.E2EBOT_INDEX_PORT); // no legacy name
-  else if (index && isLegacyLive() && env.CI) o.indexPort = 0; // CI: no background index
   return o;
 }
 
@@ -45,37 +56,20 @@ export function envOptions(rawEnv = process.env, { skipPort = false, index = tru
 export function mergeOptions(opts = {}, env = process.env) {
   const own = Object.fromEntries(Object.entries(opts || {}).filter(([, v]) => v !== undefined));
   // env is never spread: a copy of Windows' process.env would lose its case-insensitive lookups.
-  const eo = envOptions(env, { skipPort: own.port !== undefined, index: isLegacyLive() }); // the index settings matter only to the old per-run server
+  const eo = envOptions(env, { skipPort: own.port !== undefined });
   return { ...eo, ...own, block: [...(eo.block || []), ...(own.block || [])] };
 }
 
-/** The createLive() options of merged options `o`: hub mode takes no port, origins or dashboard (legacy keeps them). */
+/** The createLive() options of merged options `o`. A port is passed on so createLive() rejects it. */
 export const liveOpts = (o, extra = {}) => ({
-  ...(isLegacyLive() && { port: o.port, origins: o.origins, dashboardUrl: o.dashboardUrl }),
-  ...(!isLegacyLive() && o.port !== undefined && { port: o.port }), // createLive() rejects it
+  ...(o.port !== undefined && { port: o.port }),
   logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, register: o.register, ui: o.ui, stateDir: o.stateDir, ...extra,
 });
 
 const defaultLog = m => console.log('[e2ebot] ' + m);
 
 /**
- * The runs index lists a run on the local runs page (/local) and in the banner of every dashboard page. When none
- * listens on `o.indexPort` (default 3223; 0: never), one is started in the background. Never throws: a port in use by
- * another program, or an index that cannot list this run, is a warning on stderr.
- */
-export async function startRunsIndex(live, o, log = defaultLog) {
-  if (live.transport === 'hub') return; // hub mode: the hub replaces the runs index
-  const port = o.indexPort ?? RUNS_PORT;
-  if (!port || o.register === false || live.closed) return;
-  try {
-    const st = await ensureRunsIndex({ port, origins: live.origins });
-    if (st.pid) log(`runs index started on port ${port} (pid ${st.pid})`); // same line as \`watch\`
-    if (st.problem) console.error(`[e2ebot] runs index: ${st.problem}; this run is not listed on ${live.origins[0]}/local`);
-  } catch (e) { console.error('[e2ebot] runs index: ' + e.message); }
-}
-
-/**
- * Starts the live server, streams `context` to it, then opens (or focuses) the dashboard.
+ * Connects this run to the hub and streams `context` to it. A run never opens a window.
  * @returns {Promise<{ live: ReturnType<typeof createLive>, attachment: Awaited<ReturnType<typeof attachLive>>,
  *   attach: (ctx: any) => ReturnType<typeof attachLive>, close: () => Promise<void> }>}
  */
@@ -106,12 +100,6 @@ export async function liveView(context, opts = {}) {
     await down;
   })();
   try {
-    if (live.transport !== 'hub') {
-      log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
-      await startRunsIndex(live, o, log);
-      // Single-use: the first dashboard that opens it gets control of the tabs (see docs/remote-input.md).
-      if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
-    }
     // opts.signal aborts the start-up (a Ctrl-C while waiting for the dashboard): everything is closed, then it throws.
     const s = opts.signal; let fire;
     const abort = new Promise((_, rej) => {
@@ -122,7 +110,6 @@ export async function liveView(context, opts = {}) {
     abort.catch(() => {});
     try {
       const attachment = context ? await Promise.race([attach(context), abort]) : null;
-      if (live.transport !== 'hub' && o.open !== false) await Promise.race([showDashboard(live, { log, waitMs: o.waitMs, signal: s }), abort]);
       if (s?.aborted) throw new Error('e2ebot: live view start aborted');
       return { live, attachment, attach, close };
     } finally { if (fire) s.removeEventListener('abort', fire); }

@@ -9,7 +9,7 @@
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
 import { withLegacyEnv, mergeFixtureOptions } from './legacy-env.mjs';
-import { createLive, attachLive, showDashboard, mergeOptions, startRunsIndex, liveOpts } from './index.mjs';
+import { createLive, attachLive, mergeOptions, liveOpts } from './index.mjs';
 import { defaultLabel } from './runs.mjs';
 
 const log = m => console.log('[e2ebot] ' + m);
@@ -29,16 +29,10 @@ export const fixtures = {
       o = mergeOptions(opt);
       const n = workerInfo.parallelIndex;
       const label = (o.label ?? defaultLabel()) + ' · w' + n;
-      live = createLive(liveOpts(o, { logFile: workerLog(o.logFile, n), label, ...(process.env.E2EBOT_LEGACY_LIVE === '1' && { port: n === 0 ? o.port : 0 }) }));
+      live = createLive(liveOpts(o, { logFile: workerLog(o.logFile, n), label }));
       await live.listen();
     } catch (e) { log(e.message + ': live view disabled for this worker'); await live?.close(); return use(null); }
     try {
-      if (live.transport !== 'hub') { // the old per-run server: its own page, index and window
-        log(`live view on ws://127.0.0.1:${live.port}/live (${live.runId})`);
-        if (live.interactive) log(`interactive: control link (single use) ${live.controlUrl}`);
-        if (workerInfo.parallelIndex === 0) await startRunsIndex(live, o, log);
-        if (o.open !== false && workerInfo.parallelIndex === 0) await showDashboard(live, { log, waitMs: o.waitMs });
-      }
       await use({ live, options: o });
     } finally { await live.close(); }
   }, { scope: 'worker' }],

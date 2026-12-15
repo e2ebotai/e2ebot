@@ -1,6 +1,4 @@
 // Test suite: node test/run.mjs (headless Chromium; never opens a dashboard).
-// The old per-run /live server stays under test (E2EBOT_LEGACY_LIVE); hub-mode tests build createHubClient directly or clear it for their children.
-process.env.E2EBOT_LEGACY_LIVE = '1';
 import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -10,7 +8,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
-import { parseInput, issuedInEpoch } from '../src/live-server.mjs';
+import { parseInput, issuedInEpoch } from '../src/run-control.mjs';
 import net from 'node:net';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { startHub, readHubInfo, readStopped, HubBusyError, HUB_PORT, HUB_PROTO } from '../src/hub.mjs';
@@ -23,13 +21,11 @@ import { registerRun, readRuns, defaultLabel, cleanLabel, createRunsIndex, state
 import { createHubClient, cutJson } from '../src/hub-client.mjs';
 import { createControl } from '../src/run-control.mjs';
 import { createRunState } from '../src/run-state.mjs';
-import { showDashboard } from '../src/dashboard.mjs';
 import * as demoMod from '../demo/demo.mjs';
 import { fixtures as e2eFixtures } from '../src/test.mjs';
-import { createLive, attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, parseOrigins, envOptions, mergeOptions, splitList } from '../src/index.mjs';
+import { attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
-process.env.E2EBOT_INDEX_PORT = '0'; // runs never start a runs index on the real 3223 (the tests that want one set a free port)
 const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-state-')); process.env.E2EBOT_STATE_DIR = STATE; // never the real ~/.e2ebot
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
@@ -74,23 +70,49 @@ before(async () => {
 after(() => site.close());
 
 // ---- viewer ------------------------------------------------------------------------------------------------------
-function viewer(port, origin = ORIGIN) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin });
-  const v = { ws, msgs: [], frames: new Map(), last: new Map(), seq: new Map(), closeCode: null, status: null };
-  ws.on('message', (d, bin) => {
-    if (bin) {
-      const n = d.readUInt16BE(1); const id = d.subarray(3, 3 + n).toString(); const x = d[0] === 2 ? 4 : 0;
-      if (x) v.seq.set(id, d.readUInt32BE(3 + n));
-      v.frames.set(id, (v.frames.get(id) || 0) + 1); v.last.set(id, d.subarray(3 + n + x));
-    }
-    else v.msgs.push(JSON.parse(d.toString()));
-  });
-  ws.on('close', c => { v.closeCode = c; });
-  ws.on('error', e => { const m = /Unexpected server response: (\d+)/.exec(e.message); if (m) v.status = +m[1]; });
-  v.open = () => new Promise((res, rej) => { ws.once('open', res); ws.once('close', () => rej(new Error('closed ' + v.status))); });
+// A run on a real hub and a /ui socket on it. `v` keeps the fields of the old per-run viewer (msgs with `type`, frames, last, seq),
+// so the test bodies read the same. `live: null` means the only run on the hub (a CLI run). Hub helpers (hubDir, fakeUi, clientOn) are defined further down.
+const DIRECTORY = new Set(['runs', 'run-added', 'run-removed']);
+async function hubEnv() {
+  const dir = hubDir(), hub = await startHub({ dir, port: 0, authMs: 10000, pingMs: 60000 }), views = new Set();
+  return { dir, hub, views, async close() { for (const x of views) x.ws.terminate(); await hub.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
+}
+async function viewer(env, live, o = {}) {
+  const frames = new Map(), last = new Map(), seq = new Map(), eps = new Map(); const mapped = new WeakMap(); let u, found = null;
+  const id = () => { // the hub's id of this run: from the directory the viewer got
+    if (found) return found;
+    for (const m of u?.msgs || []) { const r = m.t === 'run-added' ? m : m.t === 'runs' ? m.list.find(x => !live || x.runId === live.runId) : null; if (r && (!live || r.runId === live.runId)) return (found = r.run); }
+    return null;
+  };
+  u = await fakeUi(env.hub, env.dir, { ...o, onFrame: (run, tab, ep, sq, jpeg) => {
+    if (!run || run !== id()) return;
+    frames.set(tab, (frames.get(tab) || 0) + 1); last.set(tab, jpeg); eps.set(tab, ep);
+    if (sq) seq.set(tab, sq); // a view-only run sends no seq (0)
+  } });
+  const v = {
+    u, ws: u.ws, frames, last, seq, eps, status: null, open: async () => {}, run: id,
+    get closeCode() { return u.code ?? null; },
+    // Same objects per message (indexOf works). A snapshot lists a blocked tab with status 'blocked': that entry is the blocked message of the legacy stream, so it is moved out into one.
+    get msgs() {
+      const run = id();
+      return u.msgs.filter(m => run && m.run === run && !DIRECTORY.has(m.t)).flatMap(m => {
+        let x = mapped.get(m);
+        if (!x) {
+          const { t, ...r } = m;
+          x = m.t === 'snapshot' ? [{ type: t, ...r, tabs: m.tabs.filter(k => k.status !== 'blocked') }, ...m.tabs.filter(k => k.status === 'blocked').map(k => ({ type: 'blocked', tabId: k.tabId, url: k.url, ep: k.ep, win: k.win, run: m.run, ...(k.opener && { opener: k.opener }) }))] : [{ type: t, ...r }];
+          mapped.set(m, x);
+        }
+        return x;
+      });
+    },
+  };
+  // The lease this viewer holds on a tab: from the take replies, ended by a lost or an ok release reply.
+  v.lease = tabId => { let l; for (const m of v.msgs) { if (m.tabId !== tabId) continue; if (m.type === 'take-reply' && m.ok) l = m.lease; else if ((m.type === 'lost' || m.type === 'release-reply' && m.ok) && m.lease === l) l = undefined; } return l; };
   v.text = () => JSON.stringify(v.msgs);
   v.textBut = type => JSON.stringify(v.msgs.filter(m => m.type !== type));
-  v.eventsOf = id => v.msgs.filter(m => m.type === 'event' && m.tabId === id).map(m => m.ev);
+  v.eventsOf = tid => v.msgs.filter(m => m.type === 'event' && m.tabId === tid).map(m => m.ev);
+  env.views.add(v);
+  await u.wait(m => m.t === 'snapshot' && m.run === id(), 'snapshot of the run');
   return v;
 }
 
@@ -111,12 +133,18 @@ before(async () => { browser = await launchChromium(); });
 after(async () => { await browser?.close(); });
 
 async function setup(opts = {}, liveOpts = {}, ctxOpts = {}) {
-  const live = createLive({ port: 0, ...liveOpts }); await live.listen();
-  const v = viewer(live.port); await v.open();
+  const env = await hubEnv(), live = await clientOn(env.dir, { interactive: false, ...liveOpts });
+  const v = await viewer(env, live);
   const ctx = await browser.newContext(ctxOpts);
   const att = await attachLive(ctx, { live, ...opts });
-  const s = { live, v, ctx, att, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); })()); } };
+  const s = { live, v, ctx, att, env, done() { unclosed.delete(s); return (s.closing ||= (async () => { await att.detach(); await ctx.close(); await live.close(); await env.close(); })()); } };
   unclosed.add(s); return s;
+}
+// A bare run on its own hub, for tests that wire the context by hand. `live.env` is the hub environment; close() also closes it.
+async function hubLive(co = {}) {
+  const env = await hubEnv(), live = await clientOn(env.dir, { interactive: false, ...co }), close = live.close.bind(live);
+  live.env = env; live.close = async () => { await close(); await env.close(); };
+  return live;
 }
 // A failing test skips its own s.done(): close what it left open, or the browser keeps the process alive.
 const unclosed = new Set();
@@ -263,55 +291,19 @@ test('b3 r2 #8 close: the sweep after a pending prepare finishes before close() 
   } finally { await live.close(); await fh.stop(); }
 });
 
-test('b3 r2 #9 envOptions keeps E2EBOT_INDEX_PORT and E2EBOT_ORIGINS in default (hub) mode, so watch and __runs-serve honor them', () => {
-  const old = process.env.E2EBOT_LEGACY_LIVE; delete process.env.E2EBOT_LEGACY_LIVE;
-  try {
-    const o = envOptions({ E2EBOT_INDEX_PORT: '4000', E2EBOT_ORIGINS: 'http://127.0.0.1:8080' }, { skipPort: true });
-    assert.equal(o.indexPort, 4000, 'index port read in hub mode'); assert.equal(o.origins, 'http://127.0.0.1:8080', 'origins read in hub mode');
-    assert.throws(() => envOptions({ E2EBOT_INDEX_PORT: 'x' }, { skipPort: true }), /invalid port/);
-  } finally { if (old === undefined) delete process.env.E2EBOT_LEGACY_LIVE; else process.env.E2EBOT_LEGACY_LIVE = old; }
-});
-
-test('b3 r3 #4 E2EBOT_INDEX_PORT is read only where the index lives: hub-mode mergeOptions, CLI run, liveView and the fixture ignore a bad value; legacy mode, watch and a direct __runs-serve use it', async () => {
-  const old = process.env.E2EBOT_LEGACY_LIVE; delete process.env.E2EBOT_LEGACY_LIVE;
-  try {
-    assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: 'x' }).indexPort, undefined, 'hub mode: not parsed');
-    assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: '4000' }).indexPort, undefined, 'hub mode: not even a valid value');
-    const dir = hubDir(), script = path.join(dir, 's.mjs'); fs.writeFileSync(script, 'export default async () => { console.log("RAN"); };\n');
-    const r = await cli(['run', '--no-ui', script], { E2EBOT_LEGACY_LIVE: '', E2EBOT_STATE_DIR: dir, E2EBOT_INDEX_PORT: 'x' }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /RAN/);
-    const fh = await fhRun(() => {}); const keep = process.env.E2EBOT_STATE_DIR; process.env.E2EBOT_STATE_DIR = fh.dir; process.env.E2EBOT_INDEX_PORT = 'x';
-    try {
-      const v = await liveView(null, { open: false, log: () => {} }); assert.ok(v.live, 'liveView starts with a bad E2EBOT_INDEX_PORT'); await v.close?.();
-      let on = null; await e2eFixtures.e2ebotLive[0]({ e2ebot: { open: false }, e2eBot: undefined }, async v2 => { on = v2 !== null; return undefined; }, { parallelIndex: 0 }); assert.equal(on, true, 'the fixture starts');
-    } finally { delete process.env.E2EBOT_INDEX_PORT; if (keep === undefined) delete process.env.E2EBOT_STATE_DIR; else process.env.E2EBOT_STATE_DIR = keep; await fh.stop(); }
-    process.env.E2EBOT_LEGACY_LIVE = '1';
-    assert.equal(mergeOptions({}, { E2EBOT_INDEX_PORT: '4000' }).indexPort, 4000, 'legacy mode keeps it'); assert.throws(() => mergeOptions({}, { E2EBOT_INDEX_PORT: 'x' }), /invalid port/);
-  } finally { if (old === undefined) delete process.env.E2EBOT_LEGACY_LIVE; else process.env.E2EBOT_LEGACY_LIVE = old; }
-  // a direct __runs-serve still uses it
-  const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
-  try {
-    const d = await cli(['__runs-serve'], { E2EBOT_INDEX_PORT: String(hold.address().port), E2EBOT_RUNS_IDLE_MS: '600000' });
-    assert.equal(d.status, 1, 'a direct __runs-serve with no argv port takes the env port (held: it fails)'); assert.match(d.stderr, /in use|EADDRINUSE/);
-  } finally { await new Promise(r => hold.close(r)); }
-});
-
-test('parsePort, parseOrigins, envOptions, splitList', () => {
+test('parsePort, envOptions, splitList', () => {
   assert.equal(parsePort('0'), 0); assert.equal(parsePort(undefined), 0); assert.equal(parsePort('65535'), 65535);
   for (const bad of ['-1', '65536', '1.5', 'abc', '', ' ', '1e3']) assert.throws(() => parsePort(bad));
-  assert.deepEqual(parseOrigins('https://a.test/x/, http://b.test:8080'), ['https://a.test', 'http://b.test:8080']);
-  assert.throws(() => parseOrigins('ftp://a.test')); assert.throws(() => parseOrigins(''));
   assert.deepEqual(splitList(' a, ,b '), ['a', 'b']);
-  const e = envOptions({ E2EBOT_PORT: '9000', E2EBOT_BLOCK: '/login,/mfa', E2EBOT_VALUES: '1', CI: 'true' });
-  assert.deepEqual(e, { port: 9000, block: ['/login', '/mfa'], values: true, open: false, indexPort: 0 });
+  const e = envOptions({ E2EBOT_BLOCK: '/login,/mfa', E2EBOT_VALUES: '1', CI: 'true' });
+  assert.deepEqual(e, { block: ['/login', '/mfa'], values: true, open: false });
   assert.equal(envOptions({ CI: '1', E2EBOT_OPEN: '1' }).open, true);
-  assert.equal(envOptions({}).indexPort, undefined); assert.equal(envOptions({ CI: '1' }).indexPort, 0, 'CI: no background index');
-  assert.equal(envOptions({ CI: '1', E2EBOT_INDEX_PORT: '4000' }).indexPort, 4000); assert.equal(envOptions({ E2EBOT_INDEX_PORT: '0' }).indexPort, 0);
-  assert.throws(() => envOptions({ E2EBOT_INDEX_PORT: 'x' }), /invalid port/);
-  assert.throws(() => envOptions({ E2EBOT_PORT: 'x' }));
+  assert.deepEqual(envOptions({ E2EBOT_ORIGINS: 'x', E2EBOT_INDEX_PORT: 'x' }), {}, 'the origins and the index port are not read');
+  for (const v of ['9000', 'x']) assert.throws(() => envOptions({ E2EBOT_PORT: v }), /--port was removed in 0\.8/);
   assert.equal(envOptions({ E2EBOT_PORT: '' }).port, undefined);
   assert.deepEqual(mergeOptions({ port: 0, block: ['/b'], values: undefined }, { E2EBOT_PORT: 'bad', E2EBOT_BLOCK: '/a', E2EBOT_VALUES: '1' }),
     { port: 0, block: ['/a', '/b'], values: true });
-  assert.throws(() => mergeOptions({}, { E2EBOT_PORT: 'bad' }));
+  assert.throws(() => mergeOptions({}, { E2EBOT_PORT: 'bad' }), /--port was removed in 0\.8/);
 });
 
 test('legacy E2E_BOT_* names: honored with one warning, new name wins', async () => {
@@ -334,7 +326,7 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   const run = (env, code) => new Promise(res => {
     const c = spawn(process.execPath, ['--input-type=module', '-e',
       `import * as m from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/index.mjs')).href)}; import { withLegacyEnv } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'src/legacy-env.mjs')).href)}; ${code}`],
-      { env: { PATH: process.env.PATH, E2EBOT_LEGACY_LIVE: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+      { env: { PATH: process.env.PATH, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = ''; c.stdout.on('data', d => out += d); c.stderr.on('data', d => err += d);
     c.on('close', () => res({ o: out && JSON.parse(out), err }));
   });
@@ -353,83 +345,80 @@ test('legacy env: empty new value does not hide a legacy one; unrelated names ig
   assert.equal(port.o.port, 0, 'explicit port ignores a bad legacy port');
   const blank = await run({ E2EBOT_BLOCK: ' , ', E2E_BOT_BLOCK: '/login' }, eo);
   assert.deepEqual(blank.o.block, ['/login'], 'a blank or comma-only E2EBOT_BLOCK must not hide the legacy rule');
-  // Blank values outside _BLOCK still reach the parsers (fail closed).
-  const origins = await run({ E2E_BOT_ORIGINS: ',', E2EBOT_LEGACY_LIVE: '1' }, 'try { m.createLive({ port: 0 }); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
-  assert.match(origins.o, /no allowed origin/, 'blank legacy E2E_BOT_ORIGINS still throws');
+  // A blank port value still fails closed (the 0.8 error).
   const lport = await run({ E2E_BOT_PORT: ' ' }, 'try { m.envOptions(); console.log(JSON.stringify("no throw")); } catch (e) { console.log(JSON.stringify(e.message)); }');
-  assert.match(lport.o, /invalid port/i, 'blank legacy E2E_BOT_PORT still throws');
+  assert.match(lport.o, /--port was removed in 0\.8/, 'blank legacy E2E_BOT_PORT still throws');
   const nport = await run({ E2EBOT_PORT: ' ', E2E_BOT_PORT: '9000' }, 'try { console.log(JSON.stringify(m.envOptions())); } catch (e) { console.log(JSON.stringify(e.message)); }');
-  assert.match(nport.o, /invalid port/i, 'blank new E2EBOT_PORT is not masked by a legacy value');
+  assert.match(nport.o, /--port was removed in 0\.8/, 'blank new E2EBOT_PORT is not masked by a legacy value');
   // Windows: process.env lookups ignore case. mergeOptions with an explicit port must keep them (no spread copy).
   const readKeys = [];
   const winEnv = new Proxy({ e2ebot_block: '/login', ci: '1', e2e_bot_port: 'bad' }, { get: (t, k) => { if (typeof k !== 'string') return undefined; readKeys.push(k.toLowerCase()); return t[k.toLowerCase()]; } });
   const errs = []; const origErr = console.error; console.error = (...a) => errs.push(a.join(' '));
   let w; try { w = mergeOptions({ port: 0 }, winEnv); } finally { console.error = origErr; }
   assert.deepEqual(errs, [], 'an explicit port neither reads nor warns about E2E_BOT_PORT');
-  assert.ok(readKeys.includes('e2ebot_block') && !readKeys.some(k => /port/.test(k) && k !== 'e2ebot_index_port'), 'an explicit port does not read any live port variable (the runs index port is separate)');
+  assert.ok(readKeys.includes('e2ebot_block') && !readKeys.some(k => /port/.test(k)), 'an explicit port does not read any port variable');
   assert.deepEqual(w.block, ['/login'], 'case-insensitive env keeps its block rule with an explicit port');
   assert.equal(w.open, false, 'and its CI');
 });
 
 // ---- live server -------------------------------------------------------------------------------------------------
-test('live server: origin/host checks, port 0, dashboardUrl, close 1001, EADDRINUSE', async () => {
-  const live = createLive({ port: 0 }); const port = await live.listen();
-  assert.ok(port > 0); assert.equal(live.port, port); assert.equal(live.dashboardUrl, `${ORIGIN}/?port=${port}`);
-  const bad = viewer(port, 'https://evil.test'); await assert.rejects(bad.open()); assert.equal(bad.status, 403);
-  const status = ws => new Promise(r => ws.on('error', e => r(e.message)));
-  assert.match(await status(new WebSocket(`ws://127.0.0.1:${port}/live`)), /403/);
-  assert.match(await status(new WebSocket(`ws://127.0.0.1:${port}/live`, { origin: ORIGIN, headers: { host: 'evil.test:' + port } })), /403/);
-  const v = viewer(port); await v.open();
-  assert.equal(await live.waitViewer(100), true);
-  const other = createLive({ port }); await assert.rejects(other.listen(), /in use/); await other.close();
-  live.block('tabB', true); live.update('tabB', { url: 'LEAK-URL' }); live.event('tabB', { type: 'LEAK-EVT' });
-  live.event('tabY', { type: 'huge', s: 'x'.repeat(5000) });
-  const circ = { type: 'circ' }; circ.self = circ; live.event('tabY', circ); live.event('tabY', { type: 'big', n: 1n });
-  live.update('tabX', { url: 'u' }); live.closeTab('tabX'); live.update('tabX', { url: 'again' });
-  await until(() => v.msgs.some(m => m.type === 'closed'));
-  await live.close();
-  await until(() => v.closeCode !== null, 3000, 'socket close');
-  assert.equal(v.closeCode, 1001);
-  assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.url === 'again'), 'closed tab not resurrected');
-  assert.ok(!/LEAK-|huge|circ|"big"/.test(v.text()), 'blocked tab metadata, oversized and unserialisable events dropped');
-  assert.equal(live.closed, true);
-  assert.equal(createLive({ port: 9002 }).dashboardUrl, ORIGIN + '/?port=9002', 'always ?port=: the bare / never streams a run');
-  assert.equal(createLive({ port: 9002, dashboardUrl: ORIGIN + '/?port=9000' }).dashboardUrl, ORIGIN + '/?port=9002', 'the bound port wins');
-  const a = createLive({ port: 9001, origins: 'https://dash.test' }); assert.equal(a.dashboardUrl, 'https://dash.test/?port=9001');
-});
+test('live: blocked metadata, oversized and unserialisable events are dropped, a closed tab is not resurrected, close ends the run', () => relayHub(async (hub, dir) => {
+  const live = await clientOn(dir, { interactive: false }), env = { hub, dir, views: new Set() };
+  try {
+    const v = await viewer(env, live);
+    live.block('tabB', true); live.update('tabB', { url: 'LEAK-URL' }); live.event('tabB', { type: 'LEAK-EVT' });
+    live.event('tabY', { type: 'huge', s: 'x'.repeat(5000) });
+    const circ = { type: 'circ' }; circ.self = circ; live.event('tabY', circ); live.event('tabY', { type: 'big', n: 1n });
+    live.update('tabX', { url: 'u' }); live.closeTab('tabX'); live.update('tabX', { url: 'again' });
+    await until(() => v.msgs.some(m => m.type === 'closed'));
+    await live.close();
+    await v.u.wait(m => m.t === 'run-removed', 'run-removed');
+    assert.ok(!v.msgs.some(m => m.type === 'tab' && m.tab.url === 'again'), 'closed tab not resurrected');
+    assert.ok(!/LEAK-|huge|circ|"big"/.test(v.text()), 'blocked tab metadata, oversized and unserialisable events dropped');
+    assert.equal(live.closed, true);
+  } finally { await live.close(); for (const x of env.views) x.ws.terminate(); }
+}));
 
-test('live server: JSONL log written once per message, mode 600', async () => {
-  const f = path.join(os.tmpdir(), `e2ebot-test-${process.pid}.jsonl`);
-  const live = createLive({ port: 0, logFile: f }); await live.listen();
-  const v1 = viewer(live.port); await v1.open(); const v2 = viewer(live.port); await v2.open();
-  live.event('t1', { type: 'x' }); await sleep(100); await live.close();
+test('live: JSONL log written once per message, mode 600', () => relayHub(async (hub, dir) => {
+  const f = path.join(os.tmpdir(), `e2ebot-test-${process.pid}.jsonl`), env = { hub, dir, views: new Set() };
+  const live = await clientOn(dir, { interactive: false, logFile: f });
+  const v1 = await viewer(env, live), v2 = await viewer(env, live);
+  live.event('t1', { type: 'x' }); await sleep(100); await live.close(); v1.ws.terminate(); v2.ws.terminate();
   const lines = fs.readFileSync(f, 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(lines.filter(l => l.type === 'event').length, 1);
   assert.ok(!lines.some(l => l.type === 'snapshot'), 'snapshots are not logged');
   assert.equal(fs.statSync(f).mode & 0o777, 0o600); fs.unlinkSync(f);
   // A symlink is not followed: nothing is written through it.
   const target = f + '.target', link = f + '.link'; fs.writeFileSync(target, ''); fs.symlinkSync(target, link);
-  const l2 = createLive({ port: 0, logFile: link }); await l2.listen(); l2.event('t1', { type: 'x' }); await sleep(50); await l2.close();
+  const l2 = await clientOn(dir, { interactive: false, logFile: link }); l2.event('t1', { type: 'x' }); await sleep(50); await l2.close();
   assert.equal(fs.readFileSync(target, 'utf8'), ''); fs.unlinkSync(link); fs.unlinkSync(target);
-});
+}));
 
 // ---- remote input ------------------------------------------------------------------------------------------------
-const claimOf = live => decodeURIComponent(new URL(live.controlUrl).hash.slice('#control='.length)).split('.').pop();
-const sendj = (v, o) => v.ws.send(JSON.stringify(o));
+// Legacy input objects go out in the hub shape: take and release with a rq, input with the lease and, for the pointer, the ep of the last frame.
+const sendj = (v, o) => {
+  const run = v.run(), lease = v.lease(o.tabId) ?? v.borrowed?.get(o.tabId) ?? 0;
+  if (o.type === 'take') return v.u.send({ t: 'take', run, rq: ++v.u.rq, tabId: o.tabId, ep: o.ep ?? v.eps.get(o.tabId) ?? 0, ...(o.w !== undefined && { w: o.w, h: o.h }) });
+  if (o.type === 'release') return v.u.send({ t: 'release', run, rq: ++v.u.rq, tabId: o.tabId, lease });
+  v.u.send({ t: 'input', run, lease, ...((o.type === 'mouse' || o.type === 'wheel') && { ep: v.eps.get(o.tabId) ?? 0 }), m: o });
+};
 const lastOf = (v, type, f = () => true) => [...v.msgs].reverse().find(m => m.type === type && f(m));
 const setupInteractive = (opts = {}, ctxOpts = {}) => setup(opts, { interactive: true }, { viewport: { width: 800, height: 600 }, ...ctxOpts });
-// A second socket of the same dashboard session as s.v (it holds the claim but is not the owner).
-async function joinControl(s) {
-  const other = viewer(s.live.port); await other.open();
-  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+// Takes a tab that has a frame, retrying while the epoch of the last frame is stale; resolves with the lease.
+async function takeTab(v, id, extra = {}) {
+  await until(() => v.eps.has(id), 8000, 'frame before take');
+  for (let n = 0; n < 40; n++) { sendj(v, { type: 'take', tabId: id, ...extra }); await sleep(150); if (v.lease(id)) return v.lease(id); }
+  throw new Error('timeout: take of ' + id);
+}
+// A second dashboard socket: it does not hold the lease. Its input carries the owner's lease, which the hub must not honor for it.
+async function joinControl(s, id) {
+  const other = await viewer(s.env, s.live); other.borrowed = new Map([[id, s.v.lease(id)]]);
   return other;
 }
-// Claims control on viewer v, takes the page's tab and waits for a frame of it; returns its tab id.
+// Takes the page's tab on viewer v and waits for a frame of it with a seq; returns its tab id.
 async function control(s, page, v = s.v) {
   const id = s.att.tabIdOf(page);
-  if (!lastOf(v, 'control', m => m.on)) { sendj(v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(v, 'control'), 3000, 'control'); }
-  sendj(v, { type: 'take', tabId: id }); await until(() => lastOf(v, 'owner', m => m.tabId === id), 3000, 'owner');
-  await until(() => v.seq.has(id), 8000, 'frame with seq');
+  await takeTab(v, id); await until(() => v.seq.has(id), 8000, 'frame with seq');
   return id;
 }
 const click = (v, id, x, y, seq = v.seq.get(id)) => {
@@ -442,44 +431,11 @@ test('remote input: off by default (messages ignored, no control link, frames un
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
   await until(() => s.v.frames.get(id) > 0, 8000, 'frame');
   assert.equal(s.v.seq.size, 0, 'type 1 frames (no seq)');
-  sendj(s.v, { type: 'hello', control: 'x' }); sendj(s.v, { type: 'take', tabId: id }); click(s.v, id, 420, 320, 1);
+  sendj(s.v, { type: 'take', tabId: id }); click(s.v, id, 420, 320, 1);
   await sleep(500);
-  assert.ok(!lastOf(s.v, 'control') && !lastOf(s.v, 'owner'));
+  assert.ok(!s.v.lease(id) && !lastOf(s.v, 'take-reply', m => m.ok), 'no lease');
   assert.equal(await p.locator('#cb').isChecked(), false);
   assert.equal(s.v.ws.readyState, 1);
-  await s.done();
-});
-
-test('remote input: claim is single use; a wrong token stays read-only, a second hello closes; junk never crashes', async () => {
-  const s = await setupInteractive();
-  const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
-  // Wrong token (another length too: the compare must not throw).
-  const bad = viewer(s.live.port); await bad.open();
-  sendj(bad, { type: 'hello', control: 'short' }); await until(() => lastOf(bad, 'control'), 3000, 'refusal');
-  assert.equal(lastOf(bad, 'control').on, false); assert.equal(bad.ws.readyState, 1, 'still watching');
-  sendj(bad, { type: 'take', tabId: id }); await sleep(200); assert.ok(!lastOf(bad, 'owner'), 'no control without a token');
-  sendj(bad, { type: 'hello', control: claimOf(s.live) }); await until(() => bad.closeCode !== null, 3000, 'closed');
-  assert.equal(bad.closeCode, 1008);
-  // Junk: binary and oversized before hello close the socket; bad JSON and bad shapes are dropped. The runner lives.
-  for (const [junk, closes] of [[Buffer.from([1, 2, 3]), true], ['x'.repeat(2000), true], ['{', true], ['[]', false], ['null', false], ['{"type":"mouse","tabId":"' + id + '","x":2}', false]]) {
-    const j = viewer(s.live.port); await j.open(); j.ws.send(junk); await sleep(150);
-    assert.equal(j.ws.readyState !== 1, closes, 'junk ' + String(junk).slice(0, 20)); j.ws.close();
-  }
-  const n0 = s.v.frames.get(id) || 0; await p.evaluate(() => { document.body.append('more'); });
-  await until(() => (s.v.frames.get(id) || 0) > n0, 5000, 'still streaming after junk');
-  // The claim works once, and gives a session token that works on other sockets.
-  sendj(s.v, { type: 'hello', control: claimOf(s.live) });
-  await until(() => lastOf(s.v, 'control'), 3000, 'control');
-  const ok = lastOf(s.v, 'control'); assert.equal(ok.on, true); assert.ok(typeof ok.session === 'string' && ok.session.length >= 20);
-  assert.match(s.live.controlUrl, /#control=run-[^.]+\.used$/, 'claim spent');
-  const again = viewer(s.live.port); await again.open();
-  sendj(again, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(again, 'control'), 3000);
-  assert.equal(lastOf(again, 'control').on, false, 'spent claim refused');
-  const sess = viewer(s.live.port); await sess.open();
-  sendj(sess, { type: 'hello', control: ok.session }); await until(() => lastOf(sess, 'control'), 3000);
-  assert.equal(lastOf(sess, 'control').on, true);
-  assert.ok(!JSON.stringify(s.v.msgs.filter(m => m.type === 'event')).includes(ok.session), 'token never in events');
-  for (const x of [bad, again, sess]) x.ws.close();
   await s.done();
 });
 
@@ -526,15 +482,20 @@ test('remote input: the mouse-up fallback needs a seq the server issued in the c
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
   const id = await control(s, p);
   const old = s.v.seq.get(id), up = seq => sendj(s.v, { type: 'mouse', tabId: id, action: 'up', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq });
-  const dropped = async f => { const n = s.live.stats.inputsDropped; f(); await sleep(300); return s.live.stats.inputsDropped - n; };
+  const drops = () => s.live.stats.inputsDropped + s.env.hub.stats.inputsDropped; // the run drops most, the hub drops what parseInput refuses
+  const dropped = async f => { const n = drops(); f(); await sleep(300); return drops() - n; };
+  // The hub run releases a button only when it is down in this lease: each case presses it first, with the seq of the latest frame.
+  const down = async () => { sendj(s.v, { type: 'mouse', tabId: id, action: 'down', button: 'left', clicks: 1, x: 0.5, y: 0.5, seq: s.v.seq.get(id) }); await sleep(300); };
+  await down();
   for (let i = 0; i < 70; i++) s.live.frame(id, Buffer.from('x'), { epoch: 1, w: 800, h: 600 }); // evicts `old`, sets the latest geometry
-  const last = s.live.stats.inputsDropped;
-  up(old); await sleep(300); assert.equal(s.live.stats.inputsDropped, last, 'evicted but issued: not dropped');
-  assert.equal(await dropped(() => up(999999)), 1, 'a never-issued seq is dropped');
+  await until(() => s.v.seq.get(id) > old + 60, 5000, 'frames arrived');
+  const last = drops();
+  up(old); await sleep(300); assert.equal(drops(), last, 'evicted but issued: not dropped');
+  await down(); assert.equal(await dropped(() => up(999999)), 1, 'a never-issued seq is dropped');
   s.live.block(id, true); s.live.block(id, false); // new epoch; the owner was released by the block
-  const owners = () => s.v.msgs.filter(m => m.type === 'owner' && m.tabId === id && m.mine === true).length, had = owners();
-  sendj(s.v, { type: 'take', tabId: id }); await until(() => owners() > had, 3000, 'a new mine:true after the unblock and retake');
-  s.live.frame(id, Buffer.from('x'), { epoch: 2, w: 800, h: 600 });
+  await until(() => !s.v.lease(id), 3000, 'the block ended the lease');
+  await takeTab(s.v, id); // a new lease after the unblock and retake
+  s.live.frame(id, Buffer.from('x'), { epoch: 2, w: 800, h: 600 }); await sleep(300); await down();
   assert.equal(await dropped(() => up(old)), 1, 'a seq from before the block is dropped');
   assert.equal(await dropped(() => up(0)), 1, 'seq 0 was never issued');
   assert.equal(await dropped(() => up(4294967301)), 1, 'a seq above u32 is dropped by parseInput');
@@ -568,7 +529,7 @@ test('remote input: held keys go up when control ends (release, detach); only th
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
   const id = await control(s, p);
   // Another socket of the same dashboard session is not the owner: its input is dropped.
-  const other = await joinControl(s);
+  const other = await joinControl(s, id);
   await until(() => other.seq.has(id), 5000, 'frame on other');
   click(other, id, 420, 320); await sleep(400);
   assert.equal(await p.locator('#cb').isChecked(), false, 'non-owner input dropped');
@@ -576,7 +537,7 @@ test('remote input: held keys go up when control ends (release, detach); only th
   // Shift held, then released by giving the tab back: the script's own typing is not shifted.
   await p.click('#t');
   sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(200);
-  sendj(s.v, { type: 'release', tabId: id }); await until(() => lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 3000);
+  sendj(s.v, { type: 'release', tabId: id }); await until(() => !s.v.lease(id), 3000, 'released');
   const shifted = async () => {
     await p.evaluate(() => { window.sh = null; addEventListener('keydown', e => { if (e.code === 'KeyZ') window.sh = e.shiftKey; }, { capture: true, once: true }); });
     await p.keyboard.press('KeyZ'); return p.evaluate(() => window.sh);
@@ -605,7 +566,7 @@ test('remote input: control ends when the tab closes; a step in flight stops whe
   p.mouse.move = move;
   const q = await s.ctx.newPage(); await q.goto(BASE + '/input'); const id2 = await control(s, q);
   await q.close();
-  await until(() => lastOf(s.v, 'owner', m => m.tabId === id2 && m.mine === false), 3000, 'control ended on close');
+  await until(() => !s.v.lease(id2), 3000, 'control ended on close'); assert.ok(lastOf(s.v, 'lost', m => m.tabId === id2), 'the viewer was told');
   await s.done();
 });
 
@@ -614,14 +575,16 @@ test('remote input: blocked tabs cannot be taken; input on a frame from before a
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
   const id = await control(s, p); const old = s.v.seq.get(id);
   await p.goto(BASE + '/login');
-  await until(() => lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 3000, 'control lost on block');
-  sendj(s.v, { type: 'take', tabId: id }); await sleep(300);
-  assert.equal(lastOf(s.v, 'owner', m => m.tabId === id).mine, false, 'blocked tab refused');
+  await until(() => !s.v.lease(id), 3000, 'control lost on block'); assert.ok(lastOf(s.v, 'lost', m => m.tabId === id), 'the viewer was told');
+  const takes = s.v.msgs.length;
+  sendj(s.v, { type: 'take', tabId: id, ep: s.v.eps.get(id) + 1 }); // the epoch the block opened
+  await sleep(800); // the hub drops the run's reply for a blocked tab (stale reply): the viewer gets no grant, and no answer that names the tab
+  assert.ok(!s.v.msgs.slice(takes).some(m => m.type === 'take-reply' && m.tabId === id && m.ok), 'blocked tab refused'); assert.ok(!s.v.lease(id));
   await p.click('#u'); click(s.v, id, 100, 100, old); sendj(s.v, { type: 'text', tabId: id, text: 'LEAK' }); await sleep(300);
   assert.equal(await p.locator('#u').inputValue(), '', 'no input reaches a blocked page');
   await p.goto(BASE + '/input');
   await until(() => !s.live.isBlocked(id), 5000, 'unblocked');
-  s.v.seq.delete(id); await control(s, p);
+  s.v.seq.delete(id); s.v.eps.delete(id); await control(s, p);
   const dropped = s.live.stats.inputsDropped;
   click(s.v, id, 420, 320, old); await sleep(500);
   assert.equal(await p.locator('#cb').isChecked(), false, 'stale frame seq dropped');
@@ -648,8 +611,8 @@ test('windows: tabs of a context share win, another context gets another; a popu
   assert.equal(tabMsgs(s.v, c).at(-1).tab.opener, a, 'popup opener');
   assert.ok(tabMsgs(s.v, a).every(m => m.tab.opener === undefined) && tabMsgs(s.v, b).every(m => m.tab.opener === undefined), 'no opener key without opener');
   assert.ok(!tabMsgs(s.v, c).some(m => !m.tab.win), 'win on every message of a tab, from the first');
-  const late = viewer(s.live.port); await late.open(); await until(() => late.msgs.some(m => m.type === 'snapshot'));
-  const snap = late.msgs[0].tabs.find(t => t.tabId === c); assert.equal(snap.win, win(a)); assert.equal(snap.opener, a);
+  const late = await viewer(s.env, s.live);
+  const snap = late.msgs.find(m => m.type === 'snapshot').tabs.find(t => t.tabId === c); assert.equal(snap.win, win(a)); assert.equal(snap.opener, a);
   late.ws.close();
   await p2.goto(BASE + '/login');
   await until(() => s.v.msgs.some(m => m.type === 'blocked' && m.tabId === b), 5000, 'blocked');
@@ -658,14 +621,14 @@ test('windows: tabs of a context share win, another context gets another; a popu
   await att2.detach(); await ctx2.close(); await s.done();
 });
 
-test('windows: live.open stores win and opener; the first tab message carries them', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+test('windows: live.open stores win and opener; the first tab message carries them', () => relayHub(async (hub, dir) => {
+  const live = await clientOn(dir, { interactive: false }), env = { hub, dir, views: new Set() }, v = await viewer(env, live);
   const w1 = live.newWinId(), w2 = live.newWinId(); assert.notEqual(w1, w2);
   live.open('tabX', { win: w1, opener: 'tabY' }); live.update('tabX', { url: 'https://a.test/' });
   await until(() => tabMsgs(v, 'tabX').length, 3000);
-  assert.deepEqual(tabMsgs(v, 'tabX')[0].tab, { tabId: 'tabX', url: 'https://a.test/', title: '', status: 'open', win: w1, opener: 'tabY' });
-  await live.close();
-});
+  assert.deepEqual(tabMsgs(v, 'tabX')[0].tab, { tabId: 'tabX', url: 'https://a.test/', title: '', status: 'open', ep: 0, win: w1, opener: 'tabY' });
+  await live.close(); for (const x of env.views) x.ws.terminate();
+}));
 
 test('remote input: reload by the owner only; parseInput shapes; a blocked tab is not reloaded', async () => {
   assert.deepEqual(parseInput({ type: 'reload', tabId: 't' }), { kind: 'reload', tabId: 't' });
@@ -673,9 +636,7 @@ test('remote input: reload by the owner only; parseInput shapes; a blocked tab i
   const s = await setupInteractive({ block: [BASE + '/login'] });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input'); const id = s.att.tabIdOf(p);
   await p.evaluate(() => { window.marker = 1; });
-  const other = viewer(s.live.port); await other.open();
-  await control(s, p);
-  sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  await control(s, p); const other = await joinControl(s, id);
   sendj(other, { type: 'reload', tabId: id }); await sleep(600);
   assert.equal(await p.evaluate(() => window.marker), 1, 'non-owner reload dropped');
   sendj(s.v, { type: 'reload', tabId: id });
@@ -702,17 +663,17 @@ test('remote input: take with w,h sharpens the picture of the controlled tab; vi
   const width = () => jpegSize(s.v.last.get(id))?.w;
   await until(() => s.v.last.has(id), 8000, 'frame'); await sleep(500);
   assert.ok(width() > 1000 && width() <= 1600, 'default size ' + width());
-  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
+  await takeTab(s.v, id, { w: 900, h: 600 });
   await until(() => width() <= 900, 8000, 'controlled size, width ' + width());
   sendj(s.v, { type: 'view', tabId: id, w: 700, h: 500 });
   await until(() => width() > 600 && width() <= 700, 8000, 'view size, width ' + width());
   // Input still maps on the sharper frames (the geometry is the CSS viewport, not the picture size).
   const seq0 = s.v.seq.get(id); await until(() => s.v.seq.get(id) > seq0, 5000);
   sendj(s.v, { type: 'release', tabId: id });
+  await until(() => !s.v.lease(id), 3000, 'released');
   await until(async () => { const n = s.v.frames.get(id); await sleep(400); return width() > 1000 && s.v.frames.get(id) > n; }, 8000, 'default size again, width ' + width());
   // A non-owner's view is dropped.
-  const other = viewer(s.live.port); await other.open(); sendj(other, { type: 'hello', control: lastOf(s.v, 'control', m => m.session).session }); await until(() => lastOf(other, 'control'), 3000);
+  const other = await joinControl(s, id); other.borrowed.set(id, 1);
   sendj(other, { type: 'view', tabId: id, w: 600, h: 400 }); await sleep(800); assert.ok(width() > 1000, 'non-owner view dropped');
   other.ws.close(); await s.done();
 });
@@ -721,11 +682,11 @@ test('remote input: a non-owner release is answered mine:false and leaves the ow
   const s = await setupInteractive();
   const p = await s.ctx.newPage(); await p.goto(BASE + '/input');
   const id = await control(s, p);
-  const other = await joinControl(s);
-  sendj(other, { type: 'release', tabId: id }); await until(() => lastOf(other, 'owner', m => m.tabId === id && m.mine === false), 3000, 'non-owner reply');
-  assert.equal(other.msgs.filter(m => m.type === 'owner').length, 1, 'exactly one reply');
+  const other = await joinControl(s, id), mine = s.v.lease(id);
+  sendj(other, { type: 'release', tabId: id }); await until(() => lastOf(other, 'release-reply', m => m.tabId === id && m.ok === false), 3000, 'non-owner reply');
+  assert.equal(other.msgs.filter(m => m.type === 'release-reply').length, 1, 'exactly one reply');
   await sleep(300);
-  assert.ok(!lastOf(s.v, 'owner', m => m.tabId === id && m.mine === false), 'real owner untouched');
+  assert.equal(s.v.lease(id), mine, 'real owner untouched'); assert.ok(!lastOf(s.v, 'lost'), 'and not told of a loss');
   click(s.v, id, 420, 320); await until(async () => await p.locator('#cb').isChecked(), 3000, 'owner still drives');
   other.ws.close(); await s.done();
 });
@@ -734,8 +695,7 @@ test('remote input: a slow release does not clear the view of a newer owner', as
   const s = await setupInteractive({}, { viewport: { width: 1280, height: 800 } });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
   const width = () => jpegSize(s.v.last.get(id))?.w;
-  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 }); await until(() => width() <= 900, 8000, 'controlled size');
+  await takeTab(s.v, id, { w: 900, h: 600 }); await until(() => width() <= 900, 8000, 'controlled size');
   sendj(s.v, { type: 'key', tabId: id, action: 'down', key: 'Shift' }); await sleep(300);
   const up = p.keyboard.up.bind(p.keyboard); p.keyboard.up = async k => { await sleep(3500); return up(k); }; // outlasts the 2 s dispatch timeout
   sendj(s.v, { type: 'release', tabId: id }); await sleep(100);
@@ -750,8 +710,7 @@ test('remote input: a slow release does not clear the view of a newer owner', as
 test('remote input: sharper picture ends with the control (block) and never restarts a blocked tab', async () => {
   const s = await setupInteractive({ block: [BASE + '/login'] }, { viewport: { width: 1280, height: 800 } });
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p);
-  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 });
+  await takeTab(s.v, id, { w: 900, h: 600 });
   await until(() => s.v.last.has(id) && jpegSize(s.v.last.get(id)).w <= 900, 8000, 'controlled size');
   await p.goto(BASE + '/login'); await until(() => s.live.isBlocked(id), 5000, 'blocked');
   const n = s.v.frames.get(id) || 0; await sleep(1500);
@@ -778,7 +737,7 @@ test('streams frames and events; tab ids are unique; close removes the tab', asy
 });
 
 test('fallback frames of a static page are scaled like the screencast and never change the page\'s metrics', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
   // A scaled Page.captureScreenshot emulates other device metrics while it shoots: a visible --cdp window flickered.
   await ctx.addInitScript(() => { const ev = window.__metricsEv = [], r = t => ev.push(t + ':' + devicePixelRatio);
@@ -818,8 +777,7 @@ test('remote input: a controlled tab with a size streams ~30 fps, 10 fps otherwi
   const rate = async () => { await sleep(500); const n = s.v.frames.get(id) || 0; await sleep(2000); return ((s.v.frames.get(id) || 0) - n) / 2; };
   await until(() => s.v.last.has(id), 8000, 'frame');
   const before = await rate();
-  sendj(s.v, { type: 'hello', control: claimOf(s.live) }); await until(() => lastOf(s.v, 'control'), 3000);
-  sendj(s.v, { type: 'take', tabId: id, w: 900, h: 600 }); await until(() => lastOf(s.v, 'owner', m => m.mine), 3000);
+  await takeTab(s.v, id, { w: 900, h: 600 });
   await until(() => jpegSize(s.v.last.get(id)).w <= 900, 8000, 'controlled size');
   const owned = await rate();
   sendj(s.v, { type: 'release', tabId: id });
@@ -842,7 +800,7 @@ test('page cannot break the server through the binding', async () => {
   await until(() => s.v.eventsOf(id).some(e => e.type === 'evil'), 5000, 'sanitised event');
   const ev = s.v.eventsOf(id).find(e => e.type === 'evil');
   assert.equal(ev.text.length, 300); assert.ok(!('self' in ev) && !('nested' in ev));
-  const v2 = viewer(s.live.port); await v2.open(); await until(() => v2.msgs.some(m => m.type === 'snapshot'), 3000, 'snapshot');
+  const v2 = await viewer(s.env, s.live); assert.ok(v2.msgs.some(m => m.type === 'snapshot'), 'snapshot');
   v2.ws.close(); await s.done();
 });
 
@@ -908,7 +866,7 @@ test('blocked: the header clears for a non-http URL and goes back when a blocked
 });
 
 test('blocked at attach: a blob: tab shows the origin of its creator', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/ok');
   const blob = await p.evaluate(() => URL.createObjectURL(new Blob(['<p>SECRET-BLOB</p>'], { type: 'text/html' })));
   await p.goto(blob);
@@ -920,7 +878,7 @@ test('blocked at attach: a blob: tab shows the origin of its creator', async () 
 });
 
 test('blocked at attach: a rule that stops matching while the header is computed still shows the origin', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/titled?sid=SECRET-FLAKY2');
   let n = 0; const flaky = u => u.includes('/titled') && ++n <= 2;
   const att = await attachLive(ctx, { live, block: [flaky] }); const id = att.tabIdOf(p);
@@ -940,7 +898,7 @@ test('blocked: --full-urls does not widen the header of a blocked tab', async ()
 });
 
 test('live.block: an unblock without a URL goes back to the URL from before the block', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const id = live.newTabId(); live.update(id, { url: 'https://a.test/before' });
   live.block(id, true, 'https://a.test/login'); live.block(id, true, 'https://a.test/mfa'); live.block(id, false);
   await until(() => v.msgs.some(m => m.type === 'tab' && m.tab.status === 'open' && m.tab.tabId === id && v.msgs.indexOf(m) > 1), 3000, 'unblock');
@@ -1037,7 +995,7 @@ test('blocked: superseded and 204 navigations release the hold', async () => {
 
 // Screencast only while a dashboard watches: spies on live.frame and on Page.startScreencast.
 async function spied(block) {
-  const live = createLive({ port: 0 }); await live.listen();
+  const live = await hubLive();
   const ctx = await browser.newContext(); const sent = [];
   const orig = ctx.newCDPSession.bind(ctx);
   ctx.newCDPSession = async pg => { const c = await orig(pg); const send = c.send.bind(c); c.send = (m, ...a) => { sent.push(m); return send(m, ...a); }; return c; };
@@ -1053,16 +1011,16 @@ test('no viewer: no screencast and no frames (even for the 1 s fallback); first 
   assert.equal(s.calls.n, 0, 'no frame reaches the server'); assert.equal(s.live.stats.framesSent, 0);
   assert.ok(!s.sent.includes('Page.startScreencast'), 'no screencast started');
   let seen = 0; const off = live.onViewers(on => { seen += on ? 1 : -1; });
-  const v = viewer(live.port); await v.open();
+  const v = await viewer(live.env, live);
   await until(() => v.frames.get(id) > 0, 8000, 'frames once a viewer is open');
   assert.ok(s.sent.includes('Page.startScreencast')); assert.equal(seen, 1);
-  const v2 = viewer(live.port); await v2.open(); await sleep(200); assert.equal(seen, 1, 'a second viewer is no change');
+  const v2 = await viewer(live.env, live); await sleep(200); assert.equal(seen, 1, 'a second viewer is no change');
   v.ws.close(); await until(() => live.viewers() === 1, 3000, 'one viewer left'); await sleep(300);
   const c0 = s.calls.n; await sleep(400); assert.ok(s.calls.n > c0, 'still streaming for the remaining viewer');
   v2.ws.close(); await until(() => live.viewers() === 0, 3000, 'no viewer'); await sleep(600);
   const n = s.calls.n; await sleep(2000); assert.equal(s.calls.n, n, 'no frames after the last viewer left');
   assert.equal(seen, 0); const stops = s.sent.filter(m => m === 'Page.stopScreencast').length; assert.ok(stops > 0, 'screencast stopped');
-  const v3 = viewer(live.port); await v3.open(); await until(() => v3.frames.get(id) > 0, 8000, 'frames again for a new viewer');
+  const v3 = await viewer(live.env, live); await until(() => v3.frames.get(id) > 0, 8000, 'frames again for a new viewer');
   off(); await s.done();
 });
 test('no viewer: events and metadata keep flowing; a viewer joining a blocked tab gets no frames until unblocked', async () => {
@@ -1070,7 +1028,7 @@ test('no viewer: events and metadata keep flowing; a viewer joining a blocked ta
   const p = await s.ctx.newPage(); await p.goto(BASE + '/login'); const id = s.att.tabIdOf(p); await s.att.ready(p);
   const q = await s.ctx.newPage(); await q.goto(BASE + '/ok'); const qid = s.att.tabIdOf(q); await s.att.ready(q);
   await sleep(1200);
-  const v = viewer(live.port); await v.open();
+  const v = await viewer(live.env, live);
   await until(() => v.frames.get(qid) > 0, 8000, 'frames of the open tab');
   assert.ok(v.msgs[0].tabs.some(t => t.tabId === id && t.status === 'blocked') || v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 'blocked tab announced');
   await assertBlockedOnly({ v }, id, 1500);
@@ -1082,7 +1040,7 @@ test('no viewer: events and metadata keep flowing; a viewer joining a blocked ta
 
 // Start/stop ordering: Page.startScreencast replies are held back (the command itself runs at once) to force the races.
 async function delayed(block) {
-  const live = createLive({ port: 0 }); await live.listen();
+  const live = await hubLive();
   const ctx = await browser.newContext(); const g = { hold: true, inflight: 0, waits: [], seq: [] };
   const orig = ctx.newCDPSession.bind(ctx);
   ctx.newCDPSession = async pg => { const c = await orig(pg); const send = c.send.bind(c);
@@ -1100,9 +1058,9 @@ async function delayed(block) {
 test('screencast race: last viewer leaves during a start and one rejoins before its reply: frames resume', async () => {
   const s = await delayed([]); const { live, g } = s;
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
-  const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+  const v = await viewer(live.env, live); await until(() => g.inflight > 0, 8000, 'start in flight');
   v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left');
-  const v2 = viewer(live.port); await v2.open(); await until(() => live.viewers() === 1, 3000, 'viewer back');
+  const v2 = await viewer(live.env, live); await until(() => live.viewers() === 1, 3000, 'viewer back');
   g.release();
   await until(() => v2.frames.get(id) > 0, 8000, 'frames after the rejoin');
   assert.equal(g.seq.at(-1), 'Page.startScreencast', 'the last command is a start');
@@ -1111,7 +1069,7 @@ test('screencast race: last viewer leaves during a start and one rejoins before 
 test('screencast race: last viewer leaves during a start and nobody returns: stopped, no frames', async () => {
   const s = await delayed([]); const { live, g } = s;
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); await s.att.ready(p);
-  const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+  const v = await viewer(live.env, live); await until(() => g.inflight > 0, 8000, 'start in flight');
   v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left');
   g.release(); await sleep(1500);
   const n = live.stats.framesSent; await sleep(1500);
@@ -1121,7 +1079,7 @@ test('screencast race: last viewer leaves during a start and nobody returns: sto
 test('screencast race: block and unblock while a start is pending: no frame of the blocked page, frames after unblock', async () => {
   const s = await delayed(['/login']); const { live, g } = s;
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
-  const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+  const v = await viewer(live.env, live); await until(() => g.inflight > 0, 8000, 'start in flight');
   await p.goto(BASE + '/login'); await until(() => v.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
   g.release(); await sleep(300);
   const n = v.frames.get(id) || 0; await sleep(1800);
@@ -1133,7 +1091,7 @@ test('screencast race: detach while a start is pending: no unhandled rejection, 
   const s = await delayed([]); const { live, g } = s; const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
   try {
     const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); await s.att.ready(p);
-    const v = viewer(live.port); await v.open(); await until(() => g.inflight > 0, 8000, 'start in flight');
+    await viewer(live.env, live); await until(() => g.inflight > 0, 8000, 'start in flight');
     const d = s.att.detach(); await sleep(100); g.release(); await d; await sleep(1500);
     const n = live.stats.framesSent; await sleep(1500);
     assert.equal(live.stats.framesSent, n, 'no frames after detach'); assert.equal(g.seq.at(-1), 'Page.stopScreencast');
@@ -1160,7 +1118,7 @@ test('bounded chain: a start that never resolves: detach finishes within the bou
   const s = await stuck([], { hangStarts: 'all' }); const { live, st } = s; const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
   try {
     const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); await s.att.ready(p);
-    const v = viewer(live.port); await v.open(); await until(() => st.hung > 0, 8000, 'start hung');
+    await viewer(live.env, live); await until(() => st.hung > 0, 8000, 'start hung');
     const t0 = Date.now(); await s.att.detach(); assert.ok(Date.now() - t0 < 5000, 'detach did not wait on the hung start');
     await sleep(1000); const n = live.stats.framesSent; await sleep(1500);
     assert.equal(live.stats.framesSent, n, 'no frames after detach'); assert.deepEqual(bad, []);
@@ -1169,9 +1127,9 @@ test('bounded chain: a start that never resolves: detach finishes within the bou
 test('bounded chain: block while a start is queued behind a pending stop: the start is never sent while blocked', async () => {
   const s = await stuck(['/login'], { holdStop: false }); const { live, st } = s;
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
-  const v = viewer(live.port); await v.open(); await until(() => v.frames.get(id) > 0, 8000, 'frames');
+  const v = await viewer(live.env, live); await until(() => v.frames.get(id) > 0, 8000, 'frames');
   st.holdStop = true; v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left'); await until(() => st.stopWaits.length > 0, 3000, 'stop pending');
-  const v2 = viewer(live.port); await v2.open(); await sleep(300); // its start is queued behind the stop
+  const v2 = await viewer(live.env, live); await sleep(300); // its start is queued behind the stop
   await p.goto(BASE + '/login'); await until(() => v2.msgs.some(m => m.type === 'blocked' && m.tabId === id), 3000, 'blocked');
   const starts = st.starts; s.releaseStops(); await sleep(1500);
   assert.equal(st.starts, starts, 'no start sent while blocked'); const n = v2.frames.get(id) || 0; await sleep(1000);
@@ -1182,22 +1140,22 @@ test('bounded chain: block while a start is queued behind a pending stop: the st
 test('bounded chain: a start that hangs, then a viewer leaves and rejoins: frames resume after the bound', async () => {
   const s = await stuck([], { hangStarts: 'first' }); const { live, st } = s;
   const p = await s.ctx.newPage(); await p.goto(BASE + '/ok'); const id = s.att.tabIdOf(p); await s.att.ready(p);
-  const v = viewer(live.port); await v.open(); await until(() => st.hung > 0, 8000, 'start hung');
+  const v = await viewer(live.env, live); await until(() => st.hung > 0, 8000, 'start hung');
   v.ws.close(); await until(() => live.viewers() === 0, 3000, 'viewer left');
-  const v2 = viewer(live.port); await v2.open(); await until(() => live.viewers() === 1, 3000, 'viewer back');
+  const v2 = await viewer(live.env, live); await until(() => live.viewers() === 1, 3000, 'viewer back');
   await until(() => v2.frames.get(id) > 0, 15000, 'frames after the bound');
   await s.done();
 });
 
 test('bounded setup: newCDPSession stalls for a new tab: detach within the bound, late session detached, nothing after', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  const live = await hubLive(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
   const orig = ctx.newCDPSession.bind(ctx); const g = { stall: false, release: null, late: null, detaches: 0, sent: [] };
   ctx.newCDPSession = async pg => { if (!g.stall) return orig(pg); await new Promise(r => { g.release = r; }); const c = await orig(pg); g.late = c;
     const d = c.detach.bind(c); c.detach = (...a) => { g.detaches++; return d(...a); }; const send = c.send.bind(c); c.send = (m, ...a) => { g.sent.push(m); return send(m, ...a); }; return c; };
   const att = await attachLive(ctx, { live, fallbackShots: false });
   try {
     g.stall = true; const p = await ctx.newPage(); await until(() => g.release, 8000, 'setup stalled in newCDPSession');
-    const v = viewer(live.port); await v.open();
+    await viewer(live.env, live);
     const t0 = Date.now(); await att.detach(); assert.ok(Date.now() - t0 < 5000, 'detach did not wait on the stalled setup');
     g.release(); await until(() => g.detaches > 0, 5000, 'late session detached');
     await p.goto(BASE + '/ok'); await sleep(1000); const n = live.stats.framesSent; await sleep(1500);
@@ -1207,7 +1165,7 @@ test('bounded setup: newCDPSession stalls for a new tab: detach within the bound
 });
 
 test('bounded setup: a focus command stalls for a new tab: detach within the bound, setup session detached, nothing sent after', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  const live = await hubLive(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
   const orig = ctx.newCDPSession.bind(ctx); const g = { stall: false, release: null, detaches: 0, sent: [], after: [] };
   ctx.newCDPSession = async pg => { const c = await orig(pg); if (!g.stall) return c; const d = c.detach.bind(c); c.detach = (...a) => { g.detaches++; return d(...a); };
     const send = c.send.bind(c); c.send = async (m, ...a) => { g.sent.push(m); if (g.after.length || g.released) g.after.push(m);
@@ -1215,7 +1173,7 @@ test('bounded setup: a focus command stalls for a new tab: detach within the bou
   const att = await attachLive(ctx, { live, fallbackShots: false });
   try {
     g.stall = true; const p = await ctx.newPage(); await until(() => g.release, 8000, 'setup stalled in the focus command');
-    const v = viewer(live.port); await v.open();
+    await viewer(live.env, live);
     const t0 = Date.now(); await att.detach(); assert.ok(Date.now() - t0 < 5000, 'detach did not wait on the stalled setup');
     assert.ok(g.detaches > 0, 'dispose detached the setup session');
     g.release(); await sleep(1000);
@@ -1227,7 +1185,7 @@ test('bounded setup: a focus command stalls for a new tab: detach within the bou
 });
 
 test('bounded setup: delayed CDP detach: att.detach() waits for it; focus command settling during it detaches once', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
+  const live = await hubLive(); const ctx = await browser.newContext(); const bad = []; const h = e => bad.push(e); process.on('unhandledRejection', h);
   const orig = ctx.newCDPSession.bind(ctx); const g = { stall: false, release: null, detaches: 0, settled: false };
   ctx.newCDPSession = async pg => { const c = await orig(pg); if (!g.stall) return c; const d = c.detach.bind(c);
     c.detach = async (...a) => { g.detaches++; await sleep(300); const r = await d(...a).catch(() => {}); g.settled = true; return r; };
@@ -1242,21 +1200,21 @@ test('bounded setup: delayed CDP detach: att.detach() waits for it; focus comman
 });
 
 test('blocked: page already on a blocked URL before attach', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
   const att = await attachLive(ctx, { live, block: ['/login'] }); const id = att.tabIdOf(p);
   await sleep(1500);
   assert.equal(v.frames.get(id) || 0, 0); assert.ok(!v.textBut('blocked').includes('/login'));
   assert.ok(v.msgs.some(m => m.type === 'blocked' && m.tabId === id && m.url === BASE + '/login'));
-  const late = viewer(live.port); await late.open(); await until(() => late.msgs.length, 3000, 'snapshot');
-  const t = late.msgs[0].tabs.find(x => x.tabId === id);
-  assert.equal(t.status, 'blocked'); assert.equal(t.url, BASE + '/login', 'a viewer joining later sees the blocked URL too');
+  const late = await viewer(live.env, live); await until(() => late.msgs.length, 3000, 'snapshot');
+  const t = late.msgs.find(x => x.type === 'blocked' && x.tabId === id); // the snapshot's tab with status 'blocked' (see viewer)
+  assert.ok(t, 'the snapshot lists the tab as blocked'); assert.equal(t.url, BASE + '/login', 'a viewer joining later sees the blocked URL too');
   late.ws.close();
   await att.detach(); await ctx.close(); await live.close();
 });
 
 test('blocked at attach: the header shows the origin only when only an iframe is blocked or a rule stops matching', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext();
   const p1 = await ctx.newPage(); await p1.goto(BASE + '/host?sid=SECRET-HOST');
   await p1.evaluate(() => new Promise(res => { const f = document.getElementById('f'); f.onload = res; f.src = '/login'; }));
@@ -1274,7 +1232,7 @@ test('blocked at attach: the header shows the origin only when only an iframe is
 });
 
 test('blocked at attach: the origin fallback follows the tab to another origin', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/login');
   const att = await attachLive(ctx, { live, block: ['/login'] }); const id = att.tabIdOf(p);
   const last = () => v.msgs.filter(m => m.type === 'blocked' && m.tabId === id).at(-1)?.url;
@@ -1289,7 +1247,7 @@ test('blocked at attach: the origin fallback follows the tab to another origin',
 });
 
 test('events: a frame whose URL cannot be read is dropped (fail closed)', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext(); let tap, att;
   try {
     const expose = ctx.exposeBinding.bind(ctx); ctx.exposeBinding = (n, fn) => { tap = fn; return expose(n, fn); };
@@ -1334,7 +1292,7 @@ test('events: a fetch whose URL cannot be read is not streamed (fail closed)', a
 });
 
 test('blocked: attaching to a tab whose frame URL cannot be read holds it back (fail closed)', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext(); const p = await ctx.newPage(); await p.goto(BASE + '/host');
   const F = Object.getPrototypeOf(p.mainFrame()); const o = F.url; let att;
   try {
@@ -1449,7 +1407,7 @@ test('fullUrls keeps query strings', async () => {
 
 // ---- attach lifecycle --------------------------------------------------------------------------------------------
 test('detach stops streaming and closes tabs; re-attach works; double attach throws', async () => {
-  const live = createLive({ port: 0 }); await live.listen(); const v = viewer(live.port); await v.open();
+  const live = await hubLive(); const v = await viewer(live.env, live);
   const ctx = await browser.newContext();
   const att = await attachLive(ctx, { live });
   await assert.rejects(attachLive(ctx, { live }), /already attached/);
@@ -1470,17 +1428,21 @@ test('detach stops streaming and closes tabs; re-attach works; double attach thr
   await att2.detach(); await ctx.close(); await live.close();
 });
 
-test('liveView: attach, second context, close', async () => {
-  const view = await liveView(null, { port: 0, open: false, log: () => {} });
-  const v = viewer(view.live.port); await v.open();
-  const c1 = await browser.newContext(); const c2 = await browser.newContext();
-  await view.attach(c1); await view.attach(c2);
-  await (await c1.newPage()).goto(BASE + '/ok'); await (await c2.newPage()).goto(BASE + '/other');
-  await until(() => v.frames.size >= 2, 8000, 'two tabs');
-  await view.close(); await until(() => v.closeCode === 1001);
-  await assert.rejects(view.attach(c1), /closed/);
-  await c1.close(); await c2.close();
-});
+test('liveView: attach, second context, close', () => relayHub(async (hub, dir) => {
+  const prev = process.env.E2EBOT_STATE_DIR; process.env.E2EBOT_STATE_DIR = dir;
+  const env = { hub, dir, views: new Set() };
+  try {
+    const view = await liveView(null, { open: false, log: () => {} });
+    const v = await viewer(env, view.live);
+    const c1 = await browser.newContext(); const c2 = await browser.newContext();
+    await view.attach(c1); await view.attach(c2);
+    await (await c1.newPage()).goto(BASE + '/ok'); await (await c2.newPage()).goto(BASE + '/other');
+    await until(() => v.frames.size >= 2, 8000, 'two tabs');
+    await view.close(); await until(() => v.u.msgs.some(m => m.t === 'run-removed'), 5000, 'run-removed');
+    await assert.rejects(view.attach(c1), /closed/);
+    await c1.close(); await c2.close();
+  } finally { if (prev === undefined) delete process.env.E2EBOT_STATE_DIR; else process.env.E2EBOT_STATE_DIR = prev; for (const x of env.views) x.ws.terminate(); }
+}));
 
 // ---- CLI ---------------------------------------------------------------------------------------------------------
 // Async: the test process serves BASE, so a blocking spawnSync would hang the child's page loads.
@@ -1501,15 +1463,15 @@ test('CLI: help, version, errors', async () => {
   r = await cli(['--values']); assert.equal(r.status, 2); assert.match(r.stderr, /only --no-open and --port/); // bare command: any other option
   for (const [args, re] of [[['nope'], /unknown command/], [['demo', '--bogus'], /unknown option/], [['demo', 'x'], /no arguments/],
     [['open'], /at least one URL/], [['open', 'not a url'], /not a URL/], [['run'], /needs a script/], [['run', 'missing.mjs'], /not readable/],
-    [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /invalid port/], [['demo', '--port'], /needs a value/], [['demo', '--port='], /needs a value/],
+    [['run', ROOT], /not a file/], [['demo', '--port', '70000'], /--port was removed/], [['demo', '--port'], /--port was removed/], [['demo', '--port='], /--port was removed/],
     [['demo', '--block', '--no-open'], /needs a value/], [['demo', '--block', ' , '], /at least one rule/], [['demo', '--no-open=1'], /unknown option/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
   }
-  r = await cli(['demo'], { E2EBOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /invalid port/);
+  r = await cli(['demo'], { E2EBOT_PORT: 'abc' }); assert.equal(r.status, 2); assert.match(r.stderr, /--port was removed/);
 });
 
 test('CLI (hub mode): --port, E2EBOT_PORT and E2E_BOT_PORT exit 2 before any browser starts; a script arg named --port is still the script\'s', async () => {
-  const hub = { E2EBOT_LEGACY_LIVE: '', E2EBOT_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-cliport-')) };
+  const hub = { E2EBOT_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-cliport-')) };
   const script = path.join(hub.E2EBOT_STATE_DIR, 's.mjs'); fs.writeFileSync(script, 'export default async ({ args }) => { console.log("ARGS " + JSON.stringify(args)); };\n');
   for (const [args, env] of [[['run', '--port', '1', script], {}], [['open', '--port=0', 'http://127.0.0.1:1/'], {}], [['demo', '--port', '3000'], {}], [['demo', '--port', '70000'], {}], [['demo', '--port'], {}], [['run', '--port=', script], {}], [['run', script], { E2EBOT_PORT: '1' }], [['run', script], { E2E_BOT_PORT: '1' }]]) {
     const r = await cli(args, { ...hub, ...env }); assert.equal(r.status, 2, args.join(' ') + JSON.stringify(env)); assert.match(r.stderr, /--port was removed in 0\.8/);
@@ -1523,20 +1485,24 @@ test('CLI run: script gets args (including option-like ones) and exits 0', async
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-run-'));
   const script = path.join(dir, 's.mjs');
   fs.writeFileSync(script, `export default async ({ page, args, live }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('ARGS=' + JSON.stringify(args) + ' PORT=' + live.port); };`);
-  const r = await cli(['run', '--port', '0', script, '--block', 'x', '--', 'y'], { E2EBOT_PORT: 'not-a-port' }); // --port wins
+  const hd = hubDir(), he = cliHub(hd); // its own hub, stopped below
+  const r = await cli(['run', script, '--block', 'x', '--', 'y'], he); await cliOut(['stop'], { ...process.env, ...he }).catch(() => {});
   const noDefault = path.join(dir, 'n.mjs'); fs.writeFileSync(noDefault, 'export const x = 1;');
-  const bad = await cli(['run', '--port', '0', noDefault]);
+  const bad = await cli(['run', noDefault], he); await cliOut(['stop'], he).catch(() => {});
   fs.rmSync(dir, { recursive: true });
   assert.equal(bad.status, 1); assert.match(bad.stderr, /default/);
-  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /ARGS=\["--block","x","--","y"\]/); assert.match(r.stdout, /PORT=[1-9]\d*/, 'E2EBOT_PORT ignored: a free port');
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /ARGS=\["--block","x","--","y"\]/); assert.match(r.stdout, /PORT=null/, 'a run has no port of its own');
 });
 
-test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 1001 and exits 130', async () => {
-  const ch = spawn(process.execPath, [BIN, 'demo', '--port', '0', '--no-open'], { env: { ...process.env } });
+test('CLI demo: streams, keeps the login tab dark, SIGINT ends the run (run-removed) and exits 130', async () => {
+  const dir = hubDir(), env = cliHub(dir);
+  const ch = spawn(process.execPath, [BIN, 'demo', '--no-open'], { env });
   let out = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { out += d; });
-  await until(() => /ws:\/\/127\.0\.0\.1:(\d+)\/live/.test(out), 30000, 'live server');
-  const port = +out.match(/ws:\/\/127\.0\.0\.1:(\d+)\/live/)[1];
-  const v = viewer(port); await v.open();
+  const views = new Set();
+  try {
+  await until(() => /streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/.test(out), 30000, 'hub line');
+  const port = +out.match(/streaming to the e2ebot UI on 127\.0\.0\.1:(\d+)/)[1];
+  const v = await viewer({ hub: { port }, dir, views }, null);
   await until(() => v.msgs.some(m => m.type === 'blocked'), 20000, 'login tab blocked');
   await sleep(3000);
   const loginId = v.msgs.find(m => m.type === 'blocked').tabId;
@@ -1549,7 +1515,8 @@ test('CLI demo: streams, keeps the login tab dark, SIGINT closes sockets with 10
   const code = new Promise(r => ch.on('exit', c => r(c)));
   ch.kill('SIGINT');
   assert.equal(await code, 130, out.slice(-500));
-  await until(() => v.closeCode !== null, 3000); assert.equal(v.closeCode, 1001);
+  await until(() => v.u.msgs.some(m => m.t === 'run-removed'), 3000, 'run-removed');
+  } finally { for (const x of views) x.ws.terminate(); ch.kill('SIGKILL'); await cliOut(['stop'], env).catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('launchPersistentChromium: a profile keeps its storage between launches; a profile in use is refused; CLI --profile', async () => {
@@ -1567,11 +1534,12 @@ test('launchPersistentChromium: a profile keeps its storage between launches; a 
     let r = await cli(['open', '--profile']); assert.equal(r.status, 2); assert.match(r.stderr, /--profile needs a value/);
     const script = path.join(dir, 's.mjs');
     fs.writeFileSync(script, `export default async ({ context, page }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('PAGES=' + context.pages().length + ' KEPT=' + await page.evaluate(() => localStorage.getItem('k'))); };`);
-    r = await cli(['run', '--port', '0', '--profile', profile, script]);
+    const hd = hubDir(), he = cliHub(hd); // its own hub, stopped in the finally
+    r = await cli(['run', '--profile', profile, script], he);
     assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /PAGES=1 KEPT=kept/, 'the blank first page is reused, the profile is the one given');
-    r = await cli(['run', '--port', '0', script], { E2EBOT_PROFILE: profile }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /KEPT=kept/, 'E2EBOT_PROFILE');
+    r = await cli(['run', script], { ...he, E2EBOT_PROFILE: profile }); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /KEPT=kept/, 'E2EBOT_PROFILE');
     const busy = await launchPersistentChromium(profile);
-    try { r = await cli(['run', '--port', '0', '--profile', profile, script]); assert.equal(r.status, 1); assert.match(r.stderr, /is in use by another browser/); } finally { await busy.close(); }
+    try { r = await cli(['run', '--profile', profile, script], he); assert.equal(r.status, 1); assert.match(r.stderr, /is in use by another browser/); } finally { await busy.close(); await cliOut(['stop'], { ...process.env, ...he }).catch(() => {}); }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1622,28 +1590,8 @@ test('launchPersistentChromium: two processes racing for one new profile: exactl
 });
 
 // ---- Playwright Test fixture -------------------------------------------------------------------------------------
-test('fixture: every worker streams on its own port; disabled with E2EBOT=0', async () => {
-  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
-  try {
-    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { port: 0, open: false } } };`);
-    const spec = i => `import { test, expect } from 'e2ebot/test';
-test('t${i}', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); await page.waitForTimeout(300);
-  console.log('W' + test.info().parallelIndex + '=' + (e2ebotLive ? 'live:' + e2ebotLive.live.port : 'off')); expect(1).toBe(1); });`;
-    for (const i of [1, 2]) fs.writeFileSync(path.join(dir, `t${i}.spec.mjs`), spec(i));
-    const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
-    const run = (workers, env = {}) => exec([pw, 'test', '-c', dir, `--workers=${workers}`, '--fully-parallel'], { cwd: dir, env: { CI: '', ...env } });
-    let r = await run(1); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal((r.stdout.match(/W0=live:\d+/g) || []).length, 2, r.stdout);
-    r = await run(2); assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /W0=live:\d+/); assert.match(r.stdout, /W1=live:\d+/); assert.doesNotMatch(r.stdout, /not streamed/);
-    assert.notEqual(/W0=live:(\d+)/.exec(r.stdout)[1], /W1=live:(\d+)/.exec(r.stdout)[1]);
-    r = await run(1, { E2EBOT: '0' }); assert.equal(r.status, 0); assert.match(r.stdout, /W0=off/);
-    r = await run(1, { CI: '1' }); assert.match(r.stdout, /W0=off/);
-    r = await run(1, { CI: '1', E2EBOT: '1' }); assert.match(r.stdout, /W0=live/);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
 test('fixture: legacy e2eBot option still honored (block rules kept, warning once); both set combine rules', async () => {
-  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-'));
+  const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-')), he = cliHub(hubDir()); // the workers start a hub: its own dir, stopped in the finally
   try {
     const spec = `import { test, expect } from 'e2ebot/test';
 test('t', async ({ page, e2ebotLive }) => { await page.goto(${JSON.stringify(BASE + '/ok')});
@@ -1655,27 +1603,27 @@ test('t3', async () => { console.log('BEFOREALL=' + seen); });`;
     fs.writeFileSync(path.join(dir, 't.spec.mjs'), spec);
     const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
     const run = use => { fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: ${use} };`);
-      return exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '' } }); };
-    let r = await run(`{ e2eBot: { port: 0, open: false, block: ['/legacy'] } }`);
+      return exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '', E2EBOT_STATE_DIR: he.E2EBOT_STATE_DIR, E2EBOT_HUB_PORT: '0' } }); };
+    let r = await run(`{ e2eBot: { open: false, block: ['/legacy'] } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/legacy"\]/);
     assert.equal((r.stderr.match(/e2eBot option is deprecated; use e2ebot/g) || []).length, 1, r.stderr);
     assert.match(r.stdout, /ALIAS=live/);
     assert.match(r.stdout, /BEFOREALL=live/, 'the deprecated e2eBotLive alias is worker-scoped');
-    r = await run(`{ e2eBot: { port: 0, open: false, block: ['/legacy'] }, e2ebot: { block: ['/new'], open: false } }`);
+    r = await run(`{ e2eBot: { open: false, block: ['/legacy'] }, e2ebot: { block: ['/new'], open: false } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /BLOCK=\["\/legacy","\/new"\]/, r.stdout + r.stderr);
-    r = await run(`{ e2eBot: { enabled: false }, e2ebot: { port: 0, open: false } }`);
+    r = await run(`{ e2eBot: { enabled: false }, e2ebot: { open: false } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=null/, r.stdout);
-    r = await run(`{ e2eBot: { port: 0, open: false }, e2ebot: { enabled: false } }`);
+    r = await run(`{ e2eBot: { open: false }, e2ebot: { enabled: false } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=null/, r.stdout);
-    r = await run(`{ e2ebot: { port: 0, open: false, block: ['/new'] } }`);
+    r = await run(`{ e2ebot: { open: false, block: ['/new'] } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /BLOCK=\["\/new"\]/, r.stdout);
     assert.doesNotMatch(r.stderr, /deprecated/);
-    r = await run(`{ e2eBot: { port: 0, open: false, values: false }, e2ebot: { values: true } }`);
+    r = await run(`{ e2eBot: { open: false, values: false }, e2ebot: { values: true } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /VALUES=true/, 'e2ebot overrides a scalar of e2eBot');
-    r = await run(`{ e2eBot: { port: 0, open: false, values: true }, e2ebot: { values: undefined } }`);
+    r = await run(`{ e2eBot: { open: false, values: true }, e2ebot: { values: undefined } }`);
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /VALUES=true/, 'an undefined e2ebot value does not clobber e2eBot');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); await cliOut(['stop'], he).catch(() => {}); }
 });
 
 test('mergeFixtureOptions: undefined entries do not clobber; e2ebot wins; enabled:false sticks', async () => {
@@ -1693,7 +1641,7 @@ test('mergeFixtureOptions: undefined entries do not clobber; e2ebot wins; enable
 });
 
 // ---- dashboard ---------------------------------------------------------------------------------------------------
-test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards removed, no console errors', async () => {
+test('dashboard: English default, Portuguese locale, invalid ?port= (no socket), no console errors', async () => {
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
   const dash = http.createServer((q, r) => {
     const p = q.url.split('?')[0]; const f = path.join(ROOT, 'src/ui', p === '/' ? 'index.html' : path.basename(p));
@@ -1732,36 +1680,7 @@ test('dashboard: English default, Portuguese locale, ?port=, cards, closed cards
       await sleep(300); assert.equal(sockets, 0, 'no socket for ?port=' + bad);
       await bctx.close();
     }
-    // Live: cards and frames, blocked, closed card goes away, socket close -> empty state.
-    const live = createLive({ port: 0, origins: DASH }); await live.listen();
-    const ctx = await browser.newContext({ locale: 'en-US' }); const pg = await ctx.newPage(); const errs = [];
-    pg.on('console', m => { if (m.type() === 'error') errs.push(m.text()); }); pg.on('pageerror', e => errs.push(e.message));
-    await pg.goto(`${DASH}/?port=${live.port}`);
-    await pg.waitForFunction(() => document.body.dataset.state === 'live');
-    const bctx = await browser.newContext(); const att = await attachLive(bctx, { live, block: ['/login'] });
-    const a = await bctx.newPage(); await a.goto(BASE + '/ok'); const b = await bctx.newPage(); await b.goto(BASE + '/login');
-    live.event(att.tabIdOf(a), { type: 'weird', ts: 'not-a-date' });
-    live.event(att.tabIdOf(a), { type: 'progress', ts: null }); live.event(att.tabIdOf(a), { type: { toString: 1 }, ts: { valueOf: 1 } }); // odd rows render, never fail the snapshot
-    await pg.waitForFunction(() => document.querySelectorAll('.row').length === 1 && document.querySelectorAll('.row .tile').length === 2 && document.querySelector('.row .tile.blocked'), null, { timeout: 10000 });
-    await pg.click('.tile:not(.blocked)'); // a new tab takes focus: the blocked one is active until then
-    await pg.waitForFunction(() => document.querySelector('canvas.active:not(.noframe)'), null, { timeout: 10000 });
-    assert.ok((await pg.evaluate(() => document.body.innerText)).includes('--:--:--.--- weird'), 'bad ts guarded');
-    assert.ok((await pg.evaluate(() => document.body.innerText)).includes(' progress'), 'ts:null row rendered');
-    { // a new viewer still gets the run, odd events included
-      const p2 = await ctx.newPage(); await p2.goto(`${DASH}/?port=${live.port}`);
-      await p2.waitForFunction(() => document.querySelectorAll('.row .tile').length === 2, null, { timeout: 10000 }); await p2.close();
-    }
-    assert.equal(await pg.evaluate(() => document.querySelectorAll('.tile.blocked').length), 1);
-    await pg.click('.tile.blocked'); // the blocked tab is the active one: the card header shows it
-    await pg.waitForFunction(() => document.querySelector('.row.blocked h2'), null, { timeout: 5000 });
-    assert.match(await pg.evaluate(() => document.querySelector('.row.blocked h2').textContent), /blocked/);
-    await a.close();
-    await pg.waitForFunction(() => document.querySelectorAll('.tile.closed').length === 1);
-    await pg.waitForFunction(() => document.querySelectorAll('.tile').length === 1, null, { timeout: 6000 });
-    await att.detach(); await bctx.close(); await live.close();
-    await pg.waitForFunction(() => document.querySelectorAll('.row').length === 0 && document.body.dataset.state !== 'live');
-    assert.deepEqual(errs.filter(e => !/ERR_CONNECTION_REFUSED|WebSocket connection/.test(e)), []);
-    await ctx.close();
+    // The live part (cards, blocked tiles, closed cards, socket close) of the per-run ?port= page needed the per-run server (deleted in C2); the hub page is covered by the e2e sections a-h.
   } finally { dash.close(); }
 });
 
@@ -1800,17 +1719,6 @@ const withState = async fn => {
 const rec = (over = {}) => ({ runId: 'run-abc-123456', port: 9001, label: 'l', origins: [ORIGIN], ...over });
 const mode = f => fs.statSync(f).mode & 0o777;
 const quiet = async fn => { const errs = []; const orig = console.error; console.error = m => errs.push(String(m)); try { await fn(); } finally { console.error = orig; } return errs; };
-
-// Stops the detached indexes this test started. The pids come only from `[e2ebot] runs index started (pid N)` lines
-// that our own `runs` runs printed; a pid is signaled only when it is alive and its command is a `__runs-serve`.
-const startedIdx = new Set();
-const noteIdx = out => { for (const m of out.matchAll(/runs index started on port \d+ \(pid (\d+)\)/g)) startedIdx.add(+m[1]); };
-const killIndex = () => {
-  for (const pid of startedIdx) {
-    try { process.kill(pid, 0); if (execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).includes('__runs-serve')) process.kill(pid); } catch {}
-  }
-  startedIdx.clear();
-};
 
 test('registry: write, read, remove; modes 0600 and 0700; remove is idempotent', () => withState(dir => {
   assert.equal(stateDir(), dir);
@@ -1885,24 +1793,6 @@ test('defaultLabel: repo branch, worktree, detached HEAD, no repo, never throws'
     assert.equal(defaultLabel(repo), 'shop');
     assert.equal(defaultLabel(path.join(root, 'missing')), 'missing');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('createLive: no port takes a free one; a port in use is an error; runId unique; label; registered', async () => {
-  const hold = http.createServer(); await new Promise(r => hold.listen(0, '127.0.0.1', r)); const held = hold.address().port;
-  try {
-    const a = createLive({ label: 'my\u0001 label' }); const b = createLive({});
-    assert.notEqual(a.runId, b.runId); assert.match(a.runId, /^run-[a-z0-9]+-[0-9a-f]{6}$/);
-    assert.equal(a.label, 'my label');
-    const port = await a.listen();
-    assert.ok(port > 0 && port !== held); await assert.rejects(createLive({ port: held }).listen(), { code: 'EADDRINUSE' });
-    const m = await new Promise(res => { const ws = new WebSocket(`ws://127.0.0.1:${port}/live`, { origin: ORIGIN }); ws.on('message', d => { res(JSON.parse(d.toString())); ws.close(); }); });
-    assert.equal(m.label, 'my label'); assert.equal(m.runId, a.runId);
-    assert.equal(a.dashboardUrl, `${ORIGIN}/?port=${port}`);
-    const file = path.join(STATE, 'runs', a.runId + '.json');
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).port, port, 'registered');
-    await a.close(); assert.ok(!fs.existsSync(file), 'unregistered on close');
-    const c = createLive({ port: 0, register: false }); await c.listen(); assert.ok(!fs.existsSync(path.join(STATE, 'runs', c.runId + '.json'))); await c.close();
-  } finally { await new Promise(r => hold.close(r)); }
 });
 
 const connect = (port, { origin = ORIGIN, host, peek = false } = {}) => new Promise(res => {
@@ -2047,45 +1937,16 @@ test('runs index: a viewer that misses a pong is terminated; /status has stateHa
   } finally { await idx.close(); }
 }));
 
-test('liveView: starts the runs index when none listens, reuses it, warns on a foreign port; not with register:false or indexPort 0', () => withState(async () => {
-  const freePort = () => new Promise(r => { const x = http.createServer().listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => r(p)); }); });
-  const status = async port => { try { return await (await fetch(`http://127.0.0.1:${port}/status`)).json(); } catch { return null; } };
-  const start = async opts => { const logs = []; let v; const errs = await quiet(async () => { v = await liveView(null, { port: 0, open: false, log: m => logs.push(m), ...opts }); }); return { v, out: logs.join('\n'), errs: errs.join('\n') }; };
-  const port = await freePort(); const hold = http.createServer((q, r) => r.end('hi')); await new Promise(r => hold.listen(0, '127.0.0.1', r));
-  const prev = process.env.E2EBOT_RUNS_IDLE_MS; process.env.E2EBOT_RUNS_IDLE_MS = '600000';
-  const views = [];
-  try {
-    let r = await start({ indexPort: port }); views.push(r.v); noteIdx(r.out);
-    assert.match(r.out, new RegExp(`runs index started on port ${port} \\(pid \\d+\\)`)); assert.equal(r.errs, '');
-    let st; await until(async () => { st = await status(port); return st?.runs === 1; }, 8000, 'index lists the run');
-    assert.equal(st.app, 'e2ebot-runs'); assert.equal(st.stateHash, stateHash()); assert.deepEqual(st.origins, [ORIGIN]);
-    r = await start({ indexPort: port }); views.push(r.v); noteIdx(r.out);
-    assert.doesNotMatch(r.out, /runs index started/, 'reused'); assert.equal(r.errs, '');
-    r = await start({ indexPort: port, origins: 'https://other.test' }); views.push(r.v);
-    assert.match(r.errs, /does not allow https:\/\/other\.test.*not listed on https:\/\/other\.test\/local/, 'an index that cannot list it: warned');
-    r = await start({ indexPort: hold.address().port }); views.push(r.v);
-    assert.ok(r.v.live.port > 0, 'the run goes on'); assert.match(r.errs, /runs index: port \d+ is in use by another program/);
-    const p2 = await freePort();
-    r = await start({ indexPort: p2, register: false }); views.push(r.v); assert.doesNotMatch(r.out, /runs index/); assert.equal(await status(p2), null, 'register:false: no index');
-    r = await start({}); views.push(r.v); assert.doesNotMatch(r.out, /runs index/, 'E2EBOT_INDEX_PORT=0 (set for these tests): no index');
-  } finally {
-    for (const v of views) await v?.close();
-    if (prev === undefined) delete process.env.E2EBOT_RUNS_IDLE_MS; else process.env.E2EBOT_RUNS_IDLE_MS = prev;
-    await new Promise(r => hold.close(r)); killIndex();
-    await until(async () => !(await status(port)), 5000, 'index stopped');
-  }
-}));
-
 test('fixture: register:false streams but writes no record', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'test/.tmp-')), st = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-fx-'));
   try {
-    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { port: 0, open: false, register: false } } };`);
+    fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', reporter: 'line', use: { e2ebot: { open: false, register: false } } };`);
     fs.writeFileSync(path.join(dir, 't.spec.mjs'), `import fs from 'node:fs'; import { test, expect } from 'e2ebot/test';
 test('t', async ({ e2ebotLive }) => { const d = process.env.E2EBOT_STATE_DIR + '/runs'; console.log('LIVE=' + !!e2ebotLive + ' RECORDS=' + (fs.existsSync(d) ? fs.readdirSync(d).length : 0)); expect(1).toBe(1); });`);
     const pw = path.join(ROOT, 'node_modules/@playwright/test/cli.js');
-    const r = await exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '', E2EBOT_STATE_DIR: st } });
+    const r = await exec([pw, 'test', '-c', dir, '--workers=1'], { cwd: dir, env: { CI: '', E2EBOT_STATE_DIR: st, E2EBOT_HUB_PORT: '0' } });
     assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /LIVE=true RECORDS=0/);
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(st, { recursive: true, force: true }); }
+  } finally { await cliOut(['stop'], cliHub(st)).catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(st, { recursive: true, force: true }); }
 });
 
 // ---- hub ---------------------------------------------------------------------------------------------------------
@@ -3109,7 +2970,7 @@ const fakeRun = async (hub, dir, { interactive = true, tabs = [], events = [], l
   return r;
 };
 // A dashboard: ticket, /ui socket, every text message and every decoded frame (kind 3).
-const fakeUi = async (hub, dir, { autoPong = true, session } = {}) => {
+const fakeUi = async (hub, dir, { autoPong = true, session, onFrame } = {}) => {
   const u = { msgs: [], frames: [], rq: 0 };
   const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ui`, { perMessageDeflate: false, autoPong, headers: { Origin: `http://127.0.0.1:${hub.port}` } });
   u.ws = ws; u.opened = new Promise(r => ws.on('open', r)); ws.on('error', () => {});
@@ -3117,6 +2978,7 @@ const fakeUi = async (hub, dir, { autoPong = true, session } = {}) => {
   ws.on('message', (d, bin) => {
     if (!bin) return u.msgs.push(JSON.parse(d.toString()));
     const R = d[1]; assert.equal(d[0], 3); const L = d[10 + R];
+    onFrame?.(d.toString('latin1', 2, 2 + R), d.toString('latin1', 11 + R, 11 + R + L), d.readUInt32BE(2 + R), d.readUInt32BE(6 + R), d.subarray(11 + R + L));
     u.frames.push({ at: performance.now(), run: d.toString('latin1', 2, 2 + R), ep: d.readUInt32BE(2 + R), seq: d.readUInt32BE(6 + R), tab: d.toString('latin1', 11 + R, 11 + R + L), n: d.length - 11 - R - L });
   });
   u.send = m => ws.send(JSON.stringify(m));
@@ -4320,10 +4182,9 @@ test('b3 #16 retry: abort listeners do not pile up over many reconnects', async 
   finally { await live.close(); await fh.stop(); }
 });
 
-test('b3 #17 frame() works without a token for a synchronous producer; showDashboard is a no-op in hub mode', () => clientWith(async (live, hub, dir) => {
+test('b3 #17 frame() works without a token for a synchronous producer', () => clientWith(async (live, hub, dir) => {
   live.open('tab1'); live.update('tab1', { url: 'https://a.test/', title: 'A' }); const u = await fakeUi(hub, dir); await u.wait(m => m.t === 'snapshot');
   live.frame('tab1', Buffer.alloc(10, 1), null); await until(() => u.frames.length === 1, 3000, 'a frame without a token'); stop(u);
-  let called = 0; const l2 = { transport: 'hub', closed: false, waitViewer: () => { called++; return Promise.resolve(false); }, dashboardUrl: 'http://x' }; await showDashboard(l2, { log: () => { called++; } }); assert.equal(called, 0);
 }, { idleMs: 60000 }));
 
 
@@ -4332,11 +4193,11 @@ const withEnv = async (env, fn) => { const keys = ['E2EBOT', 'CI', 'E2EBOT_UI', 
   for (const k of keys) delete process.env[k]; Object.assign(process.env, env); try { return await fn(); } finally { for (const k of keys) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } } };
 const fixtureOn = (opt, env) => withEnv(env, async () => { let on = null; await e2eFixtures.e2ebotLive[0]({ e2ebot: { ui: false, open: false, ...opt }, e2eBot: undefined }, async v => { on = v !== null; return undefined; }, { parallelIndex: 0 }); return on; });
 // The fixture outcome without forcing `ui: false`: 'off' (no fixture), 'log-only' (JSONL only) or 'stream' (connected to the hub).
-const fixtureOutcome = async (opt, env) => { const fh = await fhRun(() => {}); const keep = { L: process.env.E2EBOT_LEGACY_LIVE, S: process.env.E2EBOT_STATE_DIR }; let out = null;
-  process.env.E2EBOT_LEGACY_LIVE = ''; process.env.E2EBOT_STATE_DIR = fh.dir;
+const fixtureOutcome = async (opt, env) => { const fh = await fhRun(() => {}); const keep = { S: process.env.E2EBOT_STATE_DIR }; let out = null;
+  process.env.E2EBOT_STATE_DIR = fh.dir;
   try {
     await withEnv(env, () => e2eFixtures.e2ebotLive[0]({ e2ebot: { open: false, ...opt }, e2eBot: undefined }, async v => { if (v === null) { out = 'off'; return undefined; } await sleep(300); out = v.live.hub.state === 'connected' ? 'stream' : v.live.hub.state; return undefined; }, { parallelIndex: 0 }));
-  } finally { for (const [k, v] of [['E2EBOT_LEGACY_LIVE', keep.L], ['E2EBOT_STATE_DIR', keep.S]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } await fh.stop(); }
+  } finally { for (const [k, v] of [['E2EBOT_STATE_DIR', keep.S]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } await fh.stop(); }
   return out; };
 test('b3 #18 fixture rules: enabled:false wins over E2EBOT=1; E2EBOT=0 off; under CI only E2EBOT=1 or E2EBOT_UI=1 enable it (E2EBOT_OPEN only picks the UI of an enabled run)', async () => {
   assert.equal(await fixtureOn({ enabled: false }, { E2EBOT: '1' }), false, 'enabled:false beats E2EBOT=1');

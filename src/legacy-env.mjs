@@ -2,7 +2,7 @@
 // would stream pages the person meant to block, so it is honored, with a one-time warning.
 // A non-empty new value wins; an empty new value does not hide a set legacy value.
 const warned = new Set();
-const SUFFIXES = ['', '_PORT', '_BLOCK', '_ORIGINS', '_LOG', '_OPEN', '_VALUES', '_FULL_URLS', '_INTERACTIVE', '_PROFILE', '_CHROME_EXE'];
+const SUFFIXES = ['', '_PORT', '_BLOCK', '_LOG', '_OPEN', '_VALUES', '_FULL_URLS', '_INTERACTIVE', '_PROFILE', '_CHROME_EXE'];
 // Set = a non-empty string. For _BLOCK only, a value of just spaces and commas counts as blank (it must not hide a legacy rule).
 // Other blank values stay "set" so the parsers still reject them (fail closed).
 const set = (v, s) => typeof v === 'string' && (s === '_BLOCK' ? /[^\s,]/.test(v) : v !== '');

@@ -18,10 +18,6 @@ export type BlockRule = string | RegExp | ((url: string) => boolean);
 export interface LiveServerOptions {
   /** @deprecated Removed in 0.8: a run connects to the e2ebot hub, so `createLive()` and `liveView()` throw a TypeError when it is set. */
   port?: number;
-  /** @deprecated Not read any more (the UI connects to the hub). */
-  origins?: string | string[];
-  /** @deprecated Not read any more (a run never opens a window). */
-  dashboardUrl?: string;
   /**
    * Append the run's text messages (tab, event, blocked, closed) to this JSONL file, one JSON object per line.
    * Not frames, not snapshots. The file is created (or made) private: mode 0600.
@@ -34,8 +30,6 @@ export interface LiveServerOptions {
   ui?: boolean;
   /** false = `ui: false`, and it wins over `ui`. Default true. */
   register?: boolean;
-  /** @deprecated Not read any more (there is no runs index in hub mode). */
-  indexPort?: number;
   /**
    * Remote input: a person with the e2ebot UI may take a tab (a lease), then click, scroll and type into it. Blocked tabs
    * never receive input. There is no control link. Env: E2EBOT_INTERACTIVE=1. Default false.
@@ -43,7 +37,7 @@ export interface LiveServerOptions {
   interactive?: boolean;
 }
 
-/** What `LiveServer` has in both transports. */
+/** What a `LiveServer` has. */
 export interface LiveServerBase {
   readonly runId: string;
   readonly label: string;
@@ -95,18 +89,7 @@ export interface HubLiveServer extends LiveServerBase {
   onState(fn: (state: HubState) => void): () => void;
 }
 
-/** The 0.7 per-run server (internal switch; removed before 0.8 is released). */
-export interface LegacyLiveServer extends LiveServerBase {
-  readonly transport: 'live';
-  readonly port: number;
-  readonly origins: string[];
-  readonly dashboardUrl: string;
-  readonly controlUrl: string | null;
-  listen(): Promise<number>;
-  readonly hub: null;
-}
-
-export type LiveServer = HubLiveServer | LegacyLiveServer;
+export type LiveServer = HubLiveServer;
 
 export interface AttachOptions {
   live: LiveServer;
@@ -133,8 +116,6 @@ export interface Attachment {
 export interface LiveViewOptions extends LiveServerOptions, Omit<AttachOptions, 'live'> {
   /** @deprecated Accepted and ignored: a run never opens a window. */
   open?: boolean;
-  /** @deprecated Not read any more. */
-  waitMs?: number;
   /** Aborts the start-up: the server is closed and liveView() rejects. */
   signal?: AbortSignal;
 }
@@ -148,8 +129,6 @@ export interface LiveView {
   close(): Promise<void>;
 }
 
-export const DEFAULT_PORT: 0;
-export const DEFAULT_ORIGIN: 'https://e2ebot.ai';
 export function liveView(context: BrowserContextLike | null, opts?: LiveViewOptions): Promise<LiveView>;
 export function createLive(opts?: LiveServerOptions): LiveServer;
 export function attachLive(ctx: BrowserContextLike, opts: AttachOptions): Promise<Attachment>;
@@ -179,9 +158,8 @@ export interface BlockMatch {
 export function blockMatcher(rules?: BlockRule[]): BlockMatch;
 export function cleanUrl(url: string, fullUrls?: boolean): string;
 /** `profile` (E2EBOT_PROFILE) is read by the CLI only. */
-export function envOptions(env?: Record<string, string | undefined>, opts?: { skipPort?: boolean; index?: boolean }): Partial<LiveViewOptions> & { profile?: string };
+export function envOptions(env?: Record<string, string | undefined>, opts?: { skipPort?: boolean }): Partial<LiveViewOptions> & { profile?: string };
 /** Explicit options over E2EBOT_* variables (undefined ones do not count); block rules from both are combined. */
 export function mergeOptions<T extends object & { [K in keyof T]: K extends keyof LiveViewOptions ? LiveViewOptions[K] : unknown } = {}>(opts?: T, env?: Record<string, string | undefined>): Omit<T, keyof LiveViewOptions> & Omit<LiveViewOptions, 'block'> & { block: BlockRule[] };
 export function splitList(s: string | undefined): string[];
 export function parsePort(v: unknown, fallback?: number): number;
-export function parseOrigins(v: string | string[]): string[];

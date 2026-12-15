@@ -1,5 +1,5 @@
 // Remote input control of a run in hub mode: leases, the barrier, dispatch checks. It holds the input rules too (parseInput,
-// issuedInEpoch), which live-server.mjs re-exports until the legacy path goes away. It knows no sockets: hub-client.mjs
+// issuedInEpoch), which relay-input.mjs and the test suite import. It knows no sockets: hub-client.mjs
 // passes the replies and the tab facts as callbacks. An owner is an opaque holder here: { conn, viewer } in hub mode.
 
 /**

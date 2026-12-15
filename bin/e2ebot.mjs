@@ -3,14 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { liveView, launchChromium, launchPersistentChromium, mergeOptions, isLegacyLive, envOptions, splitList, parsePort, parseOrigins, DEFAULT_ORIGIN } from '../src/index.mjs';
+import { liveView, launchChromium, launchPersistentChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
 import { connectHub } from '../src/hub-auth.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 import { withLegacyEnv } from '../src/legacy-env.mjs';
 import { installChromium } from '../src/app-window.mjs';
-import { createRunsIndex, RUNS_PORT } from '../src/runs.mjs';
+import { createRunsIndex, RUNS_PORT } from '../src/runs.mjs'; // removed with the runs index in C3
 
 const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HELP = `e2ebot ${VERSION}: watch headless Chromium tabs live in your browser.
@@ -72,7 +72,7 @@ function parse(argv) {
     };
     if (k === '--block') { const r = splitList(val()); if (!r.length) fail('--block needs at least one rule'); o.block.push(...r); }
     else if (k === '--port') {
-      if (!isLegacyLive() && ['demo', 'open', 'run'].includes(o.positionals[0])) fail(PORT_GONE); // rejected before its value is parsed
+      if (['demo', 'open', 'run'].includes(o.positionals[0])) fail(PORT_GONE); // rejected before its value is parsed
       try { o.port = parsePort(val()); } catch (e) { o.portBad = e.message.replace('e2ebot: ', ''); o.portSeen = true; }
       o.portSeen = true;
     }
@@ -103,10 +103,9 @@ if (cmd === 'stop' && (o.positionals.length > 1 || o.port !== undefined || o.por
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
 // --port stays for the bare command, `watch` and the internal hub command only. Script args are never parsed (parse() stops at them).
-if (!isLegacyLive() && ['demo', 'open', 'run'].includes(cmd) && (o.portSeen || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail(PORT_GONE);
+if (['demo', 'open', 'run'].includes(cmd) && (o.portSeen || ['E2EBOT_PORT', 'E2E_BOT_PORT'].some(k => process.env[k] !== undefined && process.env[k] !== ''))) fail(PORT_GONE);
 if (o.portBad) fail(o.portBad);
 // ---- watch: one page for every run --------------------------------------------------------------------------------
-const originsOf = () => { try { return parseOrigins(envOptions(process.env, { skipPort: true }).origins ?? DEFAULT_ORIGIN); } catch (e) { return fail(e.message.replace('e2ebot: ', '')); } };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 if (cmd === '__hub-serve') {
@@ -126,8 +125,7 @@ if (cmd === '__hub-serve') {
   }
 } else if (cmd === '__runs-serve') {
   const idle = Number(process.env.E2EBOT_RUNS_IDLE_MS);
-  let envIdx; try { envIdx = envOptions(process.env, { skipPort: true }).indexPort; } catch (e) { fail(e.message.replace('e2ebot: ', '')); }
-  const index = createRunsIndex({ port: Number(pos[0]) || envIdx || RUNS_PORT, origins: originsOf(), ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
+  const index = createRunsIndex({ port: Number(pos[0]) || RUNS_PORT, ...(idle > 0 && { idleMs: idle }), onIdle: () => index.close().finally(() => process.exit(0)) });
   const stop = () => index.close().finally(() => process.exit(0));
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try { await index.listen(); } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
@@ -220,7 +218,7 @@ try {
   const context = opts.profile ? browser : await browser.newContext();
   const firstPage = async () => (opts.profile && context.pages()[0]) || context.newPage();
   // liveView() adds E2EBOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
-  viewStart = liveView(context, { port: opts.port, open: o.open, ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
+  viewStart = liveView(context, { open: o.open, ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
 
