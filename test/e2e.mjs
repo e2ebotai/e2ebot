@@ -747,7 +747,7 @@ async function scenarioHub() {
     const xC = await stop(hC); await hubStop(dirC); hC.leftover = hC.leftover.filter(alive);
     check('j cdp: SIGINT exits 130, the port closes, nothing is left', xC?.code === 130 && !hC.forced && !await portOpen(cdpPort) && hC.leftover.length === 0, JSON.stringify(xC) + ' ' + hC.leftover);
     check('j cdp: the temp profile dir is gone after SIGINT', !!udd && !fs.existsSync(udd), String(udd));
-  } finally { try { await cb?.close(); } catch {} await survivors('cdp', dirC, [hC, hC2].filter(Boolean), [cdpPort]); for (const r of [hC, hC2]) if (r) await stop(r).catch(() => {}); await reap(dirC); }
+  } catch (e) { check('j cdp: the case runs to the end', false, String(e).slice(0, 300)); } finally { try { await cb?.close(); } catch {} await survivors('cdp', dirC, [hC, hC2].filter(Boolean), [cdpPort]); for (const r of [hC, hC2]) if (r) await stop(r).catch(() => {}); await reap(dirC); }
   // --profile with --cdp-port: Chromium uses that dir and the run does not remove it
   const dirP = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), profP = path.join(dirP, 'myprofile'), cdpP = await freePort();
   const hP = cli(['open', '--no-open', '--cdp-port', String(cdpP), '--profile', profP, P('/static')], { env: HUB_ENV(dirP) });
@@ -757,7 +757,7 @@ async function scenarioHub() {
     check('j cdp 2: with --profile the Chromium --user-data-dir is that dir', !!uddP && rp(uddP) === rp(profP), `${uddP} vs ${profP}`);
     const xP = await stop(hP); await hubStop(dirP); hP.leftover = hP.leftover.filter(alive);
     check('j cdp 2: SIGINT exits 130 and the --profile dir is NOT removed', xP?.code === 130 && fs.existsSync(profP) && hP.leftover.length === 0 && !await portOpen(cdpP), JSON.stringify(xP) + ' ' + fs.existsSync(profP));
-  } finally { await survivors('cdp profile', dirP, [hP], [cdpP]); await stop(hP).catch(() => {}); await reap(dirP); }
+  } catch (e) { check('j cdp 2: the case runs to the end', false, String(e).slice(0, 300)); } finally { await survivors('cdp profile', dirP, [hP], [cdpP]); await stop(hP).catch(() => {}); await reap(dirP); }
   // 8 tabs: every tab keeps a frame floor and a bounded gap
   const dir6 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), h6 = cli(['open', ...Array(8).fill(P('/slow'))], { env: HUB_ENV(dir6) });
   let u6, d6;

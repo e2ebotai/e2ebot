@@ -65,7 +65,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
   `click`, `text`, `key`, `reload`; kind only).
 - `--profile <dir>` (or `E2EBOT_PROFILE`) keeps cookies and logins in that folder between runs (first page reused).
   Use a dedicated folder, never the person's everyday Chrome profile; do not pass one unless asked.
-- `open --cdp-port <n>` opens Chrome's remote debugging on `127.0.0.1:<n>`: other processes drive the same browser with Playwright `chromium.connectOverCDP('http://127.0.0.1:<n>')`, and every tab it opens streams too, also in contexts a client creates. Use it when several agent steps must drive one browser. Any local process can drive it: never with real credentials on a shared machine.
+- `open --cdp-port <n>` opens Chrome's remote debugging on `127.0.0.1:<n>`: other processes drive the same browser with Playwright `chromium.connectOverCDP('http://127.0.0.1:<n>')`, and every tab it opens streams too, also in contexts a client creates. Connect after the run prints `[e2ebot] CDP endpoint …`: the port opens earlier, before the run streams. Use it when several agent steps must drive one browser. Any local process can drive it: never with real credentials on a shared machine.
 
 **While it runs**
 - `open` never exits by itself: start it in the background and stop it with SIGINT or SIGTERM when done.
