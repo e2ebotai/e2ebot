@@ -221,8 +221,6 @@ try {
   }
   browserStart = persistent ? launchPersistentChromium(profileDir, launchOpts) : launchChromium(launchOpts);
   browser = await browserStart;
-  // Registered after the launch, so it runs after Playwright's exit handler has killed Chromium: a forced exit still removes the temp profile.
-  if (cdpDir) process.on('exit', () => { try { fs.rmSync(cdpDir, { recursive: true, force: true }); } catch {} });
   if (closing) await closing;
   if (o.cdpPort) {
     let up = false;

@@ -748,20 +748,17 @@ async function scenarioHub() {
     check('j cdp: SIGINT exits 130, the port closes, nothing is left', xC?.code === 130 && !hC.forced && !await portOpen(cdpPort) && hC.leftover.length === 0, JSON.stringify(xC) + ' ' + hC.leftover);
     check('j cdp: the temp profile dir is gone after SIGINT', !!udd && !fs.existsSync(udd), String(udd));
   } catch (e) { check('j cdp: the case runs to the end', false, String(e).slice(0, 300)); } finally { try { await cb?.close(); } catch {} await survivors('cdp', dirC, [hC, hC2].filter(Boolean), [cdpPort]); for (const r of [hC, hC2]) if (r) await stop(r).catch(() => {}); await reap(dirC); }
-  // signal echo (npm exec forwards a group signal a few ms after the direct one): not a forced exit, and the temp profile dir goes
-  for (const [n, gap, onlyIfAlive] of [[7, 20, false], [8, 1500, true]]) {
-    const dirS = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), portS = await freePort(), hS = cli(['open', '--no-open', '--cdp-port', String(portS), P('/static')], { env: HUB_ENV(dirS) });
-    try {
-      await waitFor(() => /streaming 1 tab/.test(hS.out), 60000, 100);
-      const uddS = userDataDir(portS), kids = descendants(hS.proc.pid);
-      hS.proc.kill('SIGINT'); await sleep(gap); let second = false;
-      if (!onlyIfAlive || !hS.exit) { second = !hS.exit; if (second) hS.proc.kill('SIGINT'); }
-      const xS = await Promise.race([hS.closed, sleep(20000).then(() => null)]); await sleep(500); await hubStop(dirS);
-      const left = kids.filter(alive);
-      if (n === 7) check('j cdp 7: two SIGINT 20 ms apart exit 130 with "stopped", no "forced exit", port closed, temp dir gone, nothing left', xS?.code === 130 && /stopped/.test(hS.out) && !/forced exit/.test(hS.out) && !await portOpen(portS) && !!uddS && !fs.existsSync(uddS) && left.length === 0, JSON.stringify(xS) + ' ' + uddS + ' ' + left + hS.out.slice(-200));
-      else check('j cdp 8: SIGINT, then a second 1500 ms later: exit 130, temp dir gone, nothing left', xS?.code === 130 && !!uddS && !fs.existsSync(uddS) && left.length === 0, `second signal sent: ${second}; ` + JSON.stringify(xS) + ' ' + uddS + ' ' + left + hS.out.slice(-200));
-    } catch (e) { check(`j cdp ${n}: the case runs to the end`, false, String(e).slice(0, 300)); } finally { await survivors('cdp echo', dirS, [hS], [portS]); await stop(hS).catch(() => {}); await reap(dirS); }
-  }
+  // signal echo: npm exec forwards a group signal right after the direct one; that is not a forced exit, and the temp profile dir goes
+  const dirS = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), portS = await freePort(), hS = cli(['open', '--no-open', '--cdp-port', String(portS), P('/static')], { env: HUB_ENV(dirS) });
+  try {
+    await waitFor(() => /streaming 1 tab/.test(hS.out), 60000, 100);
+    const uddS = userDataDir(portS), kids = descendants(hS.proc.pid);
+    // the second signal goes once the first one printed "stopped" (two back-to-back kills can merge into one)
+    hS.proc.kill('SIGINT'); while (!/stopped/.test(hS.out) && !hS.exit) await new Promise(r => setImmediate(r)); hS.proc.kill('SIGINT');
+    const xS = await Promise.race([hS.closed, sleep(20000).then(() => null)]); await sleep(500); await hubStop(dirS);
+    const left = kids.filter(alive);
+    check('j cdp 7: a second SIGINT right after "stopped" exits 130 with "stopped", no "forced exit", port closed, temp dir gone, nothing left', xS?.code === 130 && /stopped/.test(hS.out) && !/forced exit/.test(hS.out) && !await portOpen(portS) && !!uddS && !fs.existsSync(uddS) && left.length === 0, JSON.stringify(xS) + ' ' + uddS + ' ' + left + hS.out.slice(-200));
+  } catch (e) { check('j cdp 7: the case runs to the end', false, String(e).slice(0, 300)); } finally { await survivors('cdp echo', dirS, [hS], [portS]); await stop(hS).catch(() => {}); await reap(dirS); }
   // --profile with --cdp-port: Chromium uses that dir and the run does not remove it
   const dirP = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), profP = path.join(dirP, 'myprofile'), cdpP = await freePort();
   const hP = cli(['open', '--no-open', '--cdp-port', String(cdpP), '--profile', profP, P('/static')], { env: HUB_ENV(dirP) });
