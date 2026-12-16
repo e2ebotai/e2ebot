@@ -30,7 +30,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
   `E2EBOT_HUB_PORT` (default 3223, `0` = any free port) is read only by the hub a run starts: set it only in tests.
 - Bare `npx e2ebot`, and `stop` talk to the hub; `--no-ui` keeps a run off it. Only the library and the Playwright Test fixtures never open the window.
 - A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects, then one of `opened the e2ebot window`,
-  `brought the e2ebot window to the front` (stdin is a terminal), `the e2ebot window is already open: the run shows there`, `--no-open: watch it with "npx e2ebot"`,
+  `showed the e2ebot window` (stdin is a terminal), `the e2ebot window is already open: the run shows there`, `--no-open: watch it with "npx e2ebot"`,
   `could not open the e2ebot window: <why>` or `the hub did not answer the window request; …`. `open` prints `loaded <url>` per URL, `run` prints `running <script>` and
   `script done`, and a signal prints `stopped`. A run also prints
   `e2ebot UI lost; reconnecting (the JSONL log goes on)` when it loses the hub.

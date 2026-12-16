@@ -819,7 +819,7 @@ sys.exit(os.waitpid(pid, 0)[1] >> 8)`;
     check('k enter: Enter prints that the window is open', !!await waitFor(() => h3.out.includes('the e2ebot window is open'), 30000, 100), h3.out.slice(-300));
     check('k enter: one window was launched and it shows the run', !!await waitFor(() => launches2() === 1 && text2().includes('enter-one'), 30000, 200), `launches ${launches2()} ` + text2().slice(0, 300));
     h4 = ptyRun('enter-two', true);
-    check('k raise: a second run started in a terminal brings the open window to the front', !!await waitFor(() => h4.out.includes('brought the e2ebot window to the front'), 30000, 100), h4.out.slice(-300));
+    check('k raise: a second run started in a terminal brings the open window to the front', !!await waitFor(() => h4.out.includes('showed the e2ebot window'), 30000, 100), h4.out.slice(-300));
     check('k raise: no second window was launched; the window shows both runs', !!await waitFor(() => launches2() === 1 && text2().includes('enter-two'), 30000, 200), `launches ${launches2()} ` + text2().slice(0, 300));
     const kids4 = descendants(h4.proc.pid);
     h4.proc.stdin.write('\x03');

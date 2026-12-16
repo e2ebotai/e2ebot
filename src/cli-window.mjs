@@ -112,7 +112,7 @@ export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' 
         const seen = await live.waitViewer(viewerMs);
         if (seen && !raise) return say('the e2ebot window is already open: the run shows there');
         if (!streams()) return; // closing, or the run no longer streams: nothing to show
-        await showAndSay(show, say, seen ? 'brought the e2ebot window to the front' : undefined);
+        await showAndSay(show, say, seen ? 'showed the e2ebot window' : undefined);
       } catch {}
     })().finally(settle);
   };
