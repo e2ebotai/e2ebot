@@ -47,7 +47,7 @@ npx e2ebot stop                           Stop the hub and its UI window. Runs t
 
 `npx e2ebot` with no command starts the hub when none runs, then opens the UI window (a Chromium app window with no tabs
 and no address bar, from Playwright's Chromium, installed once when missing; Chrome, then Edge, when that fails) or brings
-the open one to the front, and returns at once. `demo`, `open` and `run` also open it when none is open (a connected UI means one is: they do not open another or take the focus), and print which of these happened: `opened the e2ebot window`, `the e2ebot window is already open: the run shows there`, `--no-open: watch it with "npx e2ebot"` `could not open the e2ebot window: <why>` with the single-use link, or `the hub did not answer the window request; …`. With `--no-open`
+the open one to the front, and returns at once. `demo`, `open` and `run` also open it when none is open (a connected UI means one is: they do not open another), and bring it to the front when you start them in a terminal; with no terminal (an agent, CI) they never take the focus. They print which of these happened: `opened the e2ebot window`, `brought the e2ebot window to the front`, `the e2ebot window is already open: the run shows there`, `--no-open: watch it with "npx e2ebot"` `could not open the e2ebot window: <why>` with the single-use link, or `the hub did not answer the window request; …`. With `--no-open`
 (`E2EBOT_OPEN=0`, or `CI`) it prints a single-use link (60 s) instead. If the window cannot open, it prints that link too.
 `--port` applies only to a hub it starts. On macOS the Dock shows the e2ebot icon; its name stays "Google Chrome for Testing".
 

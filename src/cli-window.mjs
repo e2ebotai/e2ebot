@@ -96,11 +96,11 @@ export function closedHint(live, say = m => console.log('[e2ebot] ' + m), ms = 1
 
 /**
  * For a CLI run: once, when the run first connects, print what happens to the window. With `link` (no window wanted) it
- * only prints a hint. Else it waits for a viewer (a UI is already open: do nothing) and, with none, shows the window.
- * Never throws and never delays the caller. Returns a function that stops listening; its `done` promise settles once
+ * only prints a hint. Else it waits for a viewer (a UI is already open: do nothing, or with `raise` bring the window to
+ * the front) and, with none, shows the window. Never throws and never delays the caller. Returns a function that stops listening; its `done` promise settles once
  * the window line is printed.
  */
-export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' + m), viewerMs = 1500 }) {
+export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' + m), viewerMs = 1500, raise = false }) {
   let done = false, settle;
   const printed = new Promise(r => { settle = r; });
   const streams = () => !live.closed && live.hub.state === 'connected';
@@ -109,9 +109,10 @@ export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' 
     (async () => {
       try {
         if (link) return say('--no-open: watch it with "npx e2ebot"');
-        if (await live.waitViewer(viewerMs)) return say('the e2ebot window is already open: the run shows there');
+        const seen = await live.waitViewer(viewerMs);
+        if (seen && !raise) return say('the e2ebot window is already open: the run shows there');
         if (!streams()) return; // closing, or the run no longer streams: nothing to show
-        await showAndSay(show, say);
+        await showAndSay(show, say, seen ? 'brought the e2ebot window to the front' : undefined);
       } catch {}
     })().finally(settle);
   };

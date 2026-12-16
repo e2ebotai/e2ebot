@@ -1446,6 +1446,10 @@ test('auto-open: no window while the run is not connected; a viewer means no sho
   live = fakeLive(0, 'connected'); r = await run(live); await sleep(30); assert.equal(r.shows(), 1); // already connected when it starts
   live = fakeLive(0); r = await run(live, { link: true }); live.set('connected'); await sleep(30);
   assert.equal(r.shows(), 0); assert.deepEqual(r.said, ['--no-open: watch it with "npx e2ebot"']);
+  live = fakeLive(1); r = await run(live, { raise: true }); live.set('connected'); await sleep(30); // started in a terminal
+  assert.equal(r.shows(), 1); assert.deepEqual(r.said, ['brought the e2ebot window to the front']);
+  live = fakeLive(0); r = await run(live, { link: true, raise: true }); live.set('connected'); await sleep(30); // --no-open wins
+  assert.equal(r.shows(), 0); assert.deepEqual(r.said, ['--no-open: watch it with "npx e2ebot"']);
 });
 
 test('auto-open: a failing show prints the link line; a throwing show prints one line; neither throws', async () => {

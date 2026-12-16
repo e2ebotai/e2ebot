@@ -214,7 +214,9 @@ try {
   const keys = !view.live.closed && cmd !== 'run' && process.stdin.isTTY && view.live.hub.state !== 'log-only' && terminalJob() !== null;
   if (keys) enterShows(view.live, { show: () => showIt(true) });
   if (!view.live.closed) closedHint(view.live, undefined, 1000, keys ? 'press Enter' : undefined);
-  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showIt(false) });
+  // Started by hand in a terminal: bring the window to the front. Runs with no terminal (agents, CI) never take the focus.
+  const raise = !!process.stdin.isTTY;
+  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showIt(raise), raise });
 
   if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
   else if (cmd === 'open') {

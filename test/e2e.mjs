@@ -763,7 +763,7 @@ async function scenarioAutoOpen() {
   section('k', 'auto-open: a run opens the e2ebot window once (headless window hub), and not when one is open');
   if (!fs.existsSync(path.join(REPO, 'test/hub-window.mjs'))) return na('this checkout has no window launcher (before 0.8.1)');
   const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), wf = path.join(dir, 'win.txt');
-  let th, h1, h2, th2, h3, dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
+  let th, h1, h2, th2, h3, h4, dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
   const wf2 = path.join(dir2, 'win.txt');
   const launches = () => { try { return fs.readFileSync(wf, 'utf8').split('\n').filter(l => l === 'launch').length; } catch { return 0; } };
   const text = () => { try { return fs.readFileSync(wf + '.text', 'utf8'); } catch { return ''; } };
@@ -801,19 +801,32 @@ while True:
         if not d: break
         os.write(1, d)
 sys.exit(os.waitpid(pid, 0)[1] >> 8)`;
-    const proc = spawn('python3', ['-I', '-c', PY, process.execPath, path.join(REPO, BIN), 'open', '--no-open', P('/static')], {
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_OPEN: '0', ...HUB_ENV(dir2), E2EBOT_LABEL: 'enter-one' }, stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    started.add(proc);
-    h3 = { proc, out: '', exit: null }; handles.push(h3);
-    h3.exited = new Promise(r => proc.on('exit', (code, sig) => { h3.exit = { code, sig }; r(h3.exit); }));
-    const got = d => { h3.out += String(d).replace(/\r/g, ''); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
+    const ptyRun = (label, open = false) => {
+      const proc = spawn('python3', ['-I', '-c', PY, process.execPath, path.join(REPO, BIN), 'open', ...open ? [] : ['--no-open'], P('/static')], {
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_OPEN: open ? '1' : '0', ...HUB_ENV(dir2), E2EBOT_LABEL: label }, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      started.add(proc);
+      const h = { proc, out: '', exit: null }; handles.push(h);
+      h.exited = new Promise(r => proc.on('exit', (code, sig) => { h.exit = { code, sig }; r(h.exit); }));
+      const got = d => { h.out += String(d).replace(/\r/g, ''); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
+      return h;
+    };
+    h3 = ptyRun('enter-one'); const proc = h3.proc;
     check('k enter: the streaming line says how to show the window', !!await waitFor(() => /press Enter to show the e2ebot window, Ctrl-C to stop/.test(h3.out), 60000, 100), h3.out.slice(-300));
     await sleep(2000);
     check('k enter: no window was launched before Enter', launches2() === 0 && !h3.out.includes('the e2ebot window is open'), `launches ${launches2()} ` + h3.out.slice(-200));
     proc.stdin.write('\n');
     check('k enter: Enter prints that the window is open', !!await waitFor(() => h3.out.includes('the e2ebot window is open'), 30000, 100), h3.out.slice(-300));
     check('k enter: one window was launched and it shows the run', !!await waitFor(() => launches2() === 1 && text2().includes('enter-one'), 30000, 200), `launches ${launches2()} ` + text2().slice(0, 300));
+    h4 = ptyRun('enter-two', true);
+    check('k raise: a second run started in a terminal brings the open window to the front', !!await waitFor(() => h4.out.includes('brought the e2ebot window to the front'), 30000, 100), h4.out.slice(-300));
+    check('k raise: no second window was launched; the window shows both runs', !!await waitFor(() => launches2() === 1 && text2().includes('enter-two'), 30000, 200), `launches ${launches2()} ` + text2().slice(0, 300));
+    const kids4 = descendants(h4.proc.pid);
+    h4.proc.stdin.write('\x03');
+    const x4 = await Promise.race([h4.exited, sleep(15000).then(() => null)]);
+    await sleep(500);
+    h4.leftover = kids4.filter(alive);
+    check('k raise: Ctrl-C stops the second run (exit 130) and leaves nothing', x4?.code === 130 && !h4.leftover.length, JSON.stringify(x4) + ' ' + h4.leftover + ' ' + h4.out.slice(-200));
     const kids3 = descendants(proc.pid);
     proc.stdin.write('\x03');
     const x3 = await Promise.race([h3.exited, sleep(15000).then(() => null)]);
@@ -821,7 +834,7 @@ sys.exit(os.waitpid(pid, 0)[1] >> 8)`;
     h3.leftover = kids3.filter(alive);
     check('k enter: Ctrl-C on the pty stops the run (exit 130, "stopped") and leaves nothing', x3?.code === 130 && h3.out.includes('stopped') && !h3.leftover.length, JSON.stringify(x3) + ' ' + h3.leftover + ' ' + h3.out.slice(-200));
     check('k enter: the hub (with its window) stops through /ctl and leaves nothing', await hubStop(dir2), 'pids ' + hubPids(dir2));
-  } finally { await survivors('k', dir, [h1, h2, h3].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); if (h3 && !h3.exit) { for (const pid of descendants(h3.proc.pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} } try { h3.proc.kill('SIGKILL'); } catch {} } try { th?.kill('SIGKILL'); th2?.kill('SIGKILL'); } catch {} await reap(dir); await reap(dir2); }
+  } finally { await survivors('k', dir, [h1, h2, h3, h4].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); for (const h of [h3, h4]) if (h && !h.exit) { for (const pid of descendants(h.proc.pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} } try { h.proc.kill('SIGKILL'); } catch {} } try { th?.kill('SIGKILL'); th2?.kill('SIGKILL'); } catch {} await reap(dir); await reap(dir2); }
 }
 
 // ---- main ----
