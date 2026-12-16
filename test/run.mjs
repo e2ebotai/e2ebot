@@ -1458,10 +1458,11 @@ test('auto-open: a failing show prints the link line; a throwing show prints one
 
 test('closed hint: only when the last viewer leaves a run that still streams', async () => {
   const { closedHint } = await import('../src/cli-window.mjs');
-  const make = () => { const cbs = new Set(); const live = { hub: { state: 'connected' }, closed: false, n: 0, viewers: () => live.n, onViewers: cb => { cbs.add(cb); return () => cbs.delete(cb); }, fire: w => { live.n = w ? 1 : 0; for (const cb of [...cbs]) cb(w); } }; const said = []; closedHint(live, m => said.push(m), 20); return { live, said }; };
+  const make = () => { const cbs = new Set(), scbs = new Set(); const live = { hub: { state: 'connected' }, closed: false, n: 0, viewers: () => live.n, onViewers: cb => { cbs.add(cb); return () => cbs.delete(cb); }, onState: cb => { scbs.add(cb); return () => scbs.delete(cb); }, fire: w => { live.n = w ? 1 : 0; for (const cb of [...cbs]) cb(w); }, set: st => { live.hub.state = st; for (const cb of [...scbs]) cb(st); } }; const said = []; closedHint(live, m => said.push(m), 20); return { live, said }; };
   let { live, said } = make(); live.fire(true); live.fire(false); await sleep(60);
   assert.deepEqual(said, ['the e2ebot window was closed; run "npx e2ebot" to open it again']);
-  ({ live, said } = make()); live.fire(true); live.fire(false); live.hub.state = 'connecting'; await sleep(60); assert.deepEqual(said, []); // hub lost: the reconnect line says it
+  ({ live, said } = make()); live.fire(true); live.fire(false); live.set('connecting'); await sleep(60); assert.deepEqual(said, []); // hub lost: the reconnect line says it
+  ({ live, said } = make()); live.fire(true); live.fire(false); live.set('connecting'); live.set('connected'); await sleep(60); assert.deepEqual(said, []); // a fast reconnect too
   ({ live, said } = make()); live.fire(true); live.fire(false); live.closed = true; await sleep(60); assert.deepEqual(said, []); // the run is closing
   ({ live, said } = make()); live.fire(true); live.fire(false); live.fire(true); await sleep(60); assert.deepEqual(said, []); // a viewer came back (reload)
 });
@@ -4579,7 +4580,7 @@ winTest('W9d: stopping the hub sends no reopen hint', async ({ hub, dir }) => {
     await showOf(hub, dir); await until(() => live.viewers() === 1, 5000, 'window viewer');
     const viewerGone = new Promise(r => { live.onViewers(w => { if (!w) r(); }); });
     const closeWindow = hub.window.close.bind(hub.window);
-    hub.window.close = async () => { await closeWindow(); await Promise.race([viewerGone, sleep(2000)]); }; // the viewer leaves before the run sockets close
+    hub.window.close = async () => { await closeWindow(); await Promise.race([viewerGone, sleep(2000)]); await sleep(1500); }; // a slow window teardown
     const ctl = await connectHub({ dir, role: 'ctl', path: '/ctl', onMessage: () => {} });
     ctl.ws.send(JSON.stringify({ t: 'stop', reason: 'cli' }));
     await until(() => live.hub.state !== 'connected', 8000, 'run leaves the hub'); await sleep(1500);
