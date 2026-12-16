@@ -51,7 +51,8 @@ export function terminalJob() {
  * For `open` and `demo` in a terminal: each Enter on `input` opens the e2ebot window, or brings it to the front, while
  * the run streams to the hub. One request at a time; lines typed meanwhile are ignored. It reads only while the process
  * is in the foreground job: checked at start, on each SIGCONT (Ctrl-Z then `bg`/`fg`) and every `every` ms while it does
- * not read (`fg` of a running job sends no signal). Returns a function that stops listening and lets the process exit.
+ * not read (`fg` of a running job sends no signal). It stops for good when the run goes log-only. Returns a function
+ * that stops listening and lets the process exit.
  */
 export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m), input = process.stdin, foreground = () => terminalJob() === 'fg', signals = process, every = 1000 }) {
   let busy = false, on = false, poll = null;
@@ -69,8 +70,11 @@ export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m)
     if (on) { on = false; input.off('data', onData); input.pause?.(); }
     if (!poll) { poll = setInterval(check, every); poll.unref?.(); }
   };
+  const stop = () => { offState?.(); signals.off('SIGCONT', check); clearInterval(poll); poll = null; if (on) { on = false; input.off('data', onData); input.pause?.(); } };
+  // A log-only run never reconnects (the hub was stopped on purpose): stop reading and polling for good.
+  const offState = live.onState?.(st => { if (st === 'log-only') stop(); });
   check(); signals.on('SIGCONT', check);
-  return () => { signals.off('SIGCONT', check); clearInterval(poll); poll = null; if (on) { on = false; input.off('data', onData); input.pause?.(); } };
+  return stop;
 }
 
 /**

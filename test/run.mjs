@@ -1490,7 +1490,7 @@ test('enter shows: a background job never reads the terminal; SIGCONT checks aga
   fg = true; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 1); // fg
   signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 1); // no double listener
   fg = false; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 0); // Ctrl-Z then bg
-  assert.ok([null, 'bg'].includes(terminalJob())); // no terminal under the test runner
+  assert.ok(['fg', 'bg', null].includes(terminalJob())); // depends on the terminal that runs the suite
   const path0 = process.env.PATH; process.env.PATH = '/nonexistent';
   try { assert.equal(terminalJob(), null); } finally { process.env.PATH = path0; } // no ps: cannot tell
 });
@@ -1506,6 +1506,17 @@ test('enter shows: fg of a running job (no SIGCONT) is caught by the poll', asyn
   const n = checks; await new Promise(r => setTimeout(r, 80)); assert.equal(checks, n); // no poll while it reads
   fg = false; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 0);
   stop(); const m = checks; await new Promise(r => setTimeout(r, 80)); assert.equal(checks, m); // stop ends the poll
+});
+
+test('enter shows: a log-only run stops reading and polling for good', async () => {
+  const { enterShows } = await import('../src/cli-window.mjs');
+  const { EventEmitter } = await import('node:events');
+  const input = new EventEmitter(), signals = new EventEmitter(), cbs = new Set(); let fg = false, checks = 0;
+  const live = { closed: false, hub: { state: 'connected' }, onState: cb => { cbs.add(cb); return () => cbs.delete(cb); } };
+  enterShows(live, { input, signals, every: 20, foreground: () => { checks++; return fg; }, say: () => {}, show: async () => ({ state: 'open' }) });
+  for (const cb of [...cbs]) cb('log-only'); // npx e2ebot stop
+  const n = checks; fg = true; await new Promise(r => setTimeout(r, 80)); signals.emit('SIGCONT');
+  assert.equal(checks, n); assert.equal(input.listenerCount('data'), 0); assert.equal(signals.listenerCount('SIGCONT'), 0); assert.equal(cbs.size, 0);
 });
 
 test('auto-open: a run that streams nothing settles at once and prints nothing', async () => {
