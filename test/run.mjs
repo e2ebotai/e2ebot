@@ -4594,3 +4594,41 @@ test('CLI stop: no hub exits 0; a running hub stops (pid gone, port closed, stop
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+
+test('site: landing and 404 pages clear tokens from the address bar', async () => {
+  const root = path.join(ROOT, 'site');
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+  const csp = /Content-Security-Policy:\s*(.+)/.exec(fs.readFileSync(path.join(root, '_headers'), 'utf8'))[1].trim();
+  const server = http.createServer((q, r) => {
+    let p = decodeURIComponent(q.url.split('?')[0]); if (p === '/') p = '/index.html';
+    const f = path.join(root, p), ok = f.startsWith(root + '/') && fs.existsSync(f) && fs.statSync(f).isFile();
+    r.writeHead(ok ? 200 : 404, { 'Content-Type': types[path.extname(ok ? f : '404.html')], 'Content-Security-Policy': csp });
+    r.end(fs.readFileSync(ok ? f : path.join(root, '404.html')));
+  });
+  await new Promise(res => server.listen(0, '127.0.0.1', res));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const br = await launchChromium();
+  try {
+    const errors = [];
+    const cases = [['//example.invalid/legacy?token=a#t', 404, '//example.invalid/legacy'], ['/local#control=probe', 404, '/local'], ['/?port=1#control=probe', 200, '/'], ['/nope?token=a', 404, '/nope']];
+    for (const [url, status, href] of cases) {
+      const page = await br.newPage();
+      page.on('pageerror', e => errors.push(`${url}: ${e.message}`));
+      const resp = await page.goto(base + url, { waitUntil: 'load' });
+      assert.equal(resp.status(), status, url);
+      assert.equal(await page.evaluate(() => location.href), base + href, url);
+      await page.close();
+    }
+    assert.deepEqual(errors, []);
+    assert.ok(!/id=["']upgrade["']/.test(fs.readFileSync(path.join(root, 'index.html'), 'utf8')), 'no #upgrade');
+  } finally { await br.close(); await new Promise(res => server.close(res)); }
+});
+
+test('site: the deploy script stages both pages with cache-busted landing.js and css, and no _redirects', () => {
+  const env = { ...process.env, DRY_RUN: '1' }; delete env.CLOUDFLARE_API_TOKEN; delete env.CLOUDFLARE_ACCOUNT_ID;
+  // The staged dir is deleted on exit; the script itself exits 1 when a page lacks landing.js?v= or landing.css?v=, so exit 0 proves the cache-bust.
+  const out = execFileSync('bash', [path.join(ROOT, 'scripts/deploy-site.sh')], { env, encoding: 'utf8' });
+  assert.match(out, /^staged: /m);
+  assert.match(out, /\.\/index\.html$/m); assert.match(out, /\.\/404\.html$/m);
+  assert.doesNotMatch(out, /_redirects/);
+});
