@@ -25,11 +25,14 @@ export async function showWindow(dir, say = console.log, focus = true) {
 
 /**
  * For a CLI run: when the last e2ebot UI that showed the run closes while the run still streams, say how to reopen it.
- * The check waits a microtask: a lost hub or a closing run drops the viewers just before it changes state.
+ * The check waits `ms`: a stopping hub closes its window before it tells the runs, and a lost hub or a closing run
+ * drops the viewers just before it changes state.
  */
-export function closedHint(live, say = m => console.log('[e2ebot] ' + m)) {
+export function closedHint(live, say = m => console.log('[e2ebot] ' + m), ms = 1000) {
   return live.onViewers(watched => {
-    if (!watched) queueMicrotask(() => { if (!live.closed && live.hub.state === 'connected') say('the e2ebot window was closed; run "npx e2ebot" to open it again'); });
+    if (watched) return;
+    const t = setTimeout(() => { if (!live.closed && live.hub.state === 'connected' && live.viewers() === 0) say('the e2ebot window was closed; run "npx e2ebot" to open it again'); }, ms);
+    t.unref?.();
   });
 }
 
