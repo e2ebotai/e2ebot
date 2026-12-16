@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploys site/ (the landing page at https://e2ebot.ai) to Cloudflare Pages.
-# Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (a token scoped to Pages edit only; never commit it). When unset,
+# Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (a token with Pages Edit, plus Zone Read and Cache Purge on CF_ZONE for the purge after the deploy; never commit it). When unset,
 # they are read from .secrets/cloudflare-token and .secrets/cloudflare-account-id (gitignored, mode 600); the
 # environment wins. Optional: CF_PAGES_PROJECT (default e2ebot), CF_PAGES_BRANCH (default main).
 # The site is staged in a temp directory with cache-busted asset URLs; the checkout is left untouched.
@@ -45,3 +45,20 @@ fi
   exit 1
 }
 npx --yes "$WRANGLER" pages deploy "$out" --project-name "${CF_PAGES_PROJECT:-e2ebot}" --branch "${CF_PAGES_BRANCH:-main}" --commit-dirty=true
+# The custom domain's edge cache keeps pages of older deploys (paths that no longer exist included): purge it.
+# The token needs Zone Read and Cache Purge on CF_ZONE (default e2ebot.ai). The header goes through a file
+# descriptor, so the token never shows on a command line.
+cf() { curl -sS -H @<(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN") "$@"; }
+field() { node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);process.stdout.write(String(eval(process.argv[1])??""))}catch{}})' "$1"; }
+zone=${CF_ZONE:-e2ebot.ai}
+zid=$(cf "https://api.cloudflare.com/client/v4/zones?name=$zone" | field 'j.result?.[0]?.id')
+[ -n "$zid" ] || {
+  echo "deployed, but the cache of $zone was not purged: the token cannot read the zone (needs Zone Read)" >&2
+  exit 1
+}
+ok=$(cf -X POST -H 'Content-Type: application/json' --data '{"purge_everything":true}' "https://api.cloudflare.com/client/v4/zones/$zid/purge_cache" | field 'j.success')
+[ "$ok" = true ] || {
+  echo "deployed, but the cache of $zone was not purged (needs Cache Purge)" >&2
+  exit 1
+}
+echo "purged the cache of $zone"
