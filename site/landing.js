@@ -1,6 +1,6 @@
-// Copy buttons. No dependencies, no requests.
-// A link can carry a token in its query or fragment: never keep it in the address bar or history.
-history.replaceState(null, '', '/');
+// Copy buttons, on the landing page and the 404 page. No dependencies, no requests.
+// A link (an old one too) can carry a token in its query or fragment: never keep it in the address bar or history.
+history.replaceState(null, '', location.pathname);
 for (const b of document.querySelectorAll('button[data-copy]')) {
   b.addEventListener('click', async () => {
     const el = document.getElementById(b.dataset.copy);

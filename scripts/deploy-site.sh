@@ -17,7 +17,7 @@ for page in index.html 404.html; do
     sed -i.bak "s#\"\(/\{0,1\}\)$f\"#\"\1$f?v=$v\"#" "$out/$page"
   done
   rm -f "$out/$page.bak"
-  if ! { grep -q 'landing.css?v=' "$out/$page" && { [ "$page" = 404.html ] || grep -q 'landing.js?v=' "$out/$page"; }; }; then
+  if ! { grep -q 'landing.css?v=' "$out/$page" && grep -q 'landing.js?v=' "$out/$page"; }; then
     echo "cache-bust failed: $page" >&2
     exit 1
   fi
