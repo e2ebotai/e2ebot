@@ -93,7 +93,7 @@ Several sessions, or several Playwright workers, each run on their own and all c
 folder (`E2EBOT_STATE_DIR`, default `~/.e2ebot`). The first run that finds no hub starts one in the background; two
 runs that start together end up with one hub. The hub outlives the run and exits by itself after 10 minutes with no
 runs and no viewers. Closing the e2ebot window stops it at once when no run is connected; with runs it stays, and
-`npx e2ebot` opens the window again. If it is killed, the runs reconnect and start a new one. A hub that you stop on purpose stays
+`npx e2ebot` opens the window again (each CLI run prints that hint). If it is killed, the runs reconnect and start a new one. A hub that you stop on purpose stays
 stopped: the runs that were connected to it keep only their JSONL log.
 
 A run captures frames only while a viewer watches it: with no viewer the screencast pauses (events, tab changes and

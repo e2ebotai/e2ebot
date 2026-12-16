@@ -7,7 +7,7 @@ import { liveView, launchChromium, launchPersistentChromium, mergeOptions, split
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
 import { cleanUrl } from '../src/attach.mjs';
 import { connectHub } from '../src/hub-auth.mjs';
-import { noWindow, askHub, showWindow, autoOpen, scrubTicket } from '../src/cli-window.mjs';
+import { noWindow, askHub, showWindow, autoOpen, closedHint, scrubTicket } from '../src/cli-window.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 
@@ -151,9 +151,9 @@ if (cmd === '__hub-serve') {
     if (link) console.log(`[e2ebot] UI link (single use, 60 s): http://127.0.0.1:${info.port}/#t=${(await ask({ t: 'ticket' }, 9000)).v}`);
     else {
       const r = await showWindow(dir, m => console.log('[e2ebot] ' + m));
-      if (!r) console.log('[e2ebot] the UI window is still starting');
-      else if (r.state === 'open') console.log(`[e2ebot] UI window open (hub http://127.0.0.1:${info.port}, pid ${info.pid})`);
-      else console.log(`[e2ebot] could not open the UI window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
+      if (!r) console.log('[e2ebot] the e2ebot window is still starting');
+      else if (r.state === 'open') console.log('[e2ebot] the e2ebot window is open');
+      else console.log(`[e2ebot] could not open the e2ebot window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
     }
   } catch (e) { console.error('e2ebot: ' + e.message); process.exit(1); }
   process.exit(0);
@@ -209,6 +209,7 @@ try {
   viewStart = liveView(context, { ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
+  if (!view.live.closed) closedHint(view.live);
   const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m), false) });
 
   if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
