@@ -7,7 +7,7 @@ import { liveView, launchChromium, launchPersistentChromium, mergeOptions, split
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
 import { cleanUrl } from '../src/attach.mjs';
 import { connectHub } from '../src/hub-auth.mjs';
-import { noWindow, askHub, showWindow, autoOpen, closedHint, scrubTicket } from '../src/cli-window.mjs';
+import { noWindow, askHub, showWindow, autoOpen, closedHint, enterShows, scrubTicket } from '../src/cli-window.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 
@@ -18,7 +18,7 @@ Usage:
   npx e2ebot [--no-open] [--port <n>]       Open the e2ebot UI window (starts the hub when none runs), or bring the open one
                                             to the front. With --no-open (E2EBOT_OPEN=0, CI) print a single-use link instead.
   npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
-  npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
+  npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C (Enter opens the window).
   npx e2ebot run [options] <script.mjs> [script args...]
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
@@ -209,8 +209,12 @@ try {
   viewStart = liveView(context, { ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
   if (closing) await closing;
-  if (!view.live.closed) closedHint(view.live);
-  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m), false) });
+  const showIt = focus => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m), focus);
+  // In a terminal, Enter opens the window again (not for `run`: its script may read stdin).
+  const keys = !view.live.closed && cmd !== 'run' && process.stdin.isTTY && view.live.hub.state !== 'log-only';
+  if (keys) enterShows(view.live, { show: () => showIt(true) });
+  if (!view.live.closed) closedHint(view.live, undefined, 1000, keys ? 'press Enter' : undefined);
+  const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showIt(false) });
 
   if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
   else if (cmd === 'open') {
@@ -221,7 +225,7 @@ try {
     }
     await Promise.race([auto?.done, wait(15000)]);
     const n = context.pages().length;
-    console.log(`[e2ebot] streaming ${n} ${n === 1 ? 'tab' : 'tabs'}; press Ctrl-C to stop`);
+    console.log(`[e2ebot] streaming ${n} ${n === 1 ? 'tab' : 'tabs'}; ${keys ? 'press Enter to show the e2ebot window, Ctrl-C to stop' : 'press Ctrl-C to stop'}`);
     await new Promise(() => {});
   } else {
     console.log(`[e2ebot] running ${pos[0]}`);

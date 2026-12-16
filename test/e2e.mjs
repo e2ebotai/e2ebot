@@ -763,7 +763,8 @@ async function scenarioAutoOpen() {
   section('k', 'auto-open: a run opens the e2ebot window once (headless window hub), and not when one is open');
   if (!fs.existsSync(path.join(REPO, 'test/hub-window.mjs'))) return na('this checkout has no window launcher (before 0.8.1)');
   const dir = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), wf = path.join(dir, 'win.txt');
-  let th, h1, h2;
+  let th, h1, h2, th2, h3, dir2 = fs.mkdtempSync(path.join(SCRATCH, 'hub-'));
+  const wf2 = path.join(dir2, 'win.txt');
   const launches = () => { try { return fs.readFileSync(wf, 'utf8').split('\n').filter(l => l === 'launch').length; } catch { return 0; } };
   const text = () => { try { return fs.readFileSync(wf + '.text', 'utf8'); } catch { return ''; } };
   try {
@@ -779,7 +780,48 @@ async function scenarioAutoOpen() {
     const x2 = await stop(h2), x1 = await stop(h1);
     check('k auto-open: both runs stop with SIGINT, print "stopped" once and leave nothing', x1?.code === 130 && x2?.code === 130 && [h1, h2].every(h => h.out.split('stopped').length === 2 && !h.forced && !h.leftover.length), JSON.stringify([x1, x2]) + h1.out.slice(-100));
     check('k auto-open: the hub (with its window) stops through /ctl and leaves nothing', await hubStop(dir), 'pids ' + hubPids(dir));
-  } finally { await survivors('k', dir, [h1, h2].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); try { th?.kill('SIGKILL'); } catch {} await reap(dir); }
+    // Enter shows the window: `open` under a pseudo-terminal (stdin is a TTY), a fresh headless window hub.
+    const launches2 = () => { try { return fs.readFileSync(wf2, 'utf8').split('\n').filter(l => l === 'launch').length; } catch { return 0; } };
+    const text2 = () => { try { return fs.readFileSync(wf2 + '.text', 'utf8'); } catch { return ''; } };
+    th2 = spawn(process.execPath, [path.join(REPO, 'test/hub-window.mjs'), dir2, wf2], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: 'ignore' });
+    await waitFor(() => hubInfo(dir2), 20000, 100);
+    // python's pty gives the CLI a pseudo-terminal (macOS `script` needs a real terminal on its own stdin); it relays our stdin to the pty.
+    const PY = `import os, pty, select, sys
+pid, fd = pty.fork()
+if pid == 0: os.execv(sys.argv[1], sys.argv[1:])
+while True:
+    r = select.select([fd, 0], [], [])[0]
+    if 0 in r:
+        d = os.read(0, 1024)
+        if not d: break
+        os.write(fd, d)
+    if fd in r:
+        try: d = os.read(fd, 4096)
+        except OSError: break
+        if not d: break
+        os.write(1, d)
+sys.exit(os.waitpid(pid, 0)[1] >> 8)`;
+    const proc = spawn('python3', ['-I', '-c', PY, process.execPath, path.join(REPO, BIN), 'open', '--no-open', P('/static')], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_OPEN: '0', ...HUB_ENV(dir2), E2EBOT_LABEL: 'enter-one' }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    started.add(proc);
+    h3 = { proc, out: '', exit: null }; handles.push(h3);
+    h3.exited = new Promise(r => proc.on('exit', (code, sig) => { h3.exit = { code, sig }; r(h3.exit); }));
+    const got = d => { h3.out += String(d).replace(/\r/g, ''); }; proc.stdout.on('data', got); proc.stderr.on('data', got);
+    check('k enter: the streaming line says how to show the window', !!await waitFor(() => /press Enter to show the e2ebot window, Ctrl-C to stop/.test(h3.out), 60000, 100), h3.out.slice(-300));
+    await sleep(2000);
+    check('k enter: no window was launched before Enter', launches2() === 0 && !h3.out.includes('the e2ebot window is open'), `launches ${launches2()} ` + h3.out.slice(-200));
+    proc.stdin.write('\n');
+    check('k enter: Enter prints that the window is open', !!await waitFor(() => h3.out.includes('the e2ebot window is open'), 30000, 100), h3.out.slice(-300));
+    check('k enter: one window was launched and it shows the run', !!await waitFor(() => launches2() === 1 && text2().includes('enter-one'), 30000, 200), `launches ${launches2()} ` + text2().slice(0, 300));
+    const kids3 = descendants(proc.pid);
+    proc.stdin.write('\x03');
+    const x3 = await Promise.race([h3.exited, sleep(15000).then(() => null)]);
+    await sleep(500);
+    h3.leftover = kids3.filter(alive);
+    check('k enter: Ctrl-C on the pty stops the run ("stopped") and leaves nothing', !!x3 && h3.out.includes('stopped') && !h3.leftover.length, JSON.stringify(x3) + ' ' + h3.leftover + ' ' + h3.out.slice(-200));
+    check('k enter: the hub (with its window) stops through /ctl and leaves nothing', await hubStop(dir2), 'pids ' + hubPids(dir2));
+  } finally { await survivors('k', dir, [h1, h2, h3].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); if (h3 && !h3.exit) { for (const pid of descendants(h3.proc.pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} } try { h3.proc.kill('SIGKILL'); } catch {} } try { th?.kill('SIGKILL'); th2?.kill('SIGKILL'); } catch {} await reap(dir); await reap(dir2); }
 }
 
 // ---- main ----

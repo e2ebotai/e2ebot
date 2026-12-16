@@ -1467,6 +1467,19 @@ test('closed hint: only when the last viewer leaves a run that still streams', a
   ({ live, said } = make()); live.fire(true); live.fire(false); live.fire(true); await sleep(60); assert.deepEqual(said, []); // a viewer came back (reload)
 });
 
+test('enter shows: each Enter asks for the window once at a time, only while connected; stop detaches', async () => {
+  const { enterShows } = await import('../src/cli-window.mjs');
+  const { EventEmitter } = await import('node:events');
+  const input = new EventEmitter(), said = [], live = { closed: false, hub: { state: 'connected' } }; let shows = 0, release;
+  const stop = enterShows(live, { input, say: m => said.push(m), show: () => { shows++; return new Promise(r => { release = () => r({ state: 'open' }); }); } });
+  input.emit('data', 'abc'); assert.equal(shows, 0); // no Enter yet
+  input.emit('data', '\n'); input.emit('data', '\n'); assert.equal(shows, 1); // one request at a time
+  release(); await sleep(10); assert.deepEqual(said, ['the e2ebot window is open']);
+  live.hub.state = 'connecting'; input.emit('data', '\n'); assert.equal(shows, 1); assert.match(said[1], /^not connected to the e2ebot hub/);
+  live.hub.state = 'connected'; stop(); input.emit('data', '\n'); assert.equal(shows, 1); assert.equal(input.listenerCount('data'), 0);
+  live.closed = true; enterShows(live, { input, say: m => said.push(m), show: async () => { shows++; } }); input.emit('data', '\n'); assert.equal(shows, 1); // a closing run
+});
+
 test('auto-open: a run that streams nothing settles at once and prints nothing', async () => {
   const { autoOpen } = await import('../src/cli-window.mjs');
   for (const st of ['log-only', 'closed']) {

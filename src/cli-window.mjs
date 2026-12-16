@@ -23,18 +23,44 @@ export async function showWindow(dir, say = console.log, focus = true) {
   return askHub(dir, { t: 'show', focus });
 }
 
+/** Shows the window with `show` and prints one result line. Never throws. */
+async function showAndSay(show, say, ok = 'opened the e2ebot window') {
+  try {
+    const r = await show();
+    if (r?.state === 'open') say(ok);
+    else if (r?.url) say(`could not open the e2ebot window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
+    else say('the hub did not answer the window request; if no window shows up, run "npx e2ebot"');
+  } catch (e) { say(`could not open the e2ebot window: ${String(e?.message || e).split('\n')[0]}`); }
+}
+
+/**
+ * For `open` and `demo` in a terminal: each Enter on `input` opens the e2ebot window, or brings it to the front, while
+ * the run streams to the hub. One request at a time; lines typed meanwhile are ignored. Returns a function that stops
+ * listening and lets the process exit.
+ */
+export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m), input = process.stdin }) {
+  let busy = false;
+  const onData = d => {
+    if (busy || !/[\r\n]/.test(String(d)) || live.closed) return;
+    if (live.hub.state !== 'connected') return say('not connected to the e2ebot hub; try again in a moment');
+    busy = true; showAndSay(show, say, 'the e2ebot window is open').finally(() => { busy = false; });
+  };
+  input.on('data', onData); input.resume?.(); input.unref?.();
+  return () => { input.off('data', onData); input.pause?.(); };
+}
+
 /**
  * For a CLI run: when the last e2ebot UI that showed the run closes while the run still streams, say how to reopen it.
  * The check waits `ms`; a viewer coming back or any change of the hub state (a lost hub, a stop, the run closing)
  * cancels it, since those drop the viewers just before they change the state.
  */
-export function closedHint(live, say = m => console.log('[e2ebot] ' + m), ms = 1000) {
+export function closedHint(live, say = m => console.log('[e2ebot] ' + m), ms = 1000, how = 'run "npx e2ebot"') {
   let t = null;
   const cancel = () => { clearTimeout(t); t = null; };
   const offState = live.onState(cancel);
   const offViewers = live.onViewers(watched => {
     cancel(); if (watched) return;
-    t = setTimeout(() => { t = null; if (!live.closed && live.hub.state === 'connected' && live.viewers() === 0) say('the e2ebot window was closed; run "npx e2ebot" to open it again'); }, ms);
+    t = setTimeout(() => { t = null; if (!live.closed && live.hub.state === 'connected' && live.viewers() === 0) say(`the e2ebot window was closed; ${how} to open it again`); }, ms);
     t.unref?.();
   });
   return () => { cancel(); offState(); offViewers(); };
@@ -57,11 +83,8 @@ export function autoOpen(live, { link, show, say = m => console.log('[e2ebot] ' 
         if (link) return say('--no-open: watch it with "npx e2ebot"');
         if (await live.waitViewer(viewerMs)) return say('the e2ebot window is already open: the run shows there');
         if (!streams()) return; // closing, or the run no longer streams: nothing to show
-        const r = await show();
-        if (r?.state === 'open') say('opened the e2ebot window');
-        else if (r?.url) say(`could not open the e2ebot window: ${scrubTicket(r.why)}\n[e2ebot] open this link once (single use, 60 s): ${r.url}`);
-        else say('the hub did not answer the window request; if no window shows up, run "npx e2ebot"');
-      } catch (e) { say(`could not open the e2ebot window: ${String(e?.message || e).split('\n')[0]}`); }
+        await showAndSay(show, say);
+      } catch {}
     })().finally(settle);
   };
   const stop = s => s === 'log-only' || s === 'closed';
