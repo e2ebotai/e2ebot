@@ -1,5 +1,6 @@
 // Shared by the CLI: ask the hub for the e2ebot UI window (the bare command and the runs).
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { connectHub } from './hub-auth.mjs';
 import { installChromium } from './app-window.mjs';
 
@@ -34,19 +35,34 @@ async function showAndSay(show, say, ok = 'opened the e2ebot window') {
 }
 
 /**
+ * True when this process is in the terminal's foreground job. A background job (`&`, or Ctrl-Z then `bg`) that reads the
+ * terminal is stopped by SIGTTIN, so it must not read. Fails closed (false) when `ps` cannot tell; Windows has no jobs.
+ */
+export function inForeground() {
+  if (process.platform === 'win32') return true;
+  try { return execFileSync('ps', ['-o', 'stat=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000 }).includes('+'); } catch { return false; }
+}
+
+/**
  * For `open` and `demo` in a terminal: each Enter on `input` opens the e2ebot window, or brings it to the front, while
- * the run streams to the hub. One request at a time; lines typed meanwhile are ignored. Returns a function that stops
+ * the run streams to the hub. One request at a time; lines typed meanwhile are ignored. It reads only while the process
+ * is in the foreground job, checked at start and after each SIGCONT (`fg`/`bg`). Returns a function that stops
  * listening and lets the process exit.
  */
-export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m), input = process.stdin }) {
-  let busy = false;
+export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m), input = process.stdin, foreground = inForeground, signals = process }) {
+  let busy = false, on = false;
   const onData = d => {
     if (busy || !/[\r\n]/.test(String(d)) || live.closed) return;
     if (live.hub.state !== 'connected') return say('not connected to the e2ebot hub; try again in a moment');
     busy = true; showAndSay(show, say, 'the e2ebot window is open').finally(() => { busy = false; });
   };
-  input.on('data', onData); input.resume?.(); input.unref?.();
-  return () => { input.off('data', onData); input.pause?.(); };
+  const detach = () => { if (on) { on = false; input.off('data', onData); input.pause?.(); } };
+  const check = () => {
+    if (!foreground()) return detach();
+    if (!on) { on = true; input.on('data', onData); input.resume?.(); input.unref?.(); }
+  };
+  check(); signals.on('SIGCONT', check);
+  return () => { signals.off('SIGCONT', check); detach(); };
 }
 
 /**

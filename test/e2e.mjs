@@ -819,7 +819,7 @@ sys.exit(os.waitpid(pid, 0)[1] >> 8)`;
     const x3 = await Promise.race([h3.exited, sleep(15000).then(() => null)]);
     await sleep(500);
     h3.leftover = kids3.filter(alive);
-    check('k enter: Ctrl-C on the pty stops the run ("stopped") and leaves nothing', !!x3 && h3.out.includes('stopped') && !h3.leftover.length, JSON.stringify(x3) + ' ' + h3.leftover + ' ' + h3.out.slice(-200));
+    check('k enter: Ctrl-C on the pty stops the run (exit 130, "stopped") and leaves nothing', x3?.code === 130 && h3.out.includes('stopped') && !h3.leftover.length, JSON.stringify(x3) + ' ' + h3.leftover + ' ' + h3.out.slice(-200));
     check('k enter: the hub (with its window) stops through /ctl and leaves nothing', await hubStop(dir2), 'pids ' + hubPids(dir2));
   } finally { await survivors('k', dir, [h1, h2, h3].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); if (h3 && !h3.exit) { for (const pid of descendants(h3.proc.pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} } try { h3.proc.kill('SIGKILL'); } catch {} } try { th?.kill('SIGKILL'); th2?.kill('SIGKILL'); } catch {} await reap(dir); await reap(dir2); }
 }

@@ -67,7 +67,7 @@ Options (only the `E2EBOT_*` names are read). Any unknown command or option prin
 | Option | Env | Meaning |
 |---|---|---|
 | `--block <rules>` | `E2EBOT_BLOCK` | Comma-separated URL prefixes whose pages are never streamed (e.g. your login page); the card header only names the origin and the rule. `/path` matches that path on any host. |
-| `--no-open` | `E2EBOT_OPEN=0` | `demo`, `open`, `run`: do not open the e2ebot window. `CI` sets it unless `E2EBOT_OPEN=1`. A run with `--no-ui` never opens it. |
+| `--no-open` | `E2EBOT_OPEN=0` | `demo`, `open`, `run`: do not open the e2ebot window by itself (Enter in the terminal still opens it). `CI` sets it unless `E2EBOT_OPEN=1`. A run with `--no-ui` never opens it. |
 | `--no-ui` | `E2EBOT_UI=0` | Do not stream to the e2ebot UI: the run keeps only its JSONL log. `E2EBOT_UI=1` streams even under `CI`. Under `CI` the default is off, unless `E2EBOT_OPEN=1` (a run that is enabled by other means). |
 | `--values` | `E2EBOT_VALUES=1` | Show typed field values in the event log (secret-looking fields stay masked). |
 | `--full-urls` | `E2EBOT_FULL_URLS=1` | Keep query strings and token-like fragments in URLs. |

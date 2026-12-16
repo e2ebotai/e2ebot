@@ -1416,7 +1416,7 @@ test('CLI: --no-open is accepted by demo, open and run (not before the command)'
     const r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re); assert.doesNotMatch(r.stderr, /unknown option/);
   }
   const r = await cli(['--no-open', 'demo']); assert.equal(r.status, 2); assert.match(r.stderr, /unknown option: --no-open/);
-  assert.match((await cli(['--help'])).stdout, /--no-open +Do not open the e2ebot window\. +Env: E2EBOT_OPEN=0 \(CI sets it\)/);
+  assert.match((await cli(['--help'])).stdout, /--no-open +Do not open the e2ebot window by itself \(Enter still does\)\. +Env: E2EBOT_OPEN=0 \(CI sets it\)/);
 });
 
 test('auto-open: the open rule (flag, E2EBOT_OPEN, CI)', async () => {
@@ -1470,14 +1470,27 @@ test('closed hint: only when the last viewer leaves a run that still streams', a
 test('enter shows: each Enter asks for the window once at a time, only while connected; stop detaches', async () => {
   const { enterShows } = await import('../src/cli-window.mjs');
   const { EventEmitter } = await import('node:events');
-  const input = new EventEmitter(), said = [], live = { closed: false, hub: { state: 'connected' } }; let shows = 0, release;
-  const stop = enterShows(live, { input, say: m => said.push(m), show: () => { shows++; return new Promise(r => { release = () => r({ state: 'open' }); }); } });
+  const input = new EventEmitter(), signals = new EventEmitter(), said = [], live = { closed: false, hub: { state: 'connected' } }; let shows = 0, release;
+  const stop = enterShows(live, { input, signals, foreground: () => true, say: m => said.push(m), show: () => { shows++; return new Promise(r => { release = () => r({ state: 'open' }); }); } });
   input.emit('data', 'abc'); assert.equal(shows, 0); // no Enter yet
   input.emit('data', '\n'); input.emit('data', '\n'); assert.equal(shows, 1); // one request at a time
   release(); await sleep(10); assert.deepEqual(said, ['the e2ebot window is open']);
   live.hub.state = 'connecting'; input.emit('data', '\n'); assert.equal(shows, 1); assert.match(said[1], /^not connected to the e2ebot hub/);
   live.hub.state = 'connected'; stop(); input.emit('data', '\n'); assert.equal(shows, 1); assert.equal(input.listenerCount('data'), 0);
-  live.closed = true; enterShows(live, { input, say: m => said.push(m), show: async () => { shows++; } }); input.emit('data', '\n'); assert.equal(shows, 1); // a closing run
+  assert.equal(signals.listenerCount('SIGCONT'), 0);
+  live.closed = true; enterShows(live, { input, signals, foreground: () => true, say: m => said.push(m), show: async () => { shows++; } }); input.emit('data', '\n'); assert.equal(shows, 1); // a closing run
+});
+
+test('enter shows: a background job never reads the terminal; SIGCONT checks again', async () => {
+  const { enterShows, inForeground } = await import('../src/cli-window.mjs');
+  const { EventEmitter } = await import('node:events');
+  const input = new EventEmitter(), signals = new EventEmitter(); let fg = false;
+  enterShows({ closed: false, hub: { state: 'connected' } }, { input, signals, foreground: () => fg, say: () => {}, show: async () => ({ state: 'open' }) });
+  assert.equal(input.listenerCount('data'), 0); // started with &
+  fg = true; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 1); // fg
+  signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 1); // no double listener
+  fg = false; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 0); // Ctrl-Z then bg
+  assert.equal(typeof inForeground(), 'boolean');
 });
 
 test('auto-open: a run that streams nothing settles at once and prints nothing', async () => {

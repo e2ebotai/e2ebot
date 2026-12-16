@@ -28,7 +28,7 @@ Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
                      streamed, e.g. login pages; the card header only names the origin and the rule.
                      Added to E2EBOT_BLOCK.
-  --no-open          Do not open the e2ebot window.  Env: E2EBOT_OPEN=0 (CI sets it)
+  --no-open          Do not open the e2ebot window by itself (Enter still does).  Env: E2EBOT_OPEN=0 (CI sets it)
   --no-ui            Do not stream to the e2ebot UI; keep only the JSONL log.
                                                                          Env: E2EBOT_UI=0 (CI sets it)
   --values           Show typed field values in the event log (secret-looking fields stay masked).
