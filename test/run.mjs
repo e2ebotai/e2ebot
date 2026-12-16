@@ -1416,7 +1416,7 @@ test('CLI: --no-open is accepted by demo, open and run (not before the command)'
     const r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re); assert.doesNotMatch(r.stderr, /unknown option/);
   }
   const r = await cli(['--no-open', 'demo']); assert.equal(r.status, 2); assert.match(r.stderr, /unknown option: --no-open/);
-  assert.match((await cli(['--help'])).stdout, /--no-open +Do not open the e2ebot window by itself \(Enter still does\)\. +Env: E2EBOT_OPEN=0 \(CI sets it\)/);
+  assert.match((await cli(['--help'])).stdout, /--no-open +Do not open the e2ebot window by itself \(open, demo: Enter does\)\. +Env: E2EBOT_OPEN=0 \(CI sets it\)/);
 });
 
 test('auto-open: the open rule (flag, E2EBOT_OPEN, CI)', async () => {
@@ -1482,7 +1482,7 @@ test('enter shows: each Enter asks for the window once at a time, only while con
 });
 
 test('enter shows: a background job never reads the terminal; SIGCONT checks again', async () => {
-  const { enterShows, inForeground } = await import('../src/cli-window.mjs');
+  const { enterShows, terminalJob } = await import('../src/cli-window.mjs');
   const { EventEmitter } = await import('node:events');
   const input = new EventEmitter(), signals = new EventEmitter(); let fg = false;
   enterShows({ closed: false, hub: { state: 'connected' } }, { input, signals, foreground: () => fg, say: () => {}, show: async () => ({ state: 'open' }) });
@@ -1490,7 +1490,22 @@ test('enter shows: a background job never reads the terminal; SIGCONT checks aga
   fg = true; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 1); // fg
   signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 1); // no double listener
   fg = false; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 0); // Ctrl-Z then bg
-  assert.equal(typeof inForeground(), 'boolean');
+  assert.ok([null, 'bg'].includes(terminalJob())); // no terminal under the test runner
+  const path0 = process.env.PATH; process.env.PATH = '/nonexistent';
+  try { assert.equal(terminalJob(), null); } finally { process.env.PATH = path0; } // no ps: cannot tell
+});
+
+test('enter shows: fg of a running job (no SIGCONT) is caught by the poll', async () => {
+  const { enterShows } = await import('../src/cli-window.mjs');
+  const { EventEmitter } = await import('node:events');
+  const input = new EventEmitter(), signals = new EventEmitter(); let fg = false, checks = 0;
+  const stop = enterShows({ closed: false, hub: { state: 'connected' } }, { input, signals, every: 20, foreground: () => { checks++; return fg; }, say: () => {}, show: async () => ({ state: 'open' }) });
+  assert.equal(input.listenerCount('data'), 0);
+  fg = true; await new Promise(r => setTimeout(r, 80));
+  assert.equal(input.listenerCount('data'), 1);
+  const n = checks; await new Promise(r => setTimeout(r, 80)); assert.equal(checks, n); // no poll while it reads
+  fg = false; signals.emit('SIGCONT'); assert.equal(input.listenerCount('data'), 0);
+  stop(); const m = checks; await new Promise(r => setTimeout(r, 80)); assert.equal(checks, m); // stop ends the poll
 });
 
 test('auto-open: a run that streams nothing settles at once and prints nothing', async () => {

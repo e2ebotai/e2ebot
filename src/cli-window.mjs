@@ -35,34 +35,42 @@ async function showAndSay(show, say, ok = 'opened the e2ebot window') {
 }
 
 /**
- * True when this process is in the terminal's foreground job. A background job (`&`, or Ctrl-Z then `bg`) that reads the
- * terminal is stopped by SIGTTIN, so it must not read. Fails closed (false) when `ps` cannot tell; Windows has no jobs.
+ * 'fg' when this process is in the terminal's foreground job, 'bg' when it is not, null when `ps` cannot tell (no `ps`,
+ * or one without `tpgid`, such as BusyBox). A background job (`&`, or Ctrl-Z then `bg`) that reads the terminal is
+ * stopped by SIGTTIN, so it must not read. Windows has no jobs.
  */
-export function inForeground() {
-  if (process.platform === 'win32') return true;
-  try { return execFileSync('ps', ['-o', 'stat=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000 }).includes('+'); } catch { return false; }
+export function terminalJob() {
+  if (process.platform === 'win32') return 'fg';
+  try {
+    const [pgid, tpgid] = execFileSync('ps', ['-o', 'pgid=,tpgid=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim().split(/\s+/).map(Number);
+    return pgid > 0 && Number.isInteger(tpgid) ? (pgid === tpgid ? 'fg' : 'bg') : null;
+  } catch { return null; }
 }
 
 /**
  * For `open` and `demo` in a terminal: each Enter on `input` opens the e2ebot window, or brings it to the front, while
  * the run streams to the hub. One request at a time; lines typed meanwhile are ignored. It reads only while the process
- * is in the foreground job, checked at start and after each SIGCONT (`fg`/`bg`). Returns a function that stops
- * listening and lets the process exit.
+ * is in the foreground job: checked at start, on each SIGCONT (Ctrl-Z then `bg`/`fg`) and every `every` ms while it does
+ * not read (`fg` of a running job sends no signal). Returns a function that stops listening and lets the process exit.
  */
-export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m), input = process.stdin, foreground = inForeground, signals = process }) {
-  let busy = false, on = false;
+export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m), input = process.stdin, foreground = () => terminalJob() === 'fg', signals = process, every = 1000 }) {
+  let busy = false, on = false, poll = null;
   const onData = d => {
     if (busy || !/[\r\n]/.test(String(d)) || live.closed) return;
     if (live.hub.state !== 'connected') return say('not connected to the e2ebot hub; try again in a moment');
     busy = true; showAndSay(show, say, 'the e2ebot window is open').finally(() => { busy = false; });
   };
-  const detach = () => { if (on) { on = false; input.off('data', onData); input.pause?.(); } };
   const check = () => {
-    if (!foreground()) return detach();
-    if (!on) { on = true; input.on('data', onData); input.resume?.(); input.unref?.(); }
+    if (foreground()) {
+      clearInterval(poll); poll = null;
+      if (!on) { on = true; input.on('data', onData); input.resume?.(); input.unref?.(); }
+      return;
+    }
+    if (on) { on = false; input.off('data', onData); input.pause?.(); }
+    if (!poll) { poll = setInterval(check, every); poll.unref?.(); }
   };
   check(); signals.on('SIGCONT', check);
-  return () => { signals.off('SIGCONT', check); detach(); };
+  return () => { signals.off('SIGCONT', check); clearInterval(poll); poll = null; if (on) { on = false; input.off('data', onData); input.pause?.(); } };
 }
 
 /**

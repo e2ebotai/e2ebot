@@ -7,7 +7,7 @@ import { liveView, launchChromium, launchPersistentChromium, mergeOptions, split
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
 import { cleanUrl } from '../src/attach.mjs';
 import { connectHub } from '../src/hub-auth.mjs';
-import { noWindow, askHub, showWindow, autoOpen, closedHint, enterShows, scrubTicket } from '../src/cli-window.mjs';
+import { noWindow, askHub, showWindow, autoOpen, closedHint, enterShows, terminalJob, scrubTicket } from '../src/cli-window.mjs';
 import { spawnDetached } from '../src/single-instance.mjs';
 import { stateDir, trustedDir } from '../src/state-files.mjs';
 
@@ -28,7 +28,7 @@ Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never
                      streamed, e.g. login pages; the card header only names the origin and the rule.
                      Added to E2EBOT_BLOCK.
-  --no-open          Do not open the e2ebot window by itself (Enter still does).  Env: E2EBOT_OPEN=0 (CI sets it)
+  --no-open          Do not open the e2ebot window by itself (open, demo: Enter does).  Env: E2EBOT_OPEN=0 (CI sets it)
   --no-ui            Do not stream to the e2ebot UI; keep only the JSONL log.
                                                                          Env: E2EBOT_UI=0 (CI sets it)
   --values           Show typed field values in the event log (secret-looking fields stay masked).
@@ -211,7 +211,7 @@ try {
   if (closing) await closing;
   const showIt = focus => showWindow(trustedDir(stateDir()), m => console.log('[e2ebot] ' + m), focus);
   // In a terminal, Enter opens the window again (not for `run`: its script may read stdin).
-  const keys = !view.live.closed && cmd !== 'run' && process.stdin.isTTY && view.live.hub.state !== 'log-only';
+  const keys = !view.live.closed && cmd !== 'run' && process.stdin.isTTY && view.live.hub.state !== 'log-only' && terminalJob() !== null;
   if (keys) enterShows(view.live, { show: () => showIt(true) });
   if (!view.live.closed) closedHint(view.live, undefined, 1000, keys ? 'press Enter' : undefined);
   const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showIt(false) });
