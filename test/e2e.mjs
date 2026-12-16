@@ -754,10 +754,10 @@ async function scenarioHub() {
     await waitFor(() => /streaming 1 tab/.test(hS.out), 60000, 100);
     const uddS = userDataDir(portS), kids = descendants(hS.proc.pid);
     // the second signal goes once the first one printed "stopped" (two back-to-back kills can merge into one)
-    hS.proc.kill('SIGINT'); while (!/stopped/.test(hS.out) && !hS.exit) await new Promise(r => setImmediate(r)); hS.proc.kill('SIGINT');
+    hS.proc.kill('SIGINT'); while (!/^\[e2ebot\] stopped$/m.test(hS.out) && !hS.exit) await new Promise(r => setImmediate(r)); hS.proc.kill('SIGINT');
     const xS = await Promise.race([hS.closed, sleep(20000).then(() => null)]); await sleep(500); await hubStop(dirS);
     const left = kids.filter(alive);
-    check('j cdp 7: a second SIGINT right after "stopped" exits 130 with "stopped", no "forced exit", port closed, temp dir gone, nothing left', xS?.code === 130 && /stopped/.test(hS.out) && !/forced exit/.test(hS.out) && !await portOpen(portS) && !!uddS && !fs.existsSync(uddS) && left.length === 0, JSON.stringify(xS) + ' ' + uddS + ' ' + left + hS.out.slice(-200));
+    check('j cdp 7: a second SIGINT right after "stopped" exits 130 with "stopped", no "forced exit", port closed, temp dir gone, nothing left', xS?.code === 130 && /^\[e2ebot\] stopped$/m.test(hS.out) && !/forced exit/.test(hS.out) && !await portOpen(portS) && !!uddS && !fs.existsSync(uddS) && left.length === 0, JSON.stringify(xS) + ' ' + uddS + ' ' + left + hS.out.slice(-200));
   } catch (e) { check('j cdp 7: the case runs to the end', false, String(e).slice(0, 300)); } finally { await survivors('cdp echo', dirS, [hS], [portS]); await stop(hS).catch(() => {}); await reap(dirS); }
   // --profile with --cdp-port: Chromium uses that dir and the run does not remove it
   const dirP = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), profP = path.join(dirP, 'myprofile'), cdpP = await freePort();
