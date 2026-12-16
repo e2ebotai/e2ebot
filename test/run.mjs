@@ -1399,6 +1399,9 @@ test('CLI: help, version, errors', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   let r = await cli(['--help']); assert.equal(r.status, 0); assert.match(r.stdout, /Usage:/);
   r = await cli(['-v']); assert.equal(r.status, 0); assert.equal(r.stdout.trim(), pkg.version);
+  for (const [args, re] of [[['open', '--cdp-port', '0', 'http://127.0.0.1:1/'], /--cdp-port needs a port from 1 to 65535/], [['open', '--cdp-port', 'x', 'http://127.0.0.1:1/'], /--cdp-port needs a port from 1 to 65535/], [['run', '--cdp-port', '9', 'x.mjs'], /--cdp-port works only with open/], [['demo', '--cdp-port', '9'], /--cdp-port works only with open/], [['--cdp-port', '9'], /--cdp-port works only with open/]]) {
+    r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re);
+  }
   r = await cli(['--values']); assert.equal(r.status, 2); assert.match(r.stderr, /only --no-open and --port/); // bare command: any other known option
   for (const [args, re] of [[['watch'], /unknown command: watch/], [['nope'], /unknown command: nope/], [['open', '--port', '1', 'http://127.0.0.1:1/'], /unknown option: --port/], [['run', '--bogus', 'x.mjs'], /unknown option: --bogus/], [['--bogus'], /unknown option: --bogus/], [['stop', '--bogus'], /unknown option: --bogus/], [['stop', '--no-open'], /unknown option: --no-open/], [['stop', '--port', '1'], /unknown option: --port/], [['watch', '--help'], /unknown command: watch/], [['--no-open', 'demo', '--help'], /unknown option: --no-open/], [['--bogus', '--version'], /unknown option: --bogus/], [['nope', '-h'], /unknown command: nope/]]) {
     r = await cli(args); assert.equal(r.status, 2, args.join(' ')); assert.match(r.stderr, re); assert.match(r.stderr, /Usage:\n/, 'the full help follows'); assert.equal(r.stdout, '');

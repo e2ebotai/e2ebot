@@ -2,6 +2,8 @@
 // e2ebot CLI: stream headless Chromium tabs to the e2ebot UI (through a local hub).
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import net from 'node:net';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { liveView, launchChromium, launchPersistentChromium, mergeOptions, splitList, parsePort } from '../src/index.mjs';
 import { startHub, readHubInfo, HubBusyError, HubRefusedError } from '../src/hub.mjs';
@@ -40,6 +42,8 @@ Options:
                                                                          Env: E2EBOT_INTERACTIVE=1
   --profile <dir>    Keep cookies and logins in this folder between runs (headless persistent Chromium profile).
                      Use a dedicated folder, never your everyday Chrome profile.   Env: E2EBOT_PROFILE
+  --cdp-port <n>     open: let other processes drive the browser over CDP on 127.0.0.1:<n> (Playwright
+                     connectOverCDP). Any local process can then drive it.
   -v, --version
   -h, --help
 
@@ -79,6 +83,7 @@ function parse(argv) {
     else if (k === '--state-dir') o.stateDir = val();
     else if (k === '--replaces') o.replaces = val();
     else if (k === '--profile') o.profile = val();
+    else if (k === '--cdp-port') { try { o.cdpPort = parsePort(val()); if (!o.cdpPort) throw 0; } catch { fail('--cdp-port needs a port from 1 to 65535'); } }
     else if (k === '--no-open' && inline === undefined) { o.open = false; if (!RUNS.includes(o.positionals[0])) o.badFlag ??= a; }
     else if (k === '--values' && inline === undefined) o.values = true;
     else if (k === '--full-urls' && inline === undefined) o.fullUrls = true;
@@ -103,6 +108,7 @@ if (cmd === 'stop' && pos.length) fail('stop takes no arguments');
 if (cmd === 'open' && !pos.length) fail('open needs at least one URL');
 if (cmd === 'run' && pos.length !== 1) fail('run needs a script: npx e2ebot run <script.mjs> [args...]');
 if (o.portBad) fail(o.portBad);
+if (o.cdpPort !== undefined && cmd !== 'open') fail('--cdp-port works only with open');
 // ---- hub: the internal server, `stop` and the bare command --------------------------------------------------------------------------------
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -134,7 +140,7 @@ if (cmd === '__hub-serve') {
   console.log(`[e2ebot] hub stopped (pid ${pid})`); process.exit(0);
 } else if (!cmd) {
   // ---- bare command: the UI window of the hub --------------------------------------------------------------------------
-  if (o.block.length || ['ui', 'values', 'fullUrls', 'interactive', 'profile', 'stateDir', 'replaces'].some(k => o[k] !== undefined)) fail('with no command only --no-open and --port are accepted');
+  if (o.block.length || ['ui', 'values', 'fullUrls', 'interactive', 'profile', 'cdpPort', 'stateDir', 'replaces'].some(k => o[k] !== undefined)) fail('with no command only --no-open and --port are accepted');
   // Link mode: --no-open, E2EBOT_OPEN=0 or CI print a single-use link; E2EBOT_OPEN=1 (without --no-open) wins over CI.
   const link = noWindow({ noOpen: o.open === false });
   const dir = trustedDir(stateDir(), { create: true });
@@ -169,10 +175,11 @@ if (cmd === 'run') {
   catch (e) { fail(`script not readable: ${pos[0]} (${e.code || e.message})`); }
   scriptUrl = pathToFileURL(file).href;
 }
+const persistent = !!(opts.profile || o.cdpPort);
 const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
 
 // Resources are released in reverse order; the live view closes first so the UI sees the run end at once.
-let demo = null, browser = null, browserStart = null, view = null, viewStart = null, closing = null;
+let cdpDir = null, demo = null, browser = null, browserStart = null, view = null, viewStart = null, closing = null;
 const startup = new AbortController(); // a signal during liveView() start-up makes it close its server itself
 function shutdown(code) {
   if (code >= 128 && !closing) console.log('[e2ebot] stopped');
@@ -184,7 +191,8 @@ function shutdown(code) {
     // On a loaded machine Chromium can take 10 s or more to exit after a graceful close. Wait 2 s (a persistent profile
     // 6 s, so it can flush to disk), then go on: Playwright's own exit handler kills the browser and removes its temp dir.
     const b = browser ?? await browserStart?.catch(() => null);
-    if (b) await Promise.race([b.close().catch(() => {}), new Promise(r => setTimeout(r, opts.profile ? 6000 : 2000).unref())]);
+    if (b) await Promise.race([b.close().catch(() => {}), new Promise(r => setTimeout(r, persistent ? 6000 : 2000).unref())]);
+    if (cdpDir) fs.rmSync(cdpDir, { recursive: true, force: true });
     await demo?.stop().catch(() => {});
     process.exit(code);
   })();
@@ -200,11 +208,22 @@ try {
   // shutdown() closes it. The CLI browser renders at 2x (frames up to 2x the CSS viewport; the CSS viewport and click geometry stay the same).
   const launchOpts = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, args: ['--force-device-scale-factor=2'] };
   // With a profile the context is the browser (closing it closes Chromium) and its blank first page is reused.
-  browserStart = opts.profile ? launchPersistentChromium(opts.profile, launchOpts) : launchChromium(launchOpts);
+  let profileDir = opts.profile;
+  if (o.cdpPort) {
+    await new Promise((res, rej) => { const s = net.createServer(); s.once('error', e => rej(e.code === 'EADDRINUSE' ? new Error(`--cdp-port ${o.cdpPort}: the port is in use`) : e)); s.listen(o.cdpPort, '127.0.0.1', () => s.close(res)); });
+    if (!profileDir) profileDir = cdpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-cdp-'));
+    launchOpts.args.push(`--remote-debugging-port=${o.cdpPort}`, '--remote-debugging-address=127.0.0.1');
+  }
+  browserStart = persistent ? launchPersistentChromium(profileDir, launchOpts) : launchChromium(launchOpts);
   browser = await browserStart;
   if (closing) await closing;
-  const context = opts.profile ? browser : await browser.newContext();
-  const firstPage = async () => (opts.profile && context.pages()[0]) || context.newPage();
+  if (o.cdpPort) {
+    let up = false;
+    for (const t = Date.now(); !up && Date.now() - t < 5000; ) { up = await fetch(`http://127.0.0.1:${o.cdpPort}/json/version`).then(r => r.ok, () => false); if (!up) await wait(100); }
+    if (!up) throw new Error(`Chromium did not open the CDP port ${o.cdpPort}`);
+  }
+  const context = persistent ? browser : await browser.newContext();
+  const firstPage = async () => (persistent && context.pages()[0]) || context.newPage();
   // liveView() adds E2EBOT_BLOCK itself: pass only the CLI rules (and the demo's login page).
   viewStart = liveView(context, { ui: o.ui, values: o.values ?? (demo ? true : undefined), fullUrls: o.fullUrls, interactive, block: [...o.block, ...(demo ? demo.block : [])], signal: startup.signal });
   view = await viewStart;
@@ -218,13 +237,14 @@ try {
   const raise = !!process.stdin.isTTY;
   const auto = view.live.closed ? null : autoOpen(view.live, { link: noWindow({ noOpen: o.open === false }), show: () => showIt(raise), raise });
 
-  if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: opts.profile ? context.pages()[0] : undefined });
+  if (cmd === 'demo') await demo.scenario(context, { interactive: view.live.interactive, live: view.live, firstPage: persistent ? context.pages()[0] : undefined });
   else if (cmd === 'open') {
     for (const [i, url] of urls.entries()) {
       const failed = await (await (i === 0 ? firstPage() : context.newPage())).goto(url).then(() => null, e => e);
       const shown = cleanUrl(url, opts.fullUrls);
       console.log('[e2ebot] ' + (failed ? `could not load ${shown}: ${scrubTicket(failed.message.split('\n')[0].replace(/ at \S+$/, ''))}` : `loaded ${shown}`));
     }
+    if (o.cdpPort) console.log(`[e2ebot] CDP endpoint http://127.0.0.1:${o.cdpPort} (connectOverCDP; every tab it opens streams too; any local process can drive this browser)`);
     await Promise.race([auto?.done, wait(15000)]);
     const n = context.pages().length;
     console.log(`[e2ebot] streaming ${n} ${n === 1 ? 'tab' : 'tabs'}; ${keys ? 'press Enter to show the e2ebot window, Ctrl-C to stop' : 'press Ctrl-C to stop'}`);

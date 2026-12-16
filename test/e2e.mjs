@@ -709,6 +709,55 @@ async function scenarioHub() {
     const x5 = await Promise.race([h5.exited, sleep(30000).then(() => null)]);
     check('j hub case 5: the script ends with exit 0, no survivor, no forced kill', x5?.code === 0 && hubPids(dir5).length === 0 && !hubInfo(dir5)?.pid, JSON.stringify(x5) + h5.out.slice(-200));
   } finally { await survivors('case 5', dir5, [h5]); await stop(h5).catch(() => {}); await reap(dir5); }
+  // open --cdp-port: a Playwright client over CDP adds tabs; the run keeps streaming; the port is exclusive; SIGINT cleans up
+  const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const userDataDir = port => { try { for (const l of execFileSync('ps', ['-axo', 'args=']).toString().split('\n')) { if (l.includes(`--remote-debugging-port=${port}`)) { const m = l.match(/--user-data-dir=(\S+)/); if (m) return m[1]; } } } catch {} return null; };
+  const jrows = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+  const dirC = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), logC = path.join(dirC, 'run.jsonl'), cdpPort = await freePort();
+  const hC = cli(['open', '--no-open', '--cdp-port', String(cdpPort), '--block', '/login', P('/static')], { env: { ...HUB_ENV(dirC), E2EBOT_LOG: logC } }); let hC2, cb;
+  try {
+    const line = await waitFor(() => hC.out.match(/\[e2ebot\] CDP endpoint http:\/\/127\.0\.0\.1:\d+ \(connectOverCDP[^\n]*/)?.[0], 60000, 100);
+    const streamed = await waitFor(() => /streaming 1 tab; press Ctrl-C to stop/.test(hC.out), 30000, 100);
+    check('j cdp 5: the CDP endpoint line is printed after "loaded" and the "streaming 1 tab" line still follows', !!line && line.includes(`127.0.0.1:${cdpPort} `) && !!streamed && hC.out.indexOf('loaded') < hC.out.indexOf('CDP endpoint') && hC.out.indexOf('CDP endpoint') < hC.out.indexOf('streaming 1 tab'), hC.out.slice(-300));
+    console.log('   ' + line);
+    const lsof = execFileSync('lsof', ['-nP', `-iTCP:${cdpPort}`, '-sTCP:LISTEN', '-Fn']).toString().split('\n').filter(l => l.startsWith('n'));
+    check('j cdp 1: the CDP port listens on 127.0.0.1 only (lsof)', lsof.length >= 1 && lsof.every(l => l === `n127.0.0.1:${cdpPort}`), JSON.stringify(lsof));
+    const udd = userDataDir(cdpPort);
+    check('j cdp: the temp profile dir is found (Chromium --user-data-dir) and exists while the run lives', !!udd && /e2ebot-cdp-/.test(udd) && fs.existsSync(udd), String(udd));
+    cb = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
+    const pg = await cb.contexts()[0].newPage(); await pg.goto(P('/slow'));
+    const seen = await waitFor(() => jrows(logC).some(r => r.type === 'tab' && r.tab?.url === P('/slow')), 10000, 200);
+    check('j cdp: a tab opened by the CDP client reaches the JSONL log', !!seen, JSON.stringify(jrows(logC).filter(r => r.type === 'tab').map(r => r.tab.url)));
+    const pb = await cb.contexts()[0].newPage(); await pb.goto(P('/login?cdp=1'));
+    const blk = await waitFor(() => jrows(logC).some(r => r.type === 'blocked'), 10000, 200);
+    check('j cdp 3: --block applies to a CDP client tab: a blocked row, and no tab row with the blocked URL', !!blk && !jrows(logC).some(r => r.type === 'tab' && /\/login/.test(r.tab?.url || '')), JSON.stringify(jrows(logC).filter(r => r.type === 'blocked')).slice(0, 300));
+    const own = await cb.newContext(); const po = await own.newPage(); await po.goto(P('/click'));
+    const ownSeen = await waitFor(() => jrows(logC).some(r => r.type === 'tab' && r.tab?.url === P('/click')), 10000, 200);
+    check('j cdp 4: a page in a context the client creates itself DOES get a tab row within 10 s', !!ownSeen, JSON.stringify(jrows(logC).filter(r => r.type === 'tab').map(r => r.tab.url)).slice(0, 300));
+    const nb = jrows(logC).filter(r => r.type === 'blocked').length, pc = await own.newPage(); await pc.goto(P('/login?own=1'));
+    const ownBlk = await waitFor(() => jrows(logC).filter(r => r.type === 'blocked').length > nb, 10000, 200);
+    check('j cdp 4b: --block applies in a client-created context: a new blocked row, and no tab row with the blocked URL', !!ownBlk && !jrows(logC).some(r => r.type === 'tab' && /\/login/.test(r.tab?.url || '')), JSON.stringify(jrows(logC).filter(r => r.type === 'blocked')).slice(0, 300));
+    await cb.close(); cb = null;
+    const sizeC = () => { try { return fs.statSync(logC).size; } catch { return 0; } }, s0 = sizeC();
+    hC2 = cli(['open', '--no-open', '--cdp-port', String(cdpPort), P('/static')], { env: { ...HUB_ENV(dirC), E2EBOT_LABEL: 'cdp-second' } });
+    const x2 = await hC2.exited; await sleep(500);
+    check('j cdp 6: a second open on the same port exits 1 with "the port is in use" and leaves nothing running', x2.code === 1 && /--cdp-port \d+: the port is in use/.test(hC2.out) && descendants(hC2.proc.pid).length === 0 && !alive(hC2.proc.pid), JSON.stringify(x2) + hC2.out.slice(-200));
+    await sleep(500);
+    check('j cdp: the first run keeps streaming after the client disconnects and after the refused second run', !hC.exit && !!(await fetch(`http://127.0.0.1:${cdpPort}/json/version`).then(r => r.ok, () => false)) && sizeC() >= s0, 'size ' + s0 + ' -> ' + sizeC());
+    const xC = await stop(hC); await hubStop(dirC); hC.leftover = hC.leftover.filter(alive);
+    check('j cdp: SIGINT exits 130, the port closes, nothing is left', xC?.code === 130 && !hC.forced && !await portOpen(cdpPort) && hC.leftover.length === 0, JSON.stringify(xC) + ' ' + hC.leftover);
+    check('j cdp: the temp profile dir is gone after SIGINT', !!udd && !fs.existsSync(udd), String(udd));
+  } finally { try { await cb?.close(); } catch {} await survivors('cdp', dirC, [hC, hC2].filter(Boolean), [cdpPort]); for (const r of [hC, hC2]) if (r) await stop(r).catch(() => {}); await reap(dirC); }
+  // --profile with --cdp-port: Chromium uses that dir and the run does not remove it
+  const dirP = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), profP = path.join(dirP, 'myprofile'), cdpP = await freePort();
+  const hP = cli(['open', '--no-open', '--cdp-port', String(cdpP), '--profile', profP, P('/static')], { env: HUB_ENV(dirP) });
+  try {
+    await waitFor(() => /streaming 1 tab/.test(hP.out), 60000, 100);
+    const uddP = userDataDir(cdpP), rp = d => { try { return fs.realpathSync(d); } catch { return d; } };
+    check('j cdp 2: with --profile the Chromium --user-data-dir is that dir', !!uddP && rp(uddP) === rp(profP), `${uddP} vs ${profP}`);
+    const xP = await stop(hP); await hubStop(dirP); hP.leftover = hP.leftover.filter(alive);
+    check('j cdp 2: SIGINT exits 130 and the --profile dir is NOT removed', xP?.code === 130 && fs.existsSync(profP) && hP.leftover.length === 0 && !await portOpen(cdpP), JSON.stringify(xP) + ' ' + fs.existsSync(profP));
+  } finally { await survivors('cdp profile', dirP, [hP], [cdpP]); await stop(hP).catch(() => {}); await reap(dirP); }
   // 8 tabs: every tab keeps a frame floor and a bounded gap
   const dir6 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), h6 = cli(['open', ...Array(8).fill(P('/slow'))], { env: HUB_ENV(dir6) });
   let u6, d6;
