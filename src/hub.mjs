@@ -148,7 +148,8 @@ export async function startHub({ dir = stateDir(), port = HUB_PORT, replaces, pi
     const listen = p => new Promise((res, rej) => { const onErr = e => rej(e); server.once('error', onErr); server.listen(p, '127.0.0.1', () => { server.off('error', onErr); res(); }); });
     try { await listen(port); } catch (e) { if (e.code !== 'EADDRINUSE') throw e; await listen(0); }
     bound = server.address().port;
-    window = createAppWindow({ dir: real, origin: 'http://127.0.0.1:' + bound, mintTicket: sockets.mintTicket, ..._window });
+    // Closing the window stops a hub that serves no run; with runs it stays, so their stream goes on.
+    window = createAppWindow({ dir: real, origin: 'http://127.0.0.1:' + bound, mintTicket: sockets.mintTicket, onClosed: () => { if (!sockets.hasRuns()) close('close'); }, ..._window });
     writePrivateJson(info, { app: APP, pid: process.pid, port: bound, key: key.toString('base64url'), version: VERSION, proto: HUB_PROTO, generation });
   } catch (e) {
     // The lock is released even when another cleanup step throws.

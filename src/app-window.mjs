@@ -47,8 +47,8 @@ const CHANNELS = [undefined, 'chrome', 'msedge'];
 const TERMINAL = 'hub-auth'; // the dashboard's state when its view expired
 
 /** `show(focus)` opens the window (or reuses it) and resolves `{ state: 'open' }` or `{ state: 'failed', why, url }`. */
-export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openUrl, headless = false, launch = launchPersistentChromium, platform = process.platform }) {
-  let cur = null, live = null, closing = Promise.resolve(); // cur: the launch promise; live: { ctx, page, drop } of the open window
+export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openUrl, headless = false, launch = launchPersistentChromium, platform = process.platform, onClosed = () => {} }) {
+  let cur = null, live = null, closing = Promise.resolve(), quitting = false; // onClosed: the shown window went away without close() (its X, a crash) // cur: the launch promise; live: { ctx, page, drop } of the open window
   const link = () => origin + '/#t=' + mintTicket();
 
   async function attempt(channel) {
@@ -71,15 +71,26 @@ export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openU
         if (/^https?:/.test(url)) open(url);
         return route.fulfill({ status: 204 }); // no navigation happens: the page keeps its document
       });
+      // The Dock icon (macOS reopen) and Cmd+N open a tabbed window with no opener: close it at its first CDP event,
+      // before it paints, instead of after its load like a popup below. The UI opens no popups of its own.
+      const cdp = await ctx.newCDPSession(page);
+      let found = false; // discovery reports the targets that already exist first: never close those
+      cdp.on('Target.targetCreated', ({ targetInfo: t }) => {
+        if (found && t.type === 'page' && !t.openerId) cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+      });
+      await cdp.send('Target.setDiscoverTargets', { discover: true });
+      found = true;
       ctx.on('page', async p => { // a popup is closed after its first request went through the route above
         if (p === page) return;
         await p.waitForLoadState('domcontentloaded').catch(() => {});
         p.close().catch(() => {}); page.bringToFront().catch(() => {});
       });
       for (const p of ctx.pages()) if (p !== page) p.close().catch(() => {});
-      page.on('close', me.drop); ctx.on('close', me.drop);
+      const lost = () => { const was = live === me && me.up; me.drop(); if (was && !quitting) onClosed(); };
+      page.on('close', lost); ctx.on('close', lost);
       live = me;
       await page.goto(origin + '/#t=' + mintTicket());
+      me.up = true;
       return me;
     } catch (e) { await ctx.close().catch(() => {}); throw e; }
   }
@@ -106,6 +117,6 @@ export function createAppWindow({ dir, origin, mintTicket, openUrl: open = openU
         return { state: 'open' };
       } catch (e) { return { state: 'failed', why: String(e?.message ?? e).split('\n')[0].slice(0, 200), url: link() }; }
     },
-    async close() { try { await cur; } catch {} await live?.drop(); await closing; },
+    async close() { quitting = true; try { await cur; } catch {} await live?.drop(); await closing; },
   };
 }

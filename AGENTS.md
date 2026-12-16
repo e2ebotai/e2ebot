@@ -26,7 +26,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
   (or set `E2EBOT_OPEN=0`) unless the person asked for the window. Do not pass `--port`: it is an unknown option (exit 2). `E2EBOT_PORT` is not read. Any unknown command or option prints the help on stderr and exits 2.
 - Every run connects to one local hub (state dir `~/.e2ebot`, `E2EBOT_STATE_DIR` moves it). The first run starts it in
   the background when none runs. The hub **outlives the run** and exits by itself after 10 minutes with no runs and no
-  viewers. A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log.
+  viewers. Closing the e2ebot window stops it at once when no run is connected; with runs it stays. A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log.
   `E2EBOT_HUB_PORT` (default 3223, `0` = any free port) is read only by the hub a run starts: set it only in tests.
 - Bare `npx e2ebot`, and `stop` talk to the hub; `--no-ui` keeps a run off it. Only the library and the Playwright Test fixtures never open the window.
 - A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects, then one of `opened the e2ebot window`,
@@ -102,7 +102,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
 | `src/` | library: `index.mjs` (`liveView`, `launchChromium`, `launchPersistentChromium`, `mergeOptions`), `attach.mjs` (CDP screencast, blocking, URL/title cleaning), `app-window.mjs` (the hub's UI window: Playwright Chromium app window, navigation lock, `show`), `cli-window.mjs` (the open rule and the window request shared by the bare command and the runs), `hub-client.mjs` (the run side of the hub: connect, start a hub, relay wire, back-pressure, tab privacy filter), `run-control.mjs` (leases, the cleanup barrier, input checks), `run-state.mjs` (tabs, events, JSONL log), `hub.mjs`, `hub-auth.mjs`, `hub-ws.mjs`, `hub-relay.mjs`, `hub-lock.mjs` (the hub: lock, key file, Host/Origin/ticket checks, relay), `legacy-env.mjs` (old `E2E_BOT_*` names), `tap.js` (in-page event tap), `test.mjs` (Playwright Test fixtures), `index.d.ts`, `test.d.ts` |
 | `packages/test/` | `@e2ebot/test`: re-exports `e2ebot/test`; same version as `e2ebot`, which it pins (bump both together, publish `e2ebot` first) |
 | `src/ui/` | the UI (static files served by the hub, shown in the app window); `app-icon.png` is the macOS Dock icon, read from disk by `app-window.mjs`, never served |
-| `site/` | the landing page at https://e2ebot.ai (static): `index.html`, `landing.css`, `landing.js`, `404.html`, `favicon.svg`, `_headers` (CSP), `_redirects` |
+| `site/` | the landing page at https://e2ebot.ai (static): `index.html`, `landing.css`, `landing.js`, `404.html`, `favicon.svg`, `_headers` (CSP) |
 | `demo/demo.mjs` | local test pages and the scenario of `npx e2ebot demo` |
 | `test/run.mjs` | test suite |
 

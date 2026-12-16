@@ -214,5 +214,5 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     for (const c of all) c.ws.terminate();
   }
 
-  return { upgrade, shutdown, mintTicket, isActive: () => authed.run > 0 || authed.ui > 0 || performance.now() < hold };
+  return { upgrade, shutdown, mintTicket, hasRuns: () => authed.run > 0, isActive: () => authed.run > 0 || authed.ui > 0 || performance.now() < hold };
 }

@@ -4477,10 +4477,11 @@ const dockSpy = ({ fail = false } = {}) => {
 {
   const ok = dockSpy();
   winTest('W1c: on macOS each launch sets the Dock icon once', async ({ hub, dir }) => {
+    const run = await clientOn(dir, { interactive: false }); // a run keeps the hub alive when its window closes
     await showOf(hub, dir); await showOf(hub, dir);
     assert.equal(ok.sent.length, 1); assert.match(ok.sent[0].image, /^iVBORw0KGgo/); assert.ok(ok.sent[0].image.length > 1000);
     await hub.window.page.close(); await until(() => hub.window.page === null, 5000, 'page null');
-    await showOf(hub, dir); assert.equal(ok.sent.length, 2);
+    await showOf(hub, dir); assert.equal(ok.sent.length, 2); await run.close();
   }, { launchFn: ok.launchFn, platform: 'darwin' });
   const bad = dockSpy({ fail: true });
   winTest('W1d: a failing setDockTile does not stop the window', async ({ hub, dir, origin }) => {
@@ -4492,10 +4493,11 @@ const dockSpy = ({ fail = false } = {}) => {
 }
 
 winTest('W2: a closed window is launched again by the next show', async ({ hub, dir, calls }) => {
+  const run = await clientOn(dir, { interactive: false }); // a run keeps the hub alive when its window closes
   await showOf(hub, dir); const first = hub.window.page; await first.close();
   await until(() => hub.window.page === null, 5000, 'page null');
   assert.deepEqual(await showOf(hub, dir), { t: 'show', state: 'open' });
-  assert.ok(hub.window.page && hub.window.page !== first); assert.equal(calls.length, 2);
+  assert.ok(hub.window.page && hub.window.page !== first); assert.equal(calls.length, 2); await run.close();
 });
 
 winTest('W3: concurrent shows make one launch and one page', async ({ hub, dir, calls }) => {
@@ -4526,6 +4528,40 @@ winTest('W6: every launch attempt fails: failed reply with a link that redeems',
   assert.match(r.url, new RegExp('^' + origin + '/#t=[A-Za-z0-9_-]{22}$'));
   const u = await wsUi(hub, { t: 'ticket', v: r.url.split('#t=')[1] }); assert.equal((await u.next()).t, 'session');
 }, { launchFn: async () => { throw new Error('no browser'); } });
+
+winTest('W8: a new page with no opener (Dock reopen, Cmd+N) is closed at once; the window stays', async ({ hub, dir }) => {
+  await showOf(hub, dir); const p = hub.window.page, ctx = p.context(), cdp = await ctx.newCDPSession(p);
+  const t0 = Date.now(); await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true });
+  await until(() => ctx.pages().length === 1, 1500, 'opener-less page closed'); assert.ok(Date.now() - t0 < 1500);
+  await sleep(300); assert.equal(ctx.pages().length, 1); assert.ok(!p.isClosed()); assert.equal(ctx.pages()[0], p);
+});
+
+winTest('W8b: a popup with an opener is left to the popup path; the window page survives', async ({ hub, dir, opened }) => {
+  await showOf(hub, dir); const p = hub.window.page;
+  await p.evaluate(() => { window.open('https://example.invalid/q'); });
+  await until(() => opened.includes('https://example.invalid/q'), 5000, 'opened'); await until(() => p.context().pages().length === 1, 5000, 'one page');
+  assert.ok(!p.isClosed());
+});
+
+winTest('W9: closing the window with no run connected stops the hub', async ({ hub, dir }) => {
+  await showOf(hub, dir); const info = path.join(dir, 'ui.json'); assert.ok(fs.existsSync(info));
+  await hub.window.page.close();
+  await Promise.race([hub.closed, sleep(5000).then(() => { throw new Error('hub did not close'); })]);
+  assert.ok(!fs.existsSync(info));
+});
+
+winTest('W9b: closing the window with a run connected keeps the hub', async ({ hub, dir }) => {
+  const live = await clientOn(dir, { interactive: false });
+  try {
+    await showOf(hub, dir); await hub.window.page.close(); await sleep(1500);
+    assert.ok(fs.existsSync(path.join(dir, 'ui.json'))); assert.equal(live.hub.state, 'connected');
+  } finally { await live.close(); }
+});
+
+winTest('W9c: hub.close() closes the window once, without errors', async ({ hub, dir }) => {
+  await showOf(hub, dir); const ctx = hub.window.page.context(); let closes = 0; ctx.on('close', () => closes++);
+  await hub.close(); await sleep(300); assert.equal(closes, 1); await hub.close();
+});
 
 test('app window W7: bare CLI with --no-open prints a link that redeems, then stop', async () => {
   const dir = hubDir(), env = { ...process.env, E2EBOT_STATE_DIR: dir, E2EBOT_HUB_PORT: '0', E2EBOT_OPEN: '0' };

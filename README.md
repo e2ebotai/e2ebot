@@ -12,7 +12,7 @@ npx e2ebot demo
 ```
 
 A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects to the hub. `demo`, `open` and `run` then open the e2ebot window when no
-UI is open (see below); the library and the Playwright Test fixtures never do. The hub ends by itself after 10 minutes with no runs and no viewers.
+UI is open (see below); the library and the Playwright Test fixtures never do. The hub ends by itself after 10 minutes with no runs and no viewers, or at once when you close the window and no run is connected.
 
 ## Upgrading from 0.7 or earlier
 
@@ -92,7 +92,8 @@ folder's permissions, so point it at a private folder. Lines are dropped, with a
 Several sessions, or several Playwright workers, each run on their own and all connect to the same hub of the state
 folder (`E2EBOT_STATE_DIR`, default `~/.e2ebot`). The first run that finds no hub starts one in the background; two
 runs that start together end up with one hub. The hub outlives the run and exits by itself after 10 minutes with no
-runs and no viewers. If it is killed, the runs reconnect and start a new one. A hub that you stop on purpose stays
+runs and no viewers. Closing the e2ebot window stops it at once when no run is connected; with runs it stays, and
+`npx e2ebot` opens the window again. If it is killed, the runs reconnect and start a new one. A hub that you stop on purpose stays
 stopped: the runs that were connected to it keep only their JSONL log.
 
 A run captures frames only while a viewer watches it: with no viewer the screencast pauses (events, tab changes and

@@ -10,7 +10,7 @@ WRANGLER=wrangler@4.172.0
 cd "$(dirname "$0")/.."
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-cp site/index.html site/404.html site/landing.css site/landing.js site/favicon.svg site/_headers site/_redirects "$out/"
+cp site/index.html site/404.html site/landing.css site/landing.js site/favicon.svg site/_headers "$out/"
 for page in index.html 404.html; do
   for f in landing.js landing.css; do
     v=$(shasum "site/$f" | cut -c1-8)

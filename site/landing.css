@@ -25,7 +25,5 @@ button:focus-visible,a:focus-visible{outline:2px solid #4ade80;outline-offset:2p
 .steps li{margin:16px 0}
 ul{padding-left:22px}
 li{margin:6px 0}
-#upgrade{border:1px solid #4ade80;border-radius:8px;padding:16px}
-#upgrade[hidden]{display:none}
 footer{display:flex;justify-content:space-between;padding:16px;color:#8f8f8f;font-size:13px;border-top:1px solid #2a2a2a}
 @media (max-width:480px){h1{font-size:26px}}
