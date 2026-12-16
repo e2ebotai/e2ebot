@@ -179,11 +179,16 @@ const persistent = !!(opts.profile || o.cdpPort);
 const urls = cmd === 'open' ? pos.map(u => { try { return new URL(u).href; } catch { return fail(`not a URL: ${u}`); } }) : [];
 
 // Resources are released in reverse order; the live view closes first so the UI sees the run end at once.
-let cdpDir = null, demo = null, browser = null, browserStart = null, view = null, viewStart = null, closing = null;
+let cdpDir = null, demo = null, browser = null, browserStart = null, view = null, viewStart = null, closing = null, closingAt = 0;
 const startup = new AbortController(); // a signal during liveView() start-up makes it close its server itself
 function shutdown(code) {
   if (code >= 128 && !closing) console.log('[e2ebot] stopped');
-  if (closing) { if (code >= 128) { console.error('[e2ebot] forced exit'); process.exit(code); } return closing; }
+  if (closing) {
+    // `npm exec` forwards a group signal a few ms after the direct one: that echo is not a second Ctrl-C.
+    if (code >= 128 && Date.now() - closingAt >= 1000) { console.error('[e2ebot] forced exit'); process.exit(code); }
+    return closing;
+  }
+  closingAt = Date.now();
   closing = (async () => {
     const force = setTimeout(() => { console.error('[e2ebot] cleanup timed out'); process.exit(code); }, 8000); force.unref();
     startup.abort();
@@ -216,6 +221,8 @@ try {
   }
   browserStart = persistent ? launchPersistentChromium(profileDir, launchOpts) : launchChromium(launchOpts);
   browser = await browserStart;
+  // Registered after the launch, so it runs after Playwright's exit handler has killed Chromium: a forced exit still removes the temp profile.
+  if (cdpDir) process.on('exit', () => { try { fs.rmSync(cdpDir, { recursive: true, force: true }); } catch {} });
   if (closing) await closing;
   if (o.cdpPort) {
     let up = false;
