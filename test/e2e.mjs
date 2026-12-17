@@ -708,7 +708,7 @@ async function scenarioHub() {
     check('j hub case 5: after the stop the run prints the exact log-only line (not a loss line)', !!lo && !/UI lost; reconnecting/.test(h5.out), h5.out.slice(-300));
     check('j hub case 5: no replacement hub starts while the run lives', hubPids(dir5).length === 0 && !hubInfo(dir5)?.pid, 'pids ' + hubPids(dir5) + ' ' + JSON.stringify(hubInfo(dir5)));
     check('j hub case 5: after the stop the JSONL keeps growing (log-only)', size() > s0 && !h5.exit, `size ${s0} -> ${size()} ` + h5.out.slice(-200));
-    // a person starts a new hub (bare CLI) in the same state dir: the waiting run rejoins it and never started one itself
+    // a person starts a new hub (another run) in the same state dir: the waiting run rejoins it and never started one itself
     const nUp = () => (h5.out.match(/connected to the e2ebot hub/g) || []).length;
     const hb5 = cli(['open', '--no-open', P('/static')], { env: HUB_ENV(dir5) }); // another run starts the new hub
     try {

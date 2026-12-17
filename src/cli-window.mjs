@@ -58,6 +58,7 @@ export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m)
   let busy = false, on = false, poll = null;
   const onData = d => {
     if (busy || !/[\r\n]/.test(String(d)) || live.closed) return;
+    if (live.hub.state === 'log-only') { if (!live.hub.waiting) stop(); return; } // waiting for a new hub: ignore; a final log-only: detach
     if (live.hub.state !== 'connected') return say('not connected to the e2ebot hub; try again in a moment');
     busy = true; showAndSay(show, say, 'the e2ebot window is open').finally(() => { busy = false; });
   };
@@ -71,8 +72,8 @@ export function enterShows(live, { show, say = m => console.log('[e2ebot] ' + m)
     if (!poll) { poll = setInterval(check, every); poll.unref?.(); }
   };
   const stop = () => { offState?.(); signals.off('SIGCONT', check); clearInterval(poll); poll = null; if (on) { on = false; input.off('data', onData); input.pause?.(); } };
-  // A log-only run never reconnects (the hub was stopped on purpose): stop reading and polling for good.
-  const offState = live.onState?.(st => { if (st === 'log-only') stop(); });
+  // A run that gave up (log-only and not waiting for a new hub) or ended never reconnects: stop reading and polling for good.
+  const offState = live.onState?.(st => { if (st === 'closed' || (st === 'log-only' && !live.hub.waiting)) stop(); });
   check(); signals.on('SIGCONT', check);
   return stop;
 }

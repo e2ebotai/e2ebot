@@ -48,7 +48,8 @@ export function readStoppedStrict(dir) {
   const file = path.join(real, 'stopped.json');
   const r = readPrivateJson(file, STOPPED_MAX, { private: true });
   if (validStopped(r)) return new Set(r.list.map(e => e.generation));
-  return fs.existsSync(file) ? null : new Set();
+  try { fs.lstatSync(file); } catch (e) { return e?.code === 'ENOENT' ? new Set() : null; }
+  return null; // it exists but cannot be trusted (or read)
 }
 export function readStopped(dir) {
   const none = new Set();

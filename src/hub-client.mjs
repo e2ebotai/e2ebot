@@ -59,7 +59,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   const stats = st0 ?? {};
   for (const k of ['framesSent', 'framesSkipped', 'framesTooBig', 'rejected', 'accepted', 'viewersDropped', 'logLinesDropped', 'inputs', 'inputsDropped', 'hubErrors']) stats[k] ??= 0;
 
-  let conn = null, state = ui ? 'connecting' : 'log-only', closed = false, closing = null, lostGen = null, driving = false, loopId = 0, closingTab = null;
+  let conn = null, state = ui ? 'connecting' : 'log-only', closed = false, closing = null, lostGen = null, driving = 0, loopId = 0, rejoinLoop = 0, rejoinSeq = 0, closingTab = null;
   let realDir = null, rejoining = false, warnedIds = false, viewersN = 0, cleanup = Promise.resolve();
   const life = new AbortController(); let attemptAbort = null;
   const stateCbs = new Set(), viewerCbs = new Set(), waiters = new Set(); let watched = false;
@@ -268,23 +268,30 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   // ---- loss and states --------------------------------------------------------------------------------------------
   function logOnly(why, quiet) {
     if (state === 'log-only') { if (rejoining && why !== 'stopped') endRejoin(why); return; } // a final cause ends the wait
-    loopId++; attemptAbort?.abort(); setState('log-only');
+    loopId++; attemptAbort?.abort();
+    const wait = why === 'stopped' && !closed;
+    if (wait) startRejoin(); // before the state change: a state listener already sees `hub.waiting`
+    setState('log-only');
     if (viewersN) setViewers(0);
     for (const w of [...waiters]) w();
-    if (why === 'stopped' && !closed) { startRejoin(); if (!quiet) console.error('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again'); return; }
+    if (wait) { if (!quiet) console.error('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again'); return; }
     if (!quiet) console.error(`[e2ebot] e2ebot UI ${why}; this run keeps only its JSONL log`);
   }
   function endRejoin(why) { rejoining = false; console.error(`[e2ebot] e2ebot UI ${why}; this run keeps only its JSONL log`); }
   /** After a deliberate stop: never start a hub, but join the next one that someone else starts (the hub record names a generation that is not stopped). */
   async function startRejoin() {
-    if (rejoining) return; rejoining = true;
-    while (rejoining && !closed) {
-      await sleep(T.rejoinMs);
-      if (!rejoining || closed) return;
-      const info = readHubInfo(realDir), stopped = readStoppedStrict(realDir);
-      if (!info || !stopped || stopped.has(info.generation)) continue; // unreadable or stopped: no attempt (fail closed)
-      await attempt(loopId);
-    }
+    rejoining = true;
+    if (rejoinLoop) return; // the one loop that runs goes on (it loops while `rejoining`)
+    const me = rejoinLoop = ++rejoinSeq;
+    try {
+      while (rejoining && rejoinLoop === me && !closed) {
+        await sleep(T.rejoinMs);
+        if (!rejoining || rejoinLoop !== me || closed) return;
+        const info = readHubInfo(realDir), stopped = readStoppedStrict(realDir);
+        if (!info || !stopped || stopped.has(info.generation)) continue; // unreadable or stopped: no attempt (fail closed)
+        await attempt(loopId);
+      }
+    } finally { if (rejoinLoop === me) rejoinLoop = 0; }
   }
   /** The frame teardown shared by loss and close: pending and last frames, run-state frames and view maps. */
   function dropFrames(cn) { cn.pend.clear(); cn.pendBytes = 0; cn.last.clear(); st.clearFrames(); }
@@ -372,7 +379,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     return cn;
   }
   async function drive(initial = 0) {
-    if (driving || closed) return; driving = true; const id = ++loopId; let starts = 0, warned = false;
+    if (closed || (driving && driving === loopId)) return; const id = ++loopId; driving = id; let starts = 0, warned = false; // a superseded drive() never blocks a new one
     try {
       if (initial) { await sleep(initial * (1 + Math.random() * 0.25)); if (closed || loopId !== id) return; }
       for (let first = true; !closed && loopId === id && state !== 'log-only'; first = false) {
@@ -387,7 +394,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
         const base = starts >= T.budget ? T.slowMs : Math.min(T.backoffMax, T.backoffMs * 2 ** (drive.backoff = (drive.backoff ?? 0) + 1) / 2);
         await sleep(base * (1 + Math.random() * 0.25));
       }
-    } finally { driving = false; }
+    } finally { if (driving === id) driving = 0; }
   }
 
   // ---- the tab API (same as the legacy server) --------------------------------------------------------------------
@@ -479,7 +486,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       })();
     },
   };
-  Object.defineProperty(live, 'hub', { get: () => ({ state, port: conn?.info.port ?? null, generation: conn?.generation ?? null }), enumerable: true });
+  Object.defineProperty(live, 'hub', { get: () => ({ state, port: conn?.info.port ?? null, generation: conn?.generation ?? null, waiting: state === 'log-only' && rejoining }), enumerable: true });
   live._st = st; // tests
   live._test = { lostGen: () => lostGen, procs: () => child.procs.size, lastConn: () => lastCn, timers: () => timers.size, abortListeners: () => getEventListeners(life.signal, 'abort').length };
   return live;

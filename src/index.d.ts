@@ -83,7 +83,8 @@ export interface HubLiveServer extends LiveServerBase {
   readonly origins: [];
   /** Starts the client and resolves `null` at once; the connection goes on in the background. */
   listen(): Promise<null>;
-  readonly hub: { state: HubState; port: number | null; generation: string | null };
+  /** `waiting`: log-only after a deliberate hub stop, and the run joins the next hub that starts. */
+  readonly hub: { state: HubState; port: number | null; generation: string | null; waiting: boolean };
   onState(fn: (state: HubState) => void): () => void;
 }
 
