@@ -728,7 +728,7 @@ export async function attachLive(ctx, { live, block = [], values = false, fullUr
     switch (ev.kind) {
       case 'mouse': {
         const key = 'b:' + ev.button;
-        if (ev.action === 'move') { await mouse('mouseMoved', { button: 'none' }); return; }
+        if (ev.action === 'move') { const held = ['left', 'middle', 'right'].find(n => i.held.has('b:' + n)); await mouse('mouseMoved', { button: held ?? 'none' }); return; }
         if (ev.action === 'down') {
           if (!ok()) return;
           const h = setDown(i, key, { button: ev.button, x, y }); // held before the command is issued

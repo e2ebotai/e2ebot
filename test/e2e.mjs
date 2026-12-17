@@ -48,7 +48,7 @@ const PAGES = {
     `<script>setInterval(()=>clock.textContent=new Date().toISOString(),150);b.onclick=()=>console.log('clicked-b');
 if(location.search.includes('auto'))setInterval(()=>b.click(),1000)</script>`),
   '/login': html('Login', '<h1>Login</h1><input type=text placeholder=user><input type=password>', `<script>console.log('secret-login-log')</script>`),
-  '/opener': html('Opener', '<a id=l href=/pop target=_blank onclick="window.open(\'/pop\',\'_blank\');return false" style="position:fixed;left:0;top:0;width:50vw;height:20vh;font-size:40px;background:#ddf">open popup</a>'),
+  '/opener': html('Opener', '<a id=l href=/pop target=_blank onclick="window.open(\'/pop\',\'_blank\');return false" style="position:fixed;left:0;top:0;width:50vw;height:20vh;font-size:40px;background:#ddf">open popup</a><p style="position:fixed;left:2vw;top:30vh;width:90vw;margin:0;font:24px/1.5 sans-serif">' + 'Plain paragraph for a drag selection: the quick brown fox jumps over the lazy dog. '.repeat(30) + '</p>'),
   '/pop': html('Popup', '<input id=i autofocus oninput="document.title=\'val:\'+this.value" style="position:fixed;left:0;top:0;width:50vw;height:15vh;font-size:40px"><button id=c onclick="window.close()" style="position:fixed;left:0;top:30vh;width:50vw;height:15vh;font-size:40px">close me</button>'),
   '/static': html('Static', '<h1>Static</h1><p>Nothing here ever changes.</p>'),
   '/click': html('Click', '<button id=b onclick="console.log(\'clicked-ctl\')" style="position:fixed;left:25vw;top:50vh;width:50vw;height:30vh;font-size:40px">click me</button>'),
@@ -271,7 +271,8 @@ async function scenarioInteractive() {
   section('d', 'interactive (take control, popup follow, typing, reload, give back)');
   if (!hasInteractive()) { na('d interactive: this checkout has no --interactive / tiles'); return []; }
   const logFile = path.join(RUN, 'interactive.jsonl');
-  const h = cli(['open', '--interactive', P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
+  const cdpD = await new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const h = cli(['open', '--interactive', '--cdp-port', String(cdpD), P('/opener')], { env: { E2EBOT_LOG: logFile } }); const port = await h.port;
   if (!check('d interactive: hub port printed', !!port, h.out.slice(-300))) { await stop(h); return []; }
   const d = await dash('interactive', { viewport: { width: 1300, height: 900 } }); const page = d.page;
   check('d interactive: dashboard connected', d.connected);
@@ -313,6 +314,16 @@ async function scenarioInteractive() {
   check('d interactive: take on the opener again is logged for the opener', await waitFor(() => { const k = inputs(logFile, 'take'); return k.length === 3 && k[2].tabId === first; }, 8000), String(inputs(logFile, 'take').length));
   await page.click('.reload');
   check('d interactive: reload -> node:input reload and a new doc-start', await waitFor(() => inputs(logFile, 'reload', first).length === 1 && docs() > n0, 8000), `reloads=${inputs(logFile, 'reload', first).length} docs ${n0}->${docs()}`);
+  // press, move in steps and release on the canvas: the headless page must select text (the moves carry the held button)
+  { const b = await page.evaluate(() => { const c = document.querySelector('canvas.active'), r = c.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, W: c.width, H: c.height }; });
+    const k = Math.min(b.w / b.W, b.h / b.H), at = (fx, fy) => [b.l + (b.w - b.W * k) / 2 + fx * b.W * k, b.t + fy * b.H * k];
+    const [x0, y0] = at(0.03, 0.4), [x1, y1] = at(0.9, 0.6);
+    await page.mouse.move(x0, y0); await page.mouse.down(); await sleep(100); await page.mouse.move(x1, y1, { steps: 15 }); await sleep(200); await page.mouse.up(); await sleep(500);
+    const cb = await chromium.connectOverCDP(`http://127.0.0.1:${cdpD}`);
+    const pg = cb.contexts().flatMap(c => c.pages()).find(p => p.url() === P('/opener'));
+    const sel = pg ? await pg.evaluate(() => getSelection().toString()) : '';
+    await cb.close().catch(() => {});
+    check('d interactive: press, move and release on the canvas selects text in the streamed page (drag keeps the held button)', sel.length > 20, JSON.stringify(sel)); }
   await page.click('.take'); await sleep(500);
   check('d interactive: give back restores the layout', await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').textContent) && document.querySelector('.reload').hidden));
   check('d interactive: popup tab was never controlled after it closed', !!pop && inputs(logFile, 'take', pop).length === 1);
