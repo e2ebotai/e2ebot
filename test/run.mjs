@@ -1621,6 +1621,7 @@ test('launchPersistentChromium: a profile keeps its storage between launches; a 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-prof-'));
   try {
     const profile = path.join(dir, 'p', 'q'); // created when missing
+    const exits = process.listenerCount('exit');
     let ctx = await launchPersistentChromium(profile);
     try {
       assert.equal(ctx.pages().length, 1, 'blank first page');
@@ -1629,6 +1630,7 @@ test('launchPersistentChromium: a profile keeps its storage between launches; a 
     } finally { await ctx.close(); }
     ctx = await launchPersistentChromium(profile);
     try { const pg = ctx.pages()[0]; await pg.goto(BASE + '/ok'); assert.equal(await pg.evaluate(() => localStorage.getItem('k')), 'kept'); } finally { await ctx.close(); }
+    assert.equal(process.listenerCount('exit'), exits, 'a closed context leaves no exit listener behind');
     let r = await cli(['open', '--profile']); assert.equal(r.status, 2); assert.match(r.stderr, /--profile needs a value/);
     const script = path.join(dir, 's.mjs');
     fs.writeFileSync(script, `export default async ({ context, page }) => { await page.goto(${JSON.stringify(BASE + '/ok')}); console.log('PAGES=' + context.pages().length + ' KEPT=' + await page.evaluate(() => localStorage.getItem('k'))); };`);
