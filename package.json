@@ -1,6 +1,6 @@
 {
   "name": "e2ebot",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Watch headless Playwright/Chromium tabs live in a local app window",
   "keywords": [
     "playwright",
