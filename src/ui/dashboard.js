@@ -77,7 +77,7 @@ function card(conn, tabId, info) {
   conn.cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
   tile.addEventListener('click', () => { if (c.status !== 'closed') activate(w, c); });
   tile.addEventListener('keydown', e => { if (e.target === tile && (e.key === 'Enter' || e.key === ' ') && c.status !== 'closed') { e.preventDefault(); activate(w, c); } });
-  head(c); if (!w.active || !conn.booting) activate(w, c); else place(w); // a new tab takes focus, as in Chrome (a snapshot focuses the first)
+  head(c); if (!w.active || !conn.booting) activate(w, c); place(w); // a new tab takes focus, as in Chrome (a snapshot focuses the first)
   const e = conn.early.get(tabId); conn.early.delete(tabId);
   if (e) e.evs.forEach(ev => addEvent(conn, tabId, ev));
   layout(); barUi(w); return c;
@@ -127,6 +127,7 @@ function closeCard(conn, tabId) {
   const c = conn.cards.get(tabId); if (!c || c.status === 'closed') return;
   const w = c.w; if (c.status === 'blocked') c.lbl = c.url; c.status = 'closed'; c.next = null; c.gen++; noteClear(w, c); if (pin?.tab === c) pin.tab = null; head(c);
   if (w.active === c) { const n = successor(w, c); if (n) activate(w, n); }
+  ctlLayout();
   setTimeout(() => {
     if (conn.cards.get(tabId) !== c) return;
     const n = w.active === c ? successor(w, c) : null;
@@ -233,7 +234,7 @@ function ctlUi(w) {
 function ctlLayout() {
   const big = w => w.ctl && hub.held?.card.w === w; // hub: a pending take keeps the other runs reachable
   const ws = allWins(); if (pin && !ws.includes(pin.w)) pin = null;
-  const full = w => big(w) || pin?.w === w, any = ws.some(full), was = document.body.classList.contains('has-full'), left = [];
+  const full = w => big(w) || (!ws.some(big) && pin?.w === w), any = ws.some(full), was = document.body.classList.contains('has-full'), left = [];
   if (any && !was) savedGrid = $('grid').scrollTop;
   for (const w of ws) {
     const on = w.el.classList.contains('full');

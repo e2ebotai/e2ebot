@@ -4590,6 +4590,64 @@ hubTest('B4 T28: logs modal: no log in the cell, the same node opens in a dialog
   assert.ok(!(await p.textContent('#logdlg')).includes('LINE-'), 'no line of the blocked tab'); r.send({ t: 'bye', reason: 'end' }); await p.waitForFunction(() => !document.querySelector('#logdlg').open && !document.querySelector('.logs'));
 });
 
+hubTest('B4 T29: closing a pinned tab removes pin-tab and shows the strip', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: ['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })) });
+  const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 3);
+  await p.getByRole('button', { name: 'Pin tab' }).click(); await p.waitForSelector('.row.pin-tab');
+  r.delta({ t: 'closed', tabId: 'a' });
+  await p.waitForFunction(() => document.querySelector('.main .tile')?.dataset.tab === 'b');
+  assert.equal(await p.evaluate(() => document.querySelector('.row').classList.contains('pin-tab')), false);
+  assert.notEqual(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).display), 'none');
+});
+
+hubTest('B4 T30: a new tab opened while a single tab is pinned is visible after unpin', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [tabRec('a', 0, { win: 'w0' })] });
+  const p = await (await page()).open(); await p.waitForSelector('.tile');
+  await p.getByRole('button', { name: 'Pin tab' }).click(); await p.waitForSelector('.row.pin-tab');
+  r.put(tabRec('b', 0, { win: 'w0' }));
+  await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+  await p.getByRole('button', { name: 'Unpin' }).click();
+  await p.waitForFunction(() => !document.querySelector('.row.pin'));
+  assert.equal(await p.evaluate(() => document.querySelector('.tiles').classList.contains('one')), false);
+  assert.notEqual(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).display), 'none');
+});
+
+hubTest('B4 T31: horizontal thumbnails in a tall cell use the height-based width', async ({ hub, dir, page, jp }) => {
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
+  await hubRun(hub, dir, {
+    tabs: [tabRec('a', 0, { win: 'w0' }), tabRec('b', 0, { win: 'w0' }), tabRec('c', 0, { win: 'w1' })],
+    frames: sid => [jframe(2, 0, 1, 1, sid, 'a', jp.red), jframe(2, 0, 2, 1, sid, 'b', jp.red)],
+  });
+  await p.waitForFunction(() => [...(document.querySelectorAll('.row')[0]?.querySelectorAll('canvas') ?? [])].filter(c => c.width > 0).length === 2);
+  const s = (await boxOf(p, '.strip'))[0], t = (await boxOf(p, '.strip .tile'))[0];
+  const want = (s.h - 24) * (64 / 48) + 2;
+  assert.ok(Math.abs(t.w - want) < 4, `got ${t.w}, want ${want}`);
+});
+
+hubTest('B4 T32: an unpainted or blocked thumbnail keeps 16:9 height with the default --ar', async ({ hub, dir, page }) => {
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
+  await hubRun(hub, dir, { tabs: [tabRec('a', 1, { win: 'w0', url: 'https://app.test/login' }), tabRec('b', 0, { win: 'w0' })] });
+  await p.waitForSelector('.strip .tile');
+  const s = (await boxOf(p, '.strip'))[0], t = (await boxOf(p, '.strip .tile'))[0];
+  const want = 24 + (s.w - 2) / (16 / 9);
+  assert.ok(Math.abs(t.h - want) < 4, `got ${t.h}, want ${want}`);
+});
+
+hubTest('B4 T33: pinning w0 while a take on w1 is pending leaves the controlled w1 visible', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [tabRec('a', 0, { win: 'w0' }), tabRec('b', 0, { win: 'w1' })] });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
+  await p.waitForFunction(() => document.querySelectorAll('.row').length === 2);
+  await p.locator('.row').nth(1).locator('.take').click();
+  await until(() => r.of('take').length === 1, 3000, 'take w1');
+  await p.locator('.row').nth(0).getByRole('button', { name: 'Pin browser' }).click();
+  await p.waitForSelector('.row.pin');
+  r.reply(r.of('take')[0], { lease: 1 });
+  await p.waitForSelector('.row.ctl');
+  const [g, ctl] = [await boxOf(p, '#grid'), await boxOf(p, '.row.ctl')];
+  assert.equal(await p.evaluate(() => document.querySelectorAll('.row.full').length), 1);
+  assert.ok(ctl[0].y < g[0].y + g[0].h, `controlled row clipped off-screen: ${JSON.stringify([g[0], ctl[0]])}`);
+});
+
 // ---- app window (B5): the hub's window in headless Chromium; openUrl is always a stub ---------------------------------
 const winTest = (name, fn, { launchFn, headless = true, platform } = {}) => test('app window ' + name, async () => {
   const dir = hubDir(), opened = [], calls = [];

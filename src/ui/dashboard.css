@@ -53,19 +53,19 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 /* Tiles of a cell: the large tab takes at most 76.4% (85.4% when the browser fills the grid) and the others a snapping column on the right.
    The large tab is never wider than its picture at full height (--ar: the frame's width/height; 100cqh - 62px: cell height less bar, padding, borders, tab header),
    so a short cell gives the column the rest. A tall cell puts the others in a row below (61.8% / 38.2%). */
-.tiles{--ar:16/9;--cap:.764;flex:1;min-height:0;display:grid;grid-template:minmax(0,1fr)/minmax(0,min(calc((100% - 6px) * var(--cap)),calc((100cqh - 62px) * var(--ar) + 2px))) minmax(0,1fr);gap:6px;padding:6px}
+.tiles{--ar:1.7778;--cap:.764;flex:1;min-height:0;display:grid;grid-template:minmax(0,1fr)/minmax(0,min(calc((100% - 6px) * var(--cap)),calc((100cqh - 62px) * var(--ar) + 2px))) minmax(0,1fr);gap:6px;padding:6px}
 .row.full .tiles{--cap:.854}
 .tiles.one{grid-template:minmax(0,1fr)/minmax(0,1fr)}.tiles.one .strip{display:none}
 .main{display:flex;min-width:0;min-height:0}
 .strip{container-type:size;display:flex;flex-direction:column;gap:6px;min-width:0;min-height:0;overflow:hidden auto;scroll-snap-type:y mandatory;overscroll-behavior:contain}
+.tile{flex:1 1 0;min-width:0;min-height:0;display:flex;flex-direction:column;background:#161616;border:1px solid #333;border-radius:4px;outline:2px solid transparent;outline-offset:-2px;cursor:pointer;overflow:hidden}
+/* A thumbnail is as tall as its picture at the column width: no empty band under it. */
+.strip .tile{flex:0 0 calc(24px + (100cqw - 2px) / var(--ar));scroll-snap-align:start}
 @container cell (aspect-ratio < 1){
   .tiles:not(.one){grid-template:61.8fr 38.2fr/minmax(0,1fr)}
   .strip{flex-direction:row;overflow:auto hidden;scroll-snap-type:x mandatory}
   .strip .tile{flex:0 0 calc((100cqh - 24px) * var(--ar) + 2px)}
 }
-.tile{flex:1 1 0;min-width:0;min-height:0;display:flex;flex-direction:column;background:#161616;border:1px solid #333;border-radius:4px;outline:2px solid transparent;outline-offset:-2px;cursor:pointer;overflow:hidden}
-/* A thumbnail is as tall as its picture at the column width: no empty band under it. */
-.strip .tile{flex:0 0 calc(24px + (100cqw - 2px) / var(--ar));scroll-snap-align:start}
 .tile.active{outline-color:#60a5fa;border-color:#60a5fa}
 .tile:focus-visible{outline:2px dashed #facc15;outline-offset:-2px}
 .tile.blocked .thead{color:#fca5a5}.tile.closed{opacity:.55}
