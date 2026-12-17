@@ -6,8 +6,8 @@ import { getEventListeners } from 'node:events';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { connectHub, HubProtoError, HUB_RANGE } from './hub-auth.mjs';
-import { readStopped } from './hub.mjs';
+import { connectHub, readHubInfo, HubProtoError, HUB_RANGE } from './hub-auth.mjs';
+import { readStopped, readStoppedStrict } from './hub.mjs';
 import { trustedDir, stateDir, cleanLabel, defaultLabel } from './state-files.mjs';
 import { createRunState } from './run-state.mjs';
 import { createControl } from './run-control.mjs';
@@ -52,7 +52,7 @@ const cleanRunId = (id, warn) => {
  *   log?: (m: string) => void, _spawn?: Function, timing?: object }} o
  */
 export function createHubClient({ runId, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {}, _test: T0 = {} } = {}) {
-  const T = { pingMs: 10000, watchdogMs: 25000, graceMs: 3000, backoffMs: 250, backoffMax: 5000, slowMs: 5000, budget: 5, ...timing };
+  const T = { rejoinMs: 2000, pingMs: 10000, watchdogMs: 25000, graceMs: 3000, backoffMs: 250, backoffMax: 5000, slowMs: 5000, budget: 5, ...timing };
   const warn = m => console.error('[e2ebot] ' + m);
   runId = cleanRunId(runId, warn);
   label = cleanLabel(label ?? (process.env.E2EBOT_LABEL || defaultLabel()));
@@ -60,7 +60,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
   for (const k of ['framesSent', 'framesSkipped', 'framesTooBig', 'rejected', 'accepted', 'viewersDropped', 'logLinesDropped', 'inputs', 'inputsDropped', 'hubErrors']) stats[k] ??= 0;
 
   let conn = null, state = ui ? 'connecting' : 'log-only', closed = false, closing = null, lostGen = null, driving = false, loopId = 0, closingTab = null;
-  let realDir = null, warnedIds = false, viewersN = 0, cleanup = Promise.resolve();
+  let realDir = null, rejoining = false, warnedIds = false, viewersN = 0, cleanup = Promise.resolve();
   const life = new AbortController(); let attemptAbort = null;
   const stateCbs = new Set(), viewerCbs = new Set(), waiters = new Set(); let watched = false;
   const idMap = new Map(), used = { tab: new Set(), win: new Set() }; const buffered = cn => T0.buffered?.(cn) ?? cn.ws.bufferedAmount; // T0.buffered: tests only (a deterministic send backlog)
@@ -267,11 +267,24 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
 
   // ---- loss and states --------------------------------------------------------------------------------------------
   function logOnly(why, quiet) {
-    if (state === 'log-only') return;
+    if (state === 'log-only') { if (rejoining && why !== 'stopped') endRejoin(why); return; } // a final cause ends the wait
     loopId++; attemptAbort?.abort(); setState('log-only');
     if (viewersN) setViewers(0);
     for (const w of [...waiters]) w();
+    if (why === 'stopped' && !closed) { startRejoin(); if (!quiet) console.error('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again'); return; }
     if (!quiet) console.error(`[e2ebot] e2ebot UI ${why}; this run keeps only its JSONL log`);
+  }
+  function endRejoin(why) { rejoining = false; console.error(`[e2ebot] e2ebot UI ${why}; this run keeps only its JSONL log`); }
+  /** After a deliberate stop: never start a hub, but join the next one that someone else starts (the hub record names a generation that is not stopped). */
+  async function startRejoin() {
+    if (rejoining) return; rejoining = true;
+    while (rejoining && !closed) {
+      await sleep(T.rejoinMs);
+      if (!rejoining || closed) return;
+      const info = readHubInfo(realDir), stopped = readStoppedStrict(realDir);
+      if (!info || !stopped || stopped.has(info.generation)) continue; // unreadable or stopped: no attempt (fail closed)
+      await attempt(loopId);
+    }
   }
   /** The frame teardown shared by loss and close: pending and last frames, run-state frames and view maps. */
   function dropFrames(cn) { cn.pend.clear(); cn.pendBytes = 0; cn.last.clear(); st.clearFrames(); }
@@ -287,6 +300,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     cleanup = control.revokeAll('lost').catch(() => {});
     if (cn.based || lostGen === null) lostGen = cn.generation; // a failed base to a new generation never replaces the generation that was really lost
     if (closed) return;
+    if (rejoining) { if (code === 4400 || code === 4413) endRejoin(`rejected a message (${code})`); return; } // a failed adoption while waiting: stay log-only, never spawn
     if (cn.byeStop || cause === 'stop' || readStopped(realDir).has(lostGen)) return logOnly('stopped');
     if (code === 4400 || code === 4413) return logOnly(`rejected a message (${code})`);
     setState('connecting');
@@ -321,7 +335,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     try {
       const r = await connectHub({ dir: realDir, role: 'run', path: '/run', signal: ac.signal, onMessage: (d, b) => (cn ? onMessage(cn, d, b) : early.push([d, b])) });
       if (closed || loopId !== id || attemptAbort !== ac || ac.signal.aborted) { r.ws.terminate(); return false; } // not current any more
-      if (lostGen && readStopped(realDir).has(lostGen)) { r.ws.terminate(); logOnly('stopped'); return false; }
+      if (readStopped(realDir).has(r.info.generation)) { r.ws.terminate(); logOnly('stopped'); return false; } // decided by the hub reached; in the wait it stays quiet
       cn = adopt(r);
       const based = await cn.wrote;
       if (!based) { // a failed adoption (loss() ran): a queued `bye stop` still stops this run
@@ -350,7 +364,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     // The adoption commits only when the base write completed (its callback): a failed write leaves the lost generation (and its stop marker) in force.
     cn.wrote = new Promise(res => { if (!sendBase(cn, err => res(!err)) || cn.lost) { loss(cn, 'base'); res(false); } }).then(ok => {
       if (!ok || cn.lost || conn !== cn) { loss(cn, 'base'); return false; }
-      cn.based = true; lostGen = null; drive.backoff = 0;
+      cn.based = true; lostGen = null; rejoining = false; drive.backoff = 0;
       log(`connected to the e2ebot hub on 127.0.0.1:${info.port} as "${String(label).slice(0, 80)}" (${runId})`);
       setState('connected');
       return true;

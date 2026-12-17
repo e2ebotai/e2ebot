@@ -24,7 +24,7 @@ Usage:
   npx e2ebot run [options] <script.mjs> [script args...]
         Run your script: export default async ({ context, page, live, args }) => { ... }
         Everything after <script.mjs> goes to the script.
-  npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log.
+  npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log until a hub starts again.
 
 Options:
   --block <rules>    Comma-separated URL prefixes (or "/path" prefixes on any host) whose pages are never

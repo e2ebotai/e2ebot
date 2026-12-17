@@ -262,11 +262,11 @@ test('b3 r2 #4a adoption keeps the replaced generation G1 as lostGen after a fai
 });
 
 test('b3 r2 #4b a bye stop that arrives with the proof is honored even when the adoption fails', async () => {
-  const fh = await fhRun(ws => ws.send(JSON.stringify({ t: 'bye', reason: 'stop' }))), T = { beforeBase: cn => cn.ws.terminate() };
+  let fh; fh = await fhRun(ws => { writePrivateJson(path.join(fh.dir, 'stopped.json'), { list: [{ generation: 'c'.repeat(32), ts: Date.now() }] }); ws.send(JSON.stringify({ t: 'bye', reason: 'stop' })); }); const T = { beforeBase: cn => cn.ws.terminate() };
   const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT, _test: T, _spawn: () => fakeProc() });
   try {
     await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); await sleep(300);
-    assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 1, 'no second connection after the stop');
+    assert.ok(msgsOf(fh).filter(m => m.t === 'run').length <= 1, 'no second connection after the stop (the marker may even stop the first)');
   } finally { await live.close(); await fh.stop(); }
 });
 
@@ -3376,7 +3376,7 @@ const fhRun = (ready, o) => { let i = 0; return fakeHub((ws, { key, gen }) => {
   ws.once('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (!f) return ws.terminate(); ws._socket.cork(); ws.send(JSON.stringify(serverProof(key, f, 1, 'r' + (++i)))); ready(ws, i); process.nextTick(() => ws._socket?.uncork()); }); // one write: what `ready` sends arrives in the same read as the proof
 }, o); };
 const msgsOf = fh => fh.got.map(m => { try { return JSON.parse(m); } catch { return null; } }).filter(m => m && ['run', 'base', 'tab', 'event', 'blocked', 'closed', 'bye'].includes(m.t));
-const fastT = { backoffMs: 10, backoffMax: 40, slowMs: 60, graceMs: 50, pingMs: 60000, watchdogMs: 60000 };
+const fastT = { rejoinMs: 30, backoffMs: 10, backoffMax: 40, slowMs: 60, graceMs: 50, pingMs: 60000, watchdogMs: 60000 };
 const fakeProc = () => { const p = new EventEmitter(); p.unref = () => {}; return p; };
 
 test('hub client: no hub: one outstanding child, 5 starts, then a warning and no sixth spawn', async () => {
@@ -3405,7 +3405,7 @@ test('hub client: close while a spawn is pending, then the child emits error: no
 
 test('hub client: bye stop makes the run log-only and the JSONL keeps growing', async () => {
   const log = path.join(os.tmpdir(), 'b3-stop-' + process.pid + '.jsonl'); fs.rmSync(log, { force: true });
-  const fh = await fhRun(ws => { ws.on('message', d => { if (/"t":"base"/.test(d.toString())) { ws.send('{"t":"bye","reason":"stop"}'); ws.close(1000); } }); });
+  let fh; fh = await fhRun(ws => { ws.on('message', d => { if (/"t":"base"/.test(d.toString())) { writePrivateJson(path.join(fh.dir, 'stopped.json'), { list: [{ generation: 'c'.repeat(32), ts: Date.now() }] }); ws.send('{"t":"bye","reason":"stop"}'); ws.close(1000); } }); }); // the real hub writes the marker before it says bye
   const live = createHubClient({ dir: fh.dir, interactive: false, logFile: log, log: () => {}, timing: fastT, _spawn: () => { throw new Error('no spawn after stop'); } });
   const lines = []; const orig = console.error; console.error = m => lines.push(String(m));
   try {
@@ -3422,6 +3422,28 @@ test('hub client: a loss of generation G listed in stopped.json stays log-only; 
   const orig = console.error; console.error = () => {};
   try { await live.listen(); await until(() => kills === 1 && live.hub.state === 'log-only', 4000, 'log-only'); await sleep(300); assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 1, 'the hub of G got one run and no more'); }
   finally { console.error = orig; await live.close(); await fh.stop(); }
+});
+
+test('hub client: after a stop the run waits and rejoins the next hub that starts (base n 0), never spawning one; a stopped or absent hub record gets no run', async () => {
+  const G1 = 'c'.repeat(32), G2 = 'd'.repeat(32); let fh1; const spawns = [], lines = [];
+  fh1 = await fhRun(ws => { ws.on('message', d => { if (/"t":"base"/.test(d.toString())) { writePrivateJson(path.join(fh1.dir, 'stopped.json'), { list: [{ generation: G1, ts: Date.now() }] }); ws.send('{"t":"bye","reason":"stop"}'); ws.close(1000); } }); });
+  const orig = console.error; console.error = m => lines.push(String(m));
+  const live = createHubClient({ dir: fh1.dir, interactive: false, log: () => {}, timing: fastT, _spawn: () => { spawns.push(1); throw new Error('no spawn'); } });
+  let fh2; const runs = () => msgsOf(fh1).filter(m => m.t === 'run').length;
+  try {
+    await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only');
+    await sleep(300); assert.equal(runs(), 1, 'the stopped hub of ui.json gets no second run');
+    const uiFile = path.join(fh1.dir, 'ui.json'), keep = fs.readFileSync(uiFile); fs.rmSync(uiFile); await sleep(300); assert.equal(live.hub.state, 'log-only', 'no hub record: still waiting');
+    fs.writeFileSync(uiFile, '{broken', { mode: 0o600 }); await sleep(300); assert.equal(live.hub.state, 'log-only', 'an unreadable hub record: no attempt');
+    fh2 = await fhRun(() => {}, { gen: G2 });
+    fs.writeFileSync(uiFile, fs.readFileSync(path.join(fh2.dir, 'ui.json')), { mode: 0o600 }); void keep;
+    await until(() => live.hub.state === 'connected', 4000, 'rejoined');
+    const m2 = msgsOf(fh2); assert.equal(m2.filter(m => m.t === 'run').length, 1); assert.equal(m2.find(m => m.t === 'base')?.n, 0, 'a fresh base n 0');
+    assert.equal(runs(), 1, 'the stopped generation never got a second run'); assert.deepEqual(spawns, [], 'no hub spawn');
+    assert.equal(lines.filter(l => /UI stopped/.test(l)).length, 1, lines.join('|'));
+    assert.ok(lines.includes('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again'), lines.join('|'));
+    assert.ok(!lines.some(l => /lost|could not start/.test(l)), 'no loop warning: ' + lines.join('|'));
+  } finally { console.error = orig; await live.close(); await fh1.stop(); await fh2?.stop(); }
 });
 
 test('hub client: a lost socket, 4010 and a malformed hub message each reconnect with a fresh base n 0; hub-bad is counted', async () => {
@@ -3931,9 +3953,9 @@ test('b3 #13 stopped.json: a marker with an extra-key entry is replaced by a val
 }, { idleMs: 60000, closeGraceMs: 300 }));
 
 test('b3 #14 adoption: a bye stop in the same read as the proof goes log-only with no reconnect', async () => {
-  const fh = await fhRun(ws => { ws.send('{"t":"bye","reason":"stop"}'); });
+  let fh; fh = await fhRun(ws => { writePrivateJson(path.join(fh.dir, 'stopped.json'), { list: [{ generation: 'c'.repeat(32), ts: Date.now() }] }); ws.send('{"t":"bye","reason":"stop"}'); }); // the real hub writes the marker before it says bye
   const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {}, timing: fastT });
-  try { await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); await sleep(300); assert.equal(msgsOf(fh).filter(m => m.t === 'run').length, 1, 'no second connection'); }
+  try { await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); await sleep(300); assert.ok(msgsOf(fh).filter(m => m.t === 'run').length <= 1, 'no second connection'); }
   finally { await live.close(); await fh.stop(); }
 });
 

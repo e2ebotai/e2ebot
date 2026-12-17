@@ -42,6 +42,14 @@ function validStopped(r) {
   return !!r && typeof r === 'object' && Object.keys(r).length === 1 && Array.isArray(r.list) && r.list.length <= STOPPED_KEEP
     && r.list.every(e => e && typeof e === 'object' && Object.keys(e).length === 2 && typeof e.generation === 'string' && HEX32.test(e.generation) && Number.isInteger(e.ts));
 }
+/** The stopped generations, or null when stopped.json exists but cannot be trusted (callers that must fail closed). */
+export function readStoppedStrict(dir) {
+  let real; try { real = trustedDir(dir, { create: false }); } catch { return null; }
+  const file = path.join(real, 'stopped.json');
+  const r = readPrivateJson(file, STOPPED_MAX, { private: true });
+  if (validStopped(r)) return new Set(r.list.map(e => e.generation));
+  return fs.existsSync(file) ? null : new Set();
+}
 export function readStopped(dir) {
   const none = new Set();
   let real; try { real = trustedDir(dir, { create: false }); } catch { return none; }

@@ -48,7 +48,7 @@ npx e2ebot [--no-open] [--port <n>]       Open the e2ebot UI window, or bring th
 npx e2ebot demo [options]                 Built-in demo: local test pages driven for ~60 s.
 npx e2ebot open [options] <url...>        Open the URLs and stream them until Ctrl-C.
 npx e2ebot run [options] <script.mjs> [script args...]
-npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log.
+npx e2ebot stop                           Stop the hub and its UI window. Runs then keep only their JSONL log until a hub starts again.
 ```
 
 `npx e2ebot` with no command starts the hub when none runs, then opens the UI window (a Chromium app window with no tabs
@@ -101,7 +101,8 @@ folder (`E2EBOT_STATE_DIR`, default `~/.e2ebot`). The first run that finds no hu
 runs that start together end up with one hub. The hub outlives the run and exits by itself after 10 minutes with no
 runs and no viewers. Closing the e2ebot window stops it at once when no run is connected; with runs it stays, and
 `npx e2ebot` opens the window again (each CLI run prints that hint when no other e2ebot UI shows it); in a terminal, `open` and `demo` also open or raise it when you press Enter. If it is killed, the runs reconnect and start a new one. A hub that you stop on purpose stays
-stopped: the runs that were connected to it keep only their JSONL log.
+stopped: the runs that were connected to it keep only their JSONL log until a hub starts again (`npx e2ebot`, or another
+run). They never start a hub themselves, but they wait, reconnect to the next one and stream again.
 
 A run captures frames only while a viewer watches it: with no viewer the screencast pauses (events, tab changes and
 the `E2EBOT_LOG` file keep flowing), so a run that nobody watches costs almost no CPU.

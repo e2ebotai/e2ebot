@@ -26,7 +26,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
   (or set `E2EBOT_OPEN=0`) unless the person asked for the window. `--port` works only with the bare `npx e2ebot`. `demo`, `open` and `run` reject it (exit 2). `E2EBOT_PORT` is not read. Any unknown command or option prints the help on stderr and exits 2.
 - Every run connects to one local hub (state dir `~/.e2ebot`, `E2EBOT_STATE_DIR` moves it). The first run starts it in
   the background when none runs. The hub **outlives the run** and exits by itself after 10 minutes with no runs and no
-  viewers. Closing the e2ebot window stops it at once when no run is connected; with runs it stays, and each CLI run that no other e2ebot UI shows prints `the e2ebot window was closed; run "npx e2ebot" to open it again` (`press Enter to open it again` for `open` and `demo` in a terminal: there Enter opens or raises the window). A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log.
+  viewers. Closing the e2ebot window stops it at once when no run is connected; with runs it stays, and each CLI run that no other e2ebot UI shows prints `the e2ebot window was closed; run "npx e2ebot" to open it again` (`press Enter to open it again` for `open` and `demo` in a terminal: there Enter opens or raises the window). A hub that a person stops on purpose stays stopped: the runs that were connected keep only their JSONL log until a hub starts again (bare `npx e2ebot`, or another run). They never start a hub themselves; they wait, reconnect to the next one and print `connected to the e2ebot hub` again.
   `E2EBOT_HUB_PORT` (default 3223, `0` = any free port) is read only by the hub a run starts: set it only in tests.
 - Bare `npx e2ebot`, and `stop` talk to the hub; `--no-ui` keeps a run off it. Only the library and the Playwright Test fixtures never open the window.
 - A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects, then one of `opened the e2ebot window`,
@@ -36,7 +36,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
   `e2ebot UI lost; reconnecting (the JSONL log goes on)` when it loses the hub.
 - Pass `--no-ui` (or `E2EBOT_UI=0`, or `register: false` in the library) to stream nothing: the run keeps only its JSONL
   log and never starts or contacts a hub. `CI` does the same unless `E2EBOT_OPEN=1` or `E2EBOT_UI=1`. A log-only run
-  prints `e2ebot UI <why>; this run keeps only its JSONL log` on stderr when the UI is gone for good.
+  prints `e2ebot UI <why>; this run keeps only its JSONL log` on stderr when the UI is gone for good. After a deliberate stop the line is `e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again`.
 - Set `E2EBOT_LABEL` (e.g. the task name) in each session so the person can tell the runs apart. The default label is
   the folder name plus the git branch.
 - The person watches all runs in the e2ebot UI. Start it only when asked. Bare `npx e2ebot` raises the UI window on the

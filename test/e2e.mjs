@@ -697,19 +697,29 @@ async function scenarioHub() {
   } finally { await survivors('case 3', dir3, [r0, r1, rp, rq].filter(Boolean)); for (const r of [r0, r1, rp, rq]) if (r) await stop(r).catch(() => {}); await reap(dir3); }
   // after a hub stop the run goes log-only and its JSONL keeps growing
   const dir5 = fs.mkdtempSync(path.join(SCRATCH, 'hub-')), log5 = path.join(dir5, 'run.jsonl'), grow = path.join(RUN, 'grow-hub.mjs');
-  fs.writeFileSync(grow, `export default async ({ page }) => { await page.goto(${JSON.stringify(P('/slow'))}); for (let i = 0; i < 40; i++) { await page.evaluate(n => console.log('tick' + n), i); await new Promise(r => setTimeout(r, 250)); } };\n`);
+  fs.writeFileSync(grow, `export default async ({ page }) => { await page.goto(${JSON.stringify(P('/slow'))}); for (let i = 0; i < 160; i++) { await page.evaluate(n => console.log('tick' + n), i); await new Promise(r => setTimeout(r, 250)); } };\n`);
   const h5 = cli(['run', grow], { env: { ...HUB_ENV(dir5), E2EBOT_LOG: log5 } });
   try {
     await waitFor(() => /connected to the e2ebot hub/.test(h5.out), 60000, 100);
     const size = () => { try { return fs.statSync(log5).size; } catch { return 0; } };
     check('j hub case 5: the JSONL grows while the hub is up', !!await waitFor(() => size() > 200, 15000, 100), 'size ' + size());
     const i5 = hubInfo(dir5); check('j hub case 5: the hub stops through /ctl', await hubStop(dir5) && !!i5 && !await portOpen(i5.port), 'pids ' + hubPids(dir5));
-    const lo = await waitFor(() => h5.out.includes('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log\n'), 20000, 100); const s0 = size(); await sleep(2500);
+    const lo = await waitFor(() => h5.out.includes('[e2ebot] e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again\n'), 20000, 100); const s0 = size(); await sleep(2500);
     check('j hub case 5: after the stop the run prints the exact log-only line (not a loss line)', !!lo && !/UI lost; reconnecting/.test(h5.out), h5.out.slice(-300));
     check('j hub case 5: no replacement hub starts while the run lives', hubPids(dir5).length === 0 && !hubInfo(dir5)?.pid, 'pids ' + hubPids(dir5) + ' ' + JSON.stringify(hubInfo(dir5)));
     check('j hub case 5: after the stop the JSONL keeps growing (log-only)', size() > s0 && !h5.exit, `size ${s0} -> ${size()} ` + h5.out.slice(-200));
-    const x5 = await Promise.race([h5.exited, sleep(30000).then(() => null)]);
-    check('j hub case 5: the script ends with exit 0, no survivor, no forced kill', x5?.code === 0 && hubPids(dir5).length === 0 && !hubInfo(dir5)?.pid, JSON.stringify(x5) + h5.out.slice(-200));
+    // a person starts a new hub (bare CLI) in the same state dir: the waiting run rejoins it and never started one itself
+    const nUp = () => (h5.out.match(/connected to the e2ebot hub/g) || []).length;
+    const hb5 = cli(['open', '--no-open', P('/static')], { env: HUB_ENV(dir5) }); // another run starts the new hub
+    try {
+      const re = await waitFor(() => nUp() >= 2, 30000, 100);
+      const n5 = hubInfo(dir5), id5 = h5.out.match(/\((run-\S+)\)/)?.[1]; let u5, runs5;
+      try { u5 = n5 && await uiClient(dir5); runs5 = u5 && await u5.wait(m => m.t === 'runs' && m.list?.some(r => r.runId === id5), 20000); } finally { u5?.ws?.terminate(); }
+      check('j hub case 5: a hub started later is rejoined (the run prints "connected to the e2ebot hub" a second time) and that hub lists the run', !!re && !!n5 && n5.generation !== i5?.generation && !!id5 && !!runs5, JSON.stringify({ re: !!re, n5: n5?.generation, i5: i5?.generation, id5, runs5 }).slice(0, 400) + h5.out.slice(-300));
+    } finally { await stop(hb5).catch(() => {}); }
+    const x5 = await Promise.race([h5.exited, sleep(60000).then(() => null)]);
+    check('j hub case 5: the script ends with exit 0, no forced kill, the waiting run delayed nothing', x5?.code === 0 && !h5.forced, JSON.stringify(x5) + h5.out.slice(-200));
+    check('j hub case 5: the hub that the run rejoined stops with /ctl and leaves nothing', await hubStop(dir5), 'pids ' + hubPids(dir5));
   } finally { await survivors('case 5', dir5, [h5]); await stop(h5).catch(() => {}); await reap(dir5); }
   // open --cdp-port: a Playwright client over CDP adds tabs; the run keeps streaming; the port is exclusive; SIGINT cleans up
   const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
