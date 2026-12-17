@@ -165,7 +165,10 @@ export async function launchPersistentChromium(dir, opts = {}) {
   const inUse = e => /SingletonLock|ProcessSingleton|profile appears to be in use/i.test(e?.message || '');
   const start = async () => ctxOf(await chromium.launchPersistentContext(dir, o));
   const ctxOf = ctx => {
-    const close = ctx.close.bind(ctx); ctx.close = async (...a) => { try { return await close(...a); } finally { unlock(); process.off('exit', unlock); } };
+    // Released on close(), and also when the browser closes by itself (crash, Browser.close over CDP).
+    const release = () => { unlock(); process.off('exit', unlock); };
+    const close = ctx.close.bind(ctx); ctx.close = async (...a) => { try { return await close(...a); } finally { release(); } };
+    ctx.once('close', release);
     process.once('exit', unlock);
     return ctx;
   };

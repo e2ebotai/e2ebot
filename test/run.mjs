@@ -1643,6 +1643,19 @@ test('launchPersistentChromium: a profile keeps its storage between launches; a 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('launchPersistentChromium: a browser that closes by itself releases the profile lock and the exit listener', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-close-'));
+  const exits = process.listenerCount('exit');
+  const ctx = await launchPersistentChromium(dir);
+  try {
+    const cdp = await ctx.newCDPSession(ctx.pages()[0]);
+    await Promise.all([ctx.waitForEvent('close', { timeout: 10000 }), cdp.send('Browser.close').catch(() => {})]);
+    assert.equal(fs.existsSync(path.join(dir, '.e2ebot.lock')), false, 'lock released');
+    assert.equal(process.listenerCount('exit'), exits, 'exit listener removed');
+    const again = await launchPersistentChromium(dir); await again.close(); // the same process can launch the profile again
+  } finally { await ctx.close().catch(() => {}); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('launchPersistentChromium: lock is atomic; a stale lock (dead pid) is taken over; a symlinked lock is refused', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-lock-'));
   try {
