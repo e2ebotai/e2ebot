@@ -4518,6 +4518,78 @@ hubTest('B4 T23: a paste is split in chunks of at most 2,048 units without cutti
   await p.waitForFunction(() => document.querySelector('.logs').textContent.includes('Paste too large'));
 });
 
+// ---- layout: grid, golden split, pin, follow, logs modal (UI only) ----
+const boxOf = (p, sel) => p.evaluate(sel => [...document.querySelectorAll(sel)].map(e => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }), sel);
+const cells = (n, o = {}) => Array.from({ length: n }, (_, i) => tabRec('c' + i, 0, { win: 'w' + i, ...o }));
+const evOf = (r, tabId, type, extra = {}) => r.delta({ t: 'event', tabId, ep: 0, ev: { type, ts: Date.now(), ...extra } });
+const largeOf = (p, win) => p.evaluate(w => document.querySelectorAll('.row')[w || 0].querySelector('.main .tile')?.dataset.tab, win);
+
+hubTest('B4 T24: grid columns and rows: 2 columns from 900 px, rows of 50%, a lone last cell keeps half the width, 1 column below 900 px', async ({ hub, dir, page }) => {
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
+  const r = await hubRun(hub, dir, { tabs: cells(1) }); await p.waitForSelector('.row'); const g = () => boxOf(p, '#grid').then(b => b[0]);
+  let c = await boxOf(p, '.row'), gb = await g(); assert.ok(c.length === 1 && c[0].w > gb.w - 20 && c[0].h > gb.h - 20, 'one browser fills the grid ' + JSON.stringify([c, gb]));
+  r.put(cells(2)[1]); await p.waitForFunction(() => document.querySelectorAll('.row').length === 2); c = await boxOf(p, '.row');
+  assert.ok(Math.abs(c[0].w - c[1].w) < 2 && c[1].x > c[0].x && c[0].h > gb.h - 20, 'two browsers: two columns of full height ' + JSON.stringify(c));
+  r.put(cells(3)[2]); await p.waitForFunction(() => document.querySelectorAll('.row').length === 3); c = await boxOf(p, '.row');
+  assert.ok(Math.abs(c[2].w - c[0].w) < 2 && c[2].y > c[0].y + 100 && Math.abs(c[0].h - gb.h / 2) < 12 && c[0].h >= 280, 'three: second row, half height, lone cell keeps half width ' + JSON.stringify(c));
+  for (const i of [3, 4]) r.put(cells(5)[i]); await p.waitForFunction(() => document.querySelectorAll('.row').length === 5); c = await boxOf(p, '.row');
+  assert.ok(c[4].y >= gb.y + gb.h - 1, 'five: the third row is below the fold'); assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('#grid')).scrollSnapType), 'y mandatory');
+  await p.setViewportSize({ width: 700, height: 900 }); await sleep(100); c = await boxOf(p, '.row'); assert.ok(c.every(x => x.x === c[0].x && x.w > 600), 'one column under 900 px ' + JSON.stringify(c));
+});
+
+hubTest('B4 T25: golden split: 76.4% large tab and a snapping column on the right; a tall cell puts the thumbnails below; one tab fills the cell', async ({ hub, dir, page }) => {
+  const tabs = ['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })); const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
+  const r = await hubRun(hub, dir, { tabs: tabs.slice(0, 1) }); await p.waitForSelector('.tile');
+  let m = (await boxOf(p, '.main'))[0], t = (await boxOf(p, '.tiles'))[0]; assert.ok(m.w > t.w - 16, 'one tab fills the cell');
+  r.put(tabs[1]); r.put(tabs[2]); await p.waitForFunction(() => document.querySelectorAll('.strip .tile').length === 2);
+  m = (await boxOf(p, '.main'))[0]; const s = (await boxOf(p, '.strip'))[0];
+  assert.ok(Math.abs(m.w / (m.w + s.w) - 0.764) < 0.01 && s.x > m.x + m.w && Math.abs(m.h - s.h) < 2, 'wide cell: column on the right ' + JSON.stringify([m, s]));
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).scrollSnapType), 'y mandatory'); assert.equal(await largeOf(p), 'c');
+  await p.locator('.strip .tile[data-tab="a"]').click(); assert.equal(await largeOf(p), 'a'); assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.strip .tile')].map(x => x.dataset.tab)), ['b', 'c'], 'strip keeps tab order');
+  assert.equal(await p.evaluate(() => document.querySelectorAll('canvas').length), 3, 'one canvas per tab, none cloned');
+  r.put(tabRec('d', 0, { win: 'w1' })); await p.waitForFunction(() => document.querySelectorAll('.row').length === 2);
+  const m2 = (await boxOf(p, '.main'))[0], s2 = (await boxOf(p, '.strip'))[0]; assert.ok(s2.y > m2.y + m2.h && s2.w > m2.w - 2 && Math.abs(m2.h / (m2.h + s2.h) - 0.618) < 0.02, 'tall cell: row below ' + JSON.stringify([m2, s2]));
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).scrollSnapType), 'x mandatory');
+});
+
+hubTest('B4 T26: pin browser and pin tab fill the grid; a pinned tab never moves; unpin and Esc restore the grid', async ({ hub, dir, page }) => {
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
+  const tabs = [...['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })), ...cells(5).slice(1)]; const r = await hubRun(hub, dir, { tabs }); await p.waitForFunction(() => document.querySelectorAll('.row').length === 5);
+  await p.locator('.row').first().getByRole('button', { name: 'Pin browser' }).click(); const g = (await boxOf(p, '#grid'))[0], f = (await boxOf(p, '.row.pin'))[0];
+  assert.ok(f.w > g.w - 20 && f.h > g.h - 20 && await p.evaluate(() => [...document.querySelectorAll('.row')].filter(r => getComputedStyle(r).display !== 'none').length === 1), 'one cell fills the grid');
+  await p.keyboard.press('Escape'); await p.waitForFunction(() => !document.querySelector('.row.pin')); assert.equal(await p.evaluate(() => [...document.querySelectorAll('.row')].filter(r => getComputedStyle(r).display !== 'none').length), 5);
+  await p.locator('.row').first().getByRole('button', { name: 'Pin tab' }).click(); await p.waitForSelector('.row.pin-tab');
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).display), 'none');
+  r.put(tabRec('pop', 0, { win: 'w0', opener: 'c' })); evOf(r, 'a', 'node:popup', { opened: 'pop' }); evOf(r, 'b', 'click'); await sleep(300);
+  assert.equal(await largeOf(p), 'a', 'the pinned tab holds'); assert.match(await p.locator('.row').first().locator('.more').textContent(), /\+3 tabs/);
+  await p.getByRole('button', { name: 'Unpin' }).click(); await p.waitForFunction(() => !document.querySelector('.row.pin')); assert.equal(await largeOf(p), 'a'); assert.equal(await p.locator('.more').first().textContent(), '');
+});
+
+hubTest('B4 T27: follow: counted events move the large tab at once; other events, iframes and the snapshot do not; a user click holds', async ({ hub, dir, page }) => {
+  const tabs = ['a', 'b', 'c', 'd'].map(t => tabRec(t, 0, { win: 'w0' })); const r = await hubRun(hub, dir, { tabs, events: [{ tabId: 'b', ep: 0, ev: { type: 'click' } }] });
+  const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 4); assert.equal(await largeOf(p), 'a', 'snapshot replay moves nothing');
+  const to = async (tab, type, extra, want) => { evOf(r, tab, type, extra); await p.waitForFunction(w => document.querySelector('.main .tile')?.dataset.tab === w, want, { timeout: 2000 }); };
+  const no = async (tab, type, extra) => { const was = await largeOf(p); evOf(r, tab, type, extra); await sleep(120); assert.equal(await largeOf(p), was, type + ' does not move'); };
+  for (const [tab, type, ex] of [['b', 'click'], ['c', 'input'], ['d', 'change'], ['a', 'node:navigated'], ['b', 'popstate'], ['c', 'hashchange'], ['d', 'doc-start', { top: true }], ['a', 'load', { top: true }]]) await to(tab, type, ex, tab);
+  for (const [tab, type, ex] of [['b', 'fetch-start'], ['b', 'xhr-end'], ['b', 'console.log'], ['b', 'error'], ['b', 'unhandledrejection'], ['b', 'node:requestfailed'], ['b', 'node:http404'], ['b', 'node:close'], ['b', 'node:input'], ['b', 'doc-start', { top: false }], ['b', 'load', { top: false }], ['b', 'weird']]) await no(tab, type, ex);
+  await to('a', 'node:popup', { opened: 'c' }, 'c'); await p.locator('.strip .tile[data-tab="b"]').click(); assert.equal(await largeOf(p), 'b'); evOf(r, 'b', 'click'); await sleep(100); assert.equal(await largeOf(p), 'b');
+  await to('d', 'click', {}, 'd');
+});
+
+hubTest('B4 T28: logs modal: no log in the cell, the same node opens in a dialog, closes by button, Esc and backdrop; a blocked tab empties it', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: [tabRec('a', 0, { win: 'w0' })], label: 'LL', events: [{ tabId: 'a', ep: 0, ev: { type: 'console.log', text: 'LINE-ONE' } }] });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForSelector('.tile'); const btn = p.getByRole('button', { name: 'Logs' });
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.logs')).display), 'none'); assert.equal(await p.evaluate(() => document.querySelector('#logdlg').open), false);
+  await p.evaluate(() => { window.__logs = document.querySelector('.logs'); }); await btn.click(); await p.waitForSelector('#logdlg[open] .logs');
+  assert.ok(await p.evaluate(() => window.__logs === document.querySelector('#logdlg .logs') && document.querySelectorAll('.logs').length === 1)); const d = (await boxOf(p, '#logdlg'))[0]; assert.ok(Math.abs(d.w - 960) < 2 && Math.abs(d.h - 640) < 2 && Math.abs(d.x + d.w / 2 - 720) < 2, JSON.stringify(d));
+  assert.match(await p.textContent('#logdlg .logs'), /LINE-ONE/); evOf(r, 'a', 'console.log', { text: 'LINE-TWO' }); await p.waitForFunction(() => document.querySelector('#logdlg .logs').textContent.includes('LINE-TWO'));
+  await p.keyboard.press('Escape'); await p.waitForFunction(() => !document.querySelector('#logdlg').open && window.__logs.parentNode.className === 'row'); assert.deepEqual(await p.evaluate(() => [document.activeElement.textContent, window.__logs.parentNode.className]), ['Logs', 'row']);
+  await btn.click(); await p.getByRole('button', { name: 'Close' }).click(); assert.equal(await p.evaluate(() => document.querySelector('#logdlg').open), false);
+  await btn.click(); await p.mouse.click(5, 5); assert.equal(await p.evaluate(() => document.querySelector('#logdlg').open), false);
+  await btn.click(); r.block('a', 1, 'https://app.test/login'); await p.waitForFunction(() => document.querySelector('.tile.blocked')); assert.equal(await p.evaluate(() => document.querySelector('#logdlg .log').childElementCount), 0);
+  assert.ok(!(await p.textContent('#logdlg')).includes('LINE-'), 'no line of the blocked tab'); r.send({ t: 'bye', reason: 'end' }); await p.waitForFunction(() => !document.querySelector('#logdlg').open && !document.querySelector('.logs'));
+});
+
 // ---- app window (B5): the hub's window in headless Chromium; openUrl is always a stub ---------------------------------
 const winTest = (name, fn, { launchFn, headless = true, platform } = {}) => test('app window ' + name, async () => {
   const dir = hubDir(), opened = [], calls = [];

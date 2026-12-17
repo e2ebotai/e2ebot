@@ -108,9 +108,10 @@ const takeState = page => page.evaluate(() => { const b = [...document.querySele
 // active tab's is shown), and one h2 (the active tab's). Each tile is activated in turn so the h2 can be read, then the original active tile is restored.
 // Both DOMs: the new one (.row > .tile) and master's (.card > .strip button.tab, canvas.active), so the harness gives a baseline there.
 const snap = page => page.evaluate(() => {
+  const byTab = (a, b) => (a.dataset.tab || '').localeCompare(b.dataset.tab || '', undefined, { numeric: true });
   const out = [];
   document.querySelectorAll('.row, .card').forEach((r, wi) => {
-    const old = r.classList.contains('card'), tiles = [...r.querySelectorAll(old ? '.strip button.tab' : '.tile')], cvs = [...r.querySelectorAll('canvas')], logs = [...r.querySelectorAll('.log')];
+    const old = r.classList.contains('card'), tiles = [...r.querySelectorAll(old ? '.strip button.tab' : '.tile')].sort(byTab), cvs = old ? [...r.querySelectorAll('canvas')] : tiles.map(t => t.querySelector('canvas')), logs = old ? [...r.querySelectorAll('.log')] : tiles.map(t => [...r.querySelectorAll('.log')].find(l => l.dataset.tab === t.dataset.tab));
     const h2 = r.querySelector('h2'), act = tiles.find(t => t.classList.contains('active'));
     const tab = (i, t) => { const cv = cvs[i]; return {
       win: wi, tabs: tiles.length, strip: !!t, head: h2.textContent, w: cv.width, h: cv.height, n: +cv.dataset.n || 0,
@@ -127,9 +128,10 @@ const snap = page => page.evaluate(() => {
 });
 // Structure of the dashboard: windows, tab counts, exactly one active tile/canvas and shown log per window and the h2 of the active tab.
 const structure = page => page.evaluate(() => [...document.querySelectorAll('.row, .card')].map(r => {
-  const old = r.classList.contains('card'), tiles = [...r.querySelectorAll(old ? '.strip button.tab' : '.tile')], cvs = [...r.querySelectorAll('canvas')], logs = [...r.querySelectorAll('.log')];
+  const byTab = (a, b) => (a.dataset.tab || '').localeCompare(b.dataset.tab || '', undefined, { numeric: true });
+  const old = r.classList.contains('card'), tiles = [...r.querySelectorAll(old ? '.strip button.tab' : '.tile')].sort(byTab), cvs = old ? [...r.querySelectorAll('canvas')] : tiles.map(t => t.querySelector('canvas')), logs = old ? [...r.querySelectorAll('.log')] : tiles.map(t => [...r.querySelectorAll('.log')].find(l => l.dataset.tab === t.dataset.tab));
   const i = tiles.findIndex(t => t.classList.contains('active'));
-  return { tabs: tiles.length, canvases: cvs.length, logs: logs.length, h2s: r.querySelectorAll('h2').length,
+  return { tabs: tiles.length, canvases: r.querySelectorAll('canvas').length, logs: r.querySelectorAll('.log').length, h2s: r.querySelectorAll('h2').length,
     activeTabs: tiles.filter(t => t.classList.contains('active')).length, activeCanvases: cvs.filter(v => v.classList.contains('active')).length,
     shownLogs: logs.filter(v => !v.classList.contains('hidden')).length,
     sameIndex: i >= 0 && cvs[i].classList.contains('active') && !logs[i].classList.contains('hidden'), head: r.querySelector('h2').textContent };
@@ -262,7 +264,7 @@ async function scenarioRun() {
 
 // Interactive: --interactive, the control link the runner prints (its dashboard origin swapped for the local one).
 // Only a dashboard with tiles and a runner with --interactive have it (older checkouts: n/a).
-const hasInteractive = () => fs.readFileSync(path.join(UI, 'dashboard.js'), 'utf8').includes("'tiles'") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
+const hasInteractive = () => fs.readFileSync(path.join(UI, 'dashboard.js'), 'utf8').includes("'tiles") && fs.readFileSync(path.join(REPO, BIN), 'utf8').includes('--interactive');
 const jsonl = f => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 const inputs = (f, kind, tabId) => jsonl(f).filter(e => e.type === 'event' && e.ev.type === 'node:input' && e.ev.kind === kind && (!tabId || e.tabId === tabId));
 async function scenarioInteractive() {
@@ -275,7 +277,7 @@ async function scenarioInteractive() {
   check('d interactive: dashboard connected', d.connected);
   d.tag('interactive');
   await waitFor(() => page.evaluate(() => !!document.querySelector('canvas.active:not(.noframe)')), 20000);
-  const tabsOf = () => page.$$eval('.tile', ts => ts.map(t => t.textContent + (t.classList.contains('active') ? '*' : '')));
+  const tabsOf = () => page.$$eval('.tile', ts => ts.sort((a, b) => a.dataset.tab.localeCompare(b.dataset.tab, undefined, { numeric: true })).map(t => t.textContent + (t.classList.contains('active') ? '*' : '')));
   const frac = async (fx, fy) => { const b = await page.evaluate(() => { const c = document.querySelector('canvas.active'), r = c.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, W: c.width, H: c.height }; });
     const k = Math.min(b.w / b.W, b.h / b.H), dw = b.W * k; await page.mouse.click(b.l + (b.w - dw) / 2 + fx * dw, b.t + fy * b.H * k); };
   await page.click('.take'); await sleep(1500);
@@ -319,7 +321,7 @@ async function scenarioInteractive() {
 
 // Geometry helpers (run in the dashboard page).
 const boxes = page => page.evaluate(() => [...document.querySelectorAll('.row')].map(r => { const b = e => { const x = e.getBoundingClientRect(); return { x: x.x, y: x.y, w: x.width, h: x.height }; };
-  return { row: b(r), tiles: [...r.querySelectorAll('.tile')].map(b) }; }));
+  return { row: b(r), tiles: [...r.querySelectorAll('.tile')].sort((x, y) => x.dataset.tab.localeCompare(y.dataset.tab, undefined, { numeric: true })).map(b) }; }));
 const near = (a, b, tol = 2) => Math.abs(a - b) <= tol;
 const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, name), scale: 'css' });
 
@@ -334,15 +336,16 @@ async function scenarioTiles() {
   check('e tiles: 3 tiles in one row, every canvas drawn (width > 0)', !!drawn, JSON.stringify(await page.$$eval('.tile canvas', cs => cs.map(c => c.width))));
   const bx = await boxes(page);
   const t = bx[0]?.tiles || [];
-  check('e tiles: one row, tiles side by side with equal width and the same top', bx.length === 1 && t.length === 3 && t.every((x, i) => near(x.y, t[0].y, 1) && near(x.w, t[0].w) && x.w > 200 && (!i || x.x > t[i - 1].x + t[i - 1].w - 1)), JSON.stringify(t.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
+  const big = await page.evaluate(() => { const b = e => { const x = e.getBoundingClientRect(); return { x: x.x, y: x.y, w: x.width, h: x.height }; }; return { main: b(document.querySelector('.main .tile')), strip: [...document.querySelectorAll('.strip .tile')].map(b) }; });
+  check('e tiles: one cell, the large tab takes 76.4% of the width, the other 2 tabs are a column on the right', bx.length === 1 && t.length === 3 && big.strip.length === 2 && big.strip.every(x => x.x > big.main.x + big.main.w && near(x.x, big.strip[0].x, 1) && x.w > 200) && big.strip[1].y > big.strip[0].y && Math.abs(big.main.w / (big.main.w + 6 + big.strip[0].w) - 0.764) < 0.02, JSON.stringify(big));
   check('e tiles: the row fills the width of the page', bx[0] && bx[0].row.w >= 1440 * 0.9, JSON.stringify(bx[0]?.row));
   const act = () => page.$$eval('.tile', ts => ts.map(t => t.classList.contains('active') ? getComputedStyle(t).outlineWidth + ' ' + getComputedStyle(t).outlineStyle + ' ' + getComputedStyle(t).outlineColor : ''));
   const a0 = await act();
   check('e tiles: exactly one active tile, with a 2 px solid outline', a0.filter(Boolean).length === 1 && /^2px solid rgb\(/.test(a0.find(Boolean)) && !/0, 0, 0, 0/.test(a0.find(Boolean)), a0.join('|'));
-  const i0 = a0.findIndex(Boolean), i1 = (i0 + 1) % 3, head0 = await page.textContent('.row h2');
-  await page.click(`.tile:nth-child(${i1 + 1}) .thead`);
-  const a1 = await act();
-  check('e tiles: clicking another tile moves the active outline (and the row header)', a1.filter(Boolean).length === 1 && !!a1[i1] && (await page.textContent('.row h2')) !== head0, a1.map(Boolean).join(',') + ' ' + head0);
+  const head0 = await page.textContent('.row h2'), main0 = await page.getAttribute('.main .tile', 'data-tab');
+  await page.click('.strip .tile .thead');
+  const a1 = await act(), main1 = await page.getAttribute('.main .tile', 'data-tab');
+  check('e tiles: clicking a thumbnail makes it the large tab (outline and row header move)', a1.filter(Boolean).length === 1 && main1 !== main0 && (await page.textContent('.row h2')) !== head0, a1.map(Boolean).join(',') + ' ' + head0);
   await checkStructure('e tiles', page, 3, 1);
   await shot(page, '1-one-window-several-tabs.png');
   // Without --interactive the Take control button is visible but disabled, with the reason.
@@ -350,10 +353,10 @@ async function scenarioTiles() {
   check('e tiles: no --interactive: Take control shown, disabled, with tooltip and aria-description', tb.vis && tb.dis && tb.text === 'Take control' && tb.title === 'Start the run with --interactive to take control' && tb.desc === tb.title, JSON.stringify(tb));
   await page.click('.take', { force: true, timeout: 1500 }).catch(() => {}); await sleep(300);
   check('e tiles: the disabled button does nothing', await page.evaluate(() => !document.body.classList.contains('has-ctl')) && !d.sent.some(m => m.t === 'take'));
-  // Under 760 px: rows stack, tiles wrap, the page does not scroll sideways.
+  // Under 900 px: one column, the cell is taller than wide (thumbnails below), the page does not scroll sideways.
   await page.setViewportSize({ width: 600, height: 900 }); await sleep(500);
-  const nar = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, tiles: [...document.querySelectorAll('.tile')].map(t => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width]; }) }));
-  check('e tiles: under 760 px tiles wrap and the page has no horizontal scroll', nar.sw <= nar.cw && nar.tiles.every(x => x[0] >= 0 && x[0] + x[2] <= nar.cw + 1) && nar.tiles[1][1] > nar.tiles[0][1], JSON.stringify(nar));
+  const nar = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, row: (r => [r.x, r.width])(document.querySelector('.row').getBoundingClientRect()), main: document.querySelector('.main').getBoundingClientRect().bottom, strip: document.querySelector('.strip').getBoundingClientRect().top }));
+  check('e tiles: under 900 px the cell fits the width, the thumbnails sit below the large tab, no horizontal page scroll', nar.sw <= nar.cw && nar.row[0] >= 0 && nar.row[0] + nar.row[1] <= nar.cw + 1 && nar.strip >= nar.main, JSON.stringify(nar));
   const ex = await stop(h);
   check('e tiles: SIGINT exits 130, no leftover process', ex?.code === 130 && noLeft(h), JSON.stringify(ex) + ' leftover=' + h.leftover);
   report('tiles', d.issues); await d.ctx.close(); return d.issues;
@@ -385,7 +388,7 @@ export default async ({ context, page, live }) => {
   check('f windows: the CSS viewport stays 1280 wide', /vp 1280/.test(h.out), (h.out.match(/dsf \d+ vp \d+/) || [])[0]);
   await checkStructure('f windows', page, 5, 2);
   const out = await boxes(page), r = out.map(x => x.row);
-  check('f windows: rows share the height equally, tiles per row 3 and 2, no row overlaps', out.length === 2 && near(r[0].h, r[1].h, 2) && r[1].y >= r[0].y + r[0].h - 1 && out[0].tiles.length === 3 && out[1].tiles.length === 2, JSON.stringify(r.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
+  check('f windows: two cells side by side with the same height, tiles per cell 3 and 2, no cell overlaps', out.length === 2 && near(r[0].h, r[1].h, 2) && near(r[0].y, r[1].y, 2) && r[1].x >= r[0].x + r[0].w - 1 && out[0].tiles.length === 3 && out[1].tiles.length === 2, JSON.stringify(r.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
   check('f windows: each row has its own active outline', await page.evaluate(() => [...document.querySelectorAll('.row')].every(r => r.querySelectorAll('.tile.active').length === 1 && getComputedStyle(r.querySelector('.tile.active')).outlineWidth === '2px')));
   const takeBtns = await page.$$eval('.take', bs => bs.map(b => !b.hidden && !b.disabled));
   check('f windows: the run is interactive, both rows can take control', takeBtns.length === 2 && takeBtns.every(Boolean), takeBtns.join());
@@ -398,9 +401,9 @@ export default async ({ context, page, live }) => {
   await page.locator('.row').first().locator('.take').click(); d.tag('windows control');
   await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000);
   const ctl = await page.evaluate(() => { const r = document.querySelector('.row.ctl'), t = r?.querySelector('.tile.active'), x = t?.getBoundingClientRect(), hd = document.querySelector('header').getBoundingClientRect();
-    return { tile: x && { x: x.x, y: x.y, w: x.width, h: x.height }, hdr: hd.height, vw: innerWidth, vh: innerHeight, otherRows: [...document.querySelectorAll('.row:not(.ctl)')].map(o => getComputedStyle(o).display), otherTiles: [...(r?.querySelectorAll('.tile:not(.active)') || [])].map(o => getComputedStyle(o).display),
+    return { tile: x && { x: x.x, y: x.y, w: x.width, h: x.height }, hdr: hd.height, vw: innerWidth, vh: innerHeight, otherRows: [...document.querySelectorAll('.row:not(.ctl)')].map(o => getComputedStyle(o).display), otherTiles: [...(r?.querySelectorAll('.tile:not(.active)') || [])].map(o => getComputedStyle(o.parentNode).display),
       view: t?.querySelector('.view').getBoundingClientRect().toJSON(), title: t?.querySelector('.ttl').textContent }; });
-  const availH = ctl.vh - ctl.hdr - 50; // the hub page keeps a 50 px log strip under the expanded tile
+  const availH = ctl.vh - ctl.hdr - 26; // the cell bar (26 px) stays; no log strip in any cell
   check('f windows: controlled tile fills >= 90% of the width and of the height under the header', ctl.tile && ctl.tile.w >= 0.9 * ctl.vw && ctl.tile.h >= 0.9 * availH && ctl.tile.y >= ctl.hdr - 1, JSON.stringify({ ...ctl.tile, vw: ctl.vw, availH }));
   check('f windows: the header stays visible; other rows and tiles are hidden', ctl.hdr > 20 && ctl.otherRows.every(x => x === 'none') && ctl.otherTiles.every(x => x === 'none') && ctl.title === 'Click', JSON.stringify({ r: ctl.otherRows, t: ctl.otherTiles, title: ctl.title }));
   const takes = await waitFor(() => { const t = d.sent.slice(nSent).filter(m => m.t === 'take'); return t.length && t; }, 5000, 100) || [];
@@ -438,7 +441,7 @@ export default async ({ context, page, live }) => {
 
 // A row with more tiles than fit scrolls sideways: a new active tab is scrolled into view, and give back restores the scroll.
 async function scenarioScroll() {
-  section('h', 'row scroll: active tile visible, give back restores scrollLeft');
+  section('h', 'strip scroll: the large tab is the active one, give back restores the strip scroll, keyboard');
   if (!hasInteractive()) { na('h scroll: this checkout has no --interactive / tiles'); return []; }
   const script = path.join(RUN, 'scroll.mjs');
   fs.writeFileSync(script, `export default async ({ context, page }) => {
@@ -451,36 +454,27 @@ async function scenarioScroll() {
   const d = await dash('scroll', { viewport: { width: 1000, height: 700 } }); const page = d.page;
   await waitFor(() => page.evaluate(() => document.querySelectorAll('.tile').length === 6), 30000);
   await sleep(800);
-  // Activate the last tile on purpose, with a DOM click (Playwright's click would scroll it into view itself): only showTile() can bring it in sight.
-  await page.evaluate(() => { document.querySelector('.tile').click(); }); await sleep(300);
-  await page.evaluate(() => { document.querySelector('.tiles').scrollLeft = 0; }); await sleep(200);
-  await page.evaluate(() => { document.querySelector('.tile:last-child').click(); }); await sleep(400);
-  const inside = () => page.evaluate(() => { const r = document.querySelector('.tiles').getBoundingClientRect(), t = document.querySelector('.tile.active').getBoundingClientRect(); return t.left >= r.left - 2 && t.right <= r.right + 2; });
-  const ov = await page.evaluate(() => { const t = document.querySelector('.tiles'); return { sw: t.scrollWidth, cw: t.clientWidth, sl: t.scrollLeft }; });
-  check('h scroll: 6 tiles overflow the row, and the newest (active) tile is scrolled into view', ov.sw > ov.cw + 50 && ov.sl > 0 && await inside(), JSON.stringify(ov));
-  const before = await page.evaluate(() => document.querySelector('.tiles').scrollLeft);
+  // 6 tabs: the strip (right column) overflows and snaps; a DOM click on its last tile makes that tab the large one.
+  await page.evaluate(() => { document.querySelector('.strip .tile:last-child').click(); }); await sleep(400);
+  const lastTab = await page.evaluate(() => document.querySelector('.main .tile').dataset.tab);
+  await page.evaluate(() => { document.querySelector('.strip').scrollTop = 1e6; }); await sleep(200);
+  const ov = await page.evaluate(() => { const t = document.querySelector('.strip'); return { sh: t.scrollHeight, ch: t.clientHeight, st: t.scrollTop, act: document.querySelector('.tile.active')?.parentNode.className }; });
+  check('h scroll: 6 tabs: the strip overflows and scrolls, the active tab is the large one in .main', ov.sh > ov.ch + 20 && ov.st > 0 && ov.act === 'main', JSON.stringify(ov));
+  const before = await page.evaluate(() => document.querySelector('.strip').scrollTop);
   await page.click('.take'); d.tag('scroll control');
   await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000); await sleep(400);
   await page.click('.row.ctl .take'); d.tag('scroll give back');
   await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000); await sleep(400);
-  const after = await page.evaluate(() => document.querySelector('.tiles').scrollLeft);
-  check('h scroll: give back restores scrollLeft (within 2 px) and the active tile is inside the row', near(after, before, 2) && await inside(), JSON.stringify({ before, after }));
-  // A short viewport: the controlled row has no 240 px minimum, so it fits and the picture is shown whole (contain).
-  await page.setViewportSize({ width: 900, height: 200 }); await sleep(300);
-  await page.click('.take'); d.tag('scroll short viewport');
-  await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000); await sleep(600);
-  const sh = await page.evaluate(() => { const r = document.querySelector('.row.ctl').getBoundingClientRect(), v = document.querySelector('.row.ctl .tile.active .view').getBoundingClientRect(); return { rowBottom: r.bottom, vh: innerHeight, viewH: v.height, viewBottom: v.bottom, sy: document.documentElement.scrollHeight }; });
-  check('h scroll: in control mode at 900x200 the row fits the viewport and the picture area has height', sh.rowBottom <= sh.vh + 1 && sh.viewH > 20 && sh.viewBottom <= sh.vh + 1, JSON.stringify(sh));
-  await page.click('.row.ctl .take'); d.tag('scroll give back 2');
-  await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000);
-  await page.setViewportSize({ width: 1000, height: 700 }); await sleep(300);
+  const after = await page.evaluate(() => document.querySelector('.strip').scrollTop);
+  check('h scroll: give back restores the strip scroll (within 2 px) and the same tab is large', near(after, before, 2) && await page.evaluate(t => document.querySelector('.main .tile').dataset.tab === t, lastTab), JSON.stringify({ before, after }));
   // Keyboard: Enter and Space activate a tile; a closed tile is not focusable (tabindex -1) and aria-disabled.
-  const kb = await page.evaluate(() => { const t = [...document.querySelectorAll('.tile')][0]; t.focus(); return { ti: t.tabIndex }; });
-  await page.keyboard.press('Enter');
-  check('h scroll: Enter on a focused tile activates it', await page.evaluate(() => document.querySelectorAll('.tile')[0].classList.contains('active')), JSON.stringify(kb));
-  await page.evaluate(() => document.querySelectorAll('.tile')[2].focus()); await page.keyboard.press('Space');
-  check('h scroll: Space on a focused tile activates it', await page.evaluate(() => document.querySelectorAll('.tile')[2].classList.contains('active')));
-  const fo = await page.evaluate(() => { const t = document.querySelectorAll('.tile')[3]; t.focus(); return getComputedStyle(t).outlineStyle; });
+  const strip = n => page.evaluate(n => { const t = document.querySelectorAll('.strip .tile')[n]; t.focus(); return t.dataset.tab; }, n);
+  const big = () => page.evaluate(() => document.querySelector('.main .tile').dataset.tab);
+  const t1 = await strip(1); await page.keyboard.press('Enter');
+  check('h scroll: Enter on a focused thumbnail makes it the large tab', await big() === t1, t1);
+  const t2 = await strip(2); await page.keyboard.press('Space');
+  check('h scroll: Space on a focused thumbnail makes it the large tab', await big() === t2, t2);
+  const fo = await page.evaluate(() => { const t = document.querySelectorAll('.strip .tile')[3]; t.focus(); return getComputedStyle(t).outlineStyle; });
   await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab');
   const fv = await page.evaluate(() => { const t = document.activeElement; return t?.classList.contains('tile') ? getComputedStyle(t).outlineStyle : 'n/a:' + t?.tagName; });
   check('h scroll: a keyboard-focused tile shows a dashed focus outline, distinct from the solid active one', fv === 'dashed', fo + ' ' + fv);

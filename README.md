@@ -11,6 +11,12 @@ machine: the hub listens on `127.0.0.1` only.
 npx e2ebot demo
 ```
 
+The UI shows one cell per browser window: up to 2x2 at a time, then rows that snap as you scroll (one column on a
+narrow window). In a cell the active tab is large and the other tabs form a column of thumbnails (a row below it when
+the cell is taller than wide). The large tab follows the test's clicks, inputs, navigations and popups until you pin a
+tab or the browser; `Esc` or **Unpin** returns to the grid. Each browser's event log opens in a dialog from its
+**Logs** button.
+
 A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects to the hub. `demo`, `open` and `run` then open the e2ebot window when no
 UI is open (see below); the library and the Playwright Test fixtures never do. The hub ends by itself after 10 minutes with no runs and no viewers, or at once when you close the window and no run is connected.
 

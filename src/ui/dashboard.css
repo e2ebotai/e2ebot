@@ -21,26 +21,51 @@ button{font:inherit;cursor:pointer}
 
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important}}
 
-/* One section per run, a compact header, then its rows. */
-.run{flex:none;display:flex;flex-direction:column;gap:6px;min-width:0}.run[hidden]{display:none}
-.rh{display:flex;align-items:baseline;gap:10px;padding:0 2px;font-size:12px;color:#999;min-width:0}
+/* Runs are transparent: the cells of every run are cells of one grid. A run with no cell yet shows its label (.rh). */
+.run{display:contents}.run[hidden]{display:none}
+.rh{display:none;align-items:baseline;gap:10px;padding:0 2px;font-size:12px;color:#999;min-width:0}
+.run:not(:has(.row)) .rh{display:flex}
 .rl{color:#f2f2f2;font-size:13px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rid{font:11px ui-monospace,Menlo,monospace;flex:none}.rn{margin-left:auto;flex:none}
-.run>.row{flex:none;height:300px}
 
-/* Live grid: one row per window (equal heights), one tile per tab (equal widths) side by side. */
-#grid{display:none;flex:1;min-height:0;flex-direction:column;gap:10px;padding:10px;overflow-y:auto}
-body.has-cards #grid{display:flex}
+/* Browser grid: one cell per window. 2 columns from 900 px, rows of 50% of the area (at least 280 px), one row at a time (snap). */
+#grid{display:none;position:relative;flex:1;min-height:0;gap:6px;padding:6px;overflow-y:auto;scroll-snap-type:y mandatory;scroll-padding:6px}
+body.has-cards #grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:max(calc(50% - 3px),280px)}
+body.has-cards #grid[data-n="0"]{display:flex;flex-direction:column;gap:10px;padding:10px}
+body.has-cards #grid[data-n="1"]{grid-template-columns:minmax(0,1fr);grid-auto-rows:100%}
+body.has-cards #grid[data-n="2"]{grid-auto-rows:100%}
 body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=connecting]) #grid{display:none}
-.row{flex:1 1 0;min-height:240px;display:flex;flex-direction:column;min-width:0;background:#1b1b1b;border:1px solid #333;border-radius:6px;overflow:hidden}
+#grid:not([data-n="0"]) .run:not(:has(.row)) .rh{position:absolute;left:10px;bottom:8px;z-index:2}
+@media (max-width:899px){
+  body.has-cards #grid,body.has-cards #grid[data-n="2"]{grid-template-columns:minmax(0,1fr);grid-auto-rows:max(calc(50% - 3px),280px)}
+  body.has-cards #grid[data-n="1"]{grid-auto-rows:100%}
+}
+.row{scroll-snap-align:start;container:cell/size;min-width:0;min-height:0;display:flex;flex-direction:column;background:#1b1b1b;border:1px solid #333;border-radius:6px;overflow:hidden}
 .bar{display:flex;align-items:center;gap:6px;height:26px;background:#262626;flex:none;min-width:0;padding-left:8px}
-.wl{flex:none;color:#9ca3af;font-size:12px}.wl:empty{display:none}
+.wl{flex:none;max-width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:12px}.wl:empty{display:none}
 .row h2{flex:1;min-width:0;font-size:12px;margin:0;padding:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.take{flex:none;margin:2px 6px 2px 0;padding:0 10px;border-radius:5px;border:1px solid #2f6f4a;background:#173524;color:#86efac;font-size:12px;line-height:20px}.take:hover:not(:disabled){background:#1f4a32}
+.note{flex:none;max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#fde68a}.note:empty{display:none}
+.more{flex:none;font-size:12px;color:#93c5fd}.more:empty{display:none}
+.bb,.take{flex:none;margin:2px 0;padding:0 8px;border-radius:5px;border:1px solid #444;background:#2e2e2e;color:#ddd;font-size:12px;line-height:20px}.bb:hover:not(:disabled){background:#3a3a3a}.bb[hidden]{display:none}.bb:disabled{opacity:.5;cursor:default}
+.take{margin:2px 6px 2px 0;padding:0 10px;border-color:#2f6f4a;background:#173524;color:#86efac}.take:hover:not(:disabled){background:#1f4a32}
 .take.on{border-color:#a16207;background:#422006;color:#fde68a}.take[hidden]{display:none}.take:disabled{opacity:.5;cursor:not-allowed}
 .kb{position:absolute;left:-9999px;width:1px;height:1px;opacity:0}
-.tiles{flex:1;min-height:0;display:flex;gap:6px;padding:6px;overflow-x:auto;overflow-y:hidden}
-.tile{flex:1 1 0;min-width:220px;min-height:0;display:flex;flex-direction:column;background:#161616;border:1px solid #333;border-radius:4px;outline:2px solid transparent;outline-offset:-2px;cursor:pointer;overflow:hidden}
+/* Tiles of a cell: the large tab takes at most 76.4% (85.4% when the browser fills the grid) and the others a snapping column on the right.
+   The large tab is never wider than its picture at full height (--ar: the frame's width/height; 100cqh - 62px: cell height less bar, padding, borders, tab header),
+   so a short cell gives the column the rest. A tall cell puts the others in a row below (61.8% / 38.2%). */
+.tiles{--ar:16/9;--cap:.764;flex:1;min-height:0;display:grid;grid-template:minmax(0,1fr)/minmax(0,min(calc((100% - 6px) * var(--cap)),calc((100cqh - 62px) * var(--ar) + 2px))) minmax(0,1fr);gap:6px;padding:6px}
+.row.full .tiles{--cap:.854}
+.tiles.one{grid-template:minmax(0,1fr)/minmax(0,1fr)}.tiles.one .strip{display:none}
+.main{display:flex;min-width:0;min-height:0}
+.strip{container-type:size;display:flex;flex-direction:column;gap:6px;min-width:0;min-height:0;overflow:hidden auto;scroll-snap-type:y mandatory;overscroll-behavior:contain}
+@container cell (aspect-ratio < 1){
+  .tiles:not(.one){grid-template:61.8fr 38.2fr/minmax(0,1fr)}
+  .strip{flex-direction:row;overflow:auto hidden;scroll-snap-type:x mandatory}
+  .strip .tile{flex:0 0 calc((100cqh - 24px) * var(--ar) + 2px)}
+}
+.tile{flex:1 1 0;min-width:0;min-height:0;display:flex;flex-direction:column;background:#161616;border:1px solid #333;border-radius:4px;outline:2px solid transparent;outline-offset:-2px;cursor:pointer;overflow:hidden}
+/* A thumbnail is as tall as its picture at the column width: no empty band under it. */
+.strip .tile{flex:0 0 calc(24px + (100cqw - 2px) / var(--ar));scroll-snap-align:start}
 .tile.active{outline-color:#60a5fa;border-color:#60a5fa}
 .tile:focus-visible{outline:2px dashed #facc15;outline-offset:-2px}
 .tile.blocked .thead{color:#fca5a5}.tile.closed{opacity:.55}
@@ -52,17 +77,24 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 .view canvas{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:contain;object-position:top center;background:#0d0d0d}
 .ph{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:#2c2c2c;color:#aaa}
 .view canvas.noframe{display:none}.view canvas.noframe+.ph{display:flex}
-.logs{flex:none;height:70px;background:#141414;border-top:1px solid #2a2a2a;min-height:0}
+/* The log never shows in a cell: one modal moves the browser's .logs node in and out. */
+.row .logs{display:none}
 .log{height:100%;overflow:auto;font:11px/1.45 ui-monospace,Menlo,monospace;padding:4px 8px;white-space:pre-wrap}.log.hidden{display:none}
+#logdlg{width:min(960px,calc(100vw - 32px));height:min(640px,calc(100vh - 32px));max-width:none;max-height:none;padding:0;border:1px solid #444;border-radius:8px;background:#141414;color:#ddd;overflow:hidden}
+#logdlg[open]{display:flex;flex-direction:column}#logdlg::backdrop{background:rgb(0 0 0/.6)}
+.dh{display:flex;align-items:center;gap:8px;height:34px;flex:none;padding:0 8px 0 12px;background:#262626}
+.dh h2{flex:1;min-width:0;font-size:12px;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#logbody{display:contents}
+#logdlg .logs{display:block;flex:1;min-height:0;background:#141414}
 .reload{flex:none;padding:0 8px;border-radius:5px;border:1px solid #444;background:#2e2e2e;color:#ddd;font-size:14px;line-height:18px}.reload:hover:not(:disabled){background:#3a3a3a}.reload:disabled{opacity:.4;cursor:default}.reload[hidden]{display:none}
-/* Control: the controlled window's active tile fills the area under the header; other rows and tiles are hidden. */
-body.has-ctl .row:not(.ctl){display:none}body.has-ctl #grid{padding:0;gap:0;overflow:hidden}
-body.has-ctl .run{display:none}body.has-ctl .run:has(.row.ctl){display:flex;flex:1;min-height:0;gap:0}body.has-ctl .run>.row.ctl{height:auto}
-.row.ctl{flex:1;min-height:0;border-color:#f59e0b;border-radius:0;box-shadow:inset 0 0 0 2px #f59e0b55}
-.row.ctl .tiles{padding:0;gap:0;overflow:hidden}.row.ctl .tile:not(.active){display:none}.row.ctl .tile{min-width:0;border-radius:0;border:0;outline-color:#f59e0b}
-.row.ctl .logs{height:50px}.row.ctl canvas.active{cursor:crosshair}
-@media (max-width:760px){
-  #grid{overflow-y:auto}.row{flex:none;min-height:0}.tiles{flex-wrap:wrap;overflow:visible;flex:none}.tile{flex:1 1 100%;height:240px}
-  body.has-ctl .row.ctl{flex:1;min-height:0}body.has-ctl .row.ctl .tiles{flex:1;flex-wrap:nowrap}body.has-ctl .row.ctl .tile{height:auto;flex:1 1 0}
-}
-
+/* Pin and control: the cell fills the grid area, the others are hidden. A pinned or controlled tab fills it alone. */
+body.has-full .row:not(.full){display:none}
+body.has-full #grid,body.has-full #grid[data-n]{grid-template-columns:minmax(0,1fr);grid-auto-rows:100%;overflow:hidden}
+body.has-ctl #grid{padding:0;gap:0}
+.row.ctl .strip,.row.pin-tab .strip{display:none}
+.row.ctl .tiles,.row.pin-tab .tiles{grid-template:minmax(0,1fr)/minmax(0,1fr)}
+.row.ctl{border-color:#f59e0b;border-radius:0;box-shadow:inset 0 0 0 2px #f59e0b55}
+.row.ctl .tiles{padding:0;gap:0}.row.ctl .tile{border-radius:0;border:0;outline-color:#f59e0b}.row.ctl canvas.active{cursor:crosshair}
+/* Inner scrollbars show only while the pointer is over their scroll container (thin, so the layout does not shift). */
+main,#grid,.strip,.log{scrollbar-width:thin;scrollbar-color:transparent transparent}
+main:hover,#grid:hover,.strip:hover,.log:hover{scrollbar-color:#555 transparent}
