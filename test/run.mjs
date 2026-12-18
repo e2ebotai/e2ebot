@@ -4577,14 +4577,14 @@ hubTest('B4 T25: golden split: 76.4% large tab and a snapping column on the righ
 hubTest('B4 T26: pin browser and pin tab fill the grid; a pinned tab never moves; unpin and Esc restore the grid', async ({ hub, dir, page }) => {
   const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 });
   const tabs = [...['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })), ...cells(5).slice(1)]; const r = await hubRun(hub, dir, { tabs }); await p.waitForFunction(() => document.querySelectorAll('.row').length === 5);
-  await p.locator('.row').first().getByRole('button', { name: 'Pin browser' }).click(); const g = (await boxOf(p, '#grid'))[0], f = (await boxOf(p, '.row.pin'))[0];
+  await p.locator('.row').first().getByRole('button', { name: 'Pin browser', exact: true }).click(); const g = (await boxOf(p, '#grid'))[0], f = (await boxOf(p, '.row.pin'))[0];
   assert.ok(f.w > g.w - 20 && f.h > g.h - 20 && await p.evaluate(() => [...document.querySelectorAll('.row')].filter(r => getComputedStyle(r).display !== 'none').length === 1), 'one cell fills the grid');
   await p.keyboard.press('Escape'); await p.waitForFunction(() => !document.querySelector('.row.pin')); assert.equal(await p.evaluate(() => [...document.querySelectorAll('.row')].filter(r => getComputedStyle(r).display !== 'none').length), 5);
-  await p.locator('.row').first().getByRole('button', { name: 'Pin tab' }).click(); await p.waitForSelector('.row.pin-tab');
+  await p.locator('.row').first().locator('.main .tile').getByRole('button', { name: 'Pin tab', exact: true }).click(); await p.waitForSelector('.row.pin-tab');
   assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).display), 'none');
   r.put(tabRec('pop', 0, { win: 'w0', opener: 'c' })); evOf(r, 'a', 'node:popup', { opened: 'pop' }); evOf(r, 'b', 'click'); await sleep(300);
   assert.equal(await largeOf(p), 'a', 'the pinned tab holds'); assert.match(await p.locator('.row').first().locator('.more').textContent(), /\+3 tabs/);
-  await p.getByRole('button', { name: 'Unpin' }).click(); await p.waitForFunction(() => !document.querySelector('.row.pin')); assert.equal(await largeOf(p), 'a'); assert.equal(await p.locator('.more').first().textContent(), '');
+  await p.getByRole('button', { name: 'Unpin tab', exact: true }).click(); await p.waitForFunction(() => !document.querySelector('.row.pin')); assert.equal(await largeOf(p), 'a'); assert.equal(await p.locator('.more').first().textContent(), '');
 });
 
 hubTest('B4 T27: follow: counted events move the large tab at once; other events, iframes and the snapshot do not; a user click holds', async ({ hub, dir, page }) => {
@@ -4600,12 +4600,12 @@ hubTest('B4 T27: follow: counted events move the large tab at once; other events
 
 hubTest('B4 T28: logs modal: no log in the cell, the same node opens in a dialog, closes by button, Esc and backdrop; a blocked tab empties it', async ({ hub, dir, page }) => {
   const r = await hubRun(hub, dir, { tabs: [tabRec('a', 0, { win: 'w0' })], label: 'LL', events: [{ tabId: 'a', ep: 0, ev: { type: 'console.log', text: 'LINE-ONE' } }] });
-  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForSelector('.tile'); const btn = p.getByRole('button', { name: 'Logs' });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForSelector('.tile'); const btn = p.getByRole('button', { name: 'Logs', exact: true });
   assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.logs')).display), 'none'); assert.equal(await p.evaluate(() => document.querySelector('#logdlg').open), false);
   await p.evaluate(() => { window.__logs = document.querySelector('.logs'); }); await btn.click(); await p.waitForSelector('#logdlg[open] .logs');
   assert.ok(await p.evaluate(() => window.__logs === document.querySelector('#logdlg .logs') && document.querySelectorAll('.logs').length === 1)); const d = (await boxOf(p, '#logdlg'))[0]; assert.ok(Math.abs(d.w - 960) < 2 && Math.abs(d.h - 640) < 2 && Math.abs(d.x + d.w / 2 - 720) < 2, JSON.stringify(d));
   assert.match(await p.textContent('#logdlg .logs'), /LINE-ONE/); evOf(r, 'a', 'console.log', { text: 'LINE-TWO' }); await p.waitForFunction(() => document.querySelector('#logdlg .logs').textContent.includes('LINE-TWO'));
-  await p.keyboard.press('Escape'); await p.waitForFunction(() => !document.querySelector('#logdlg').open && window.__logs.parentNode.className === 'row'); assert.deepEqual(await p.evaluate(() => [document.activeElement.textContent, window.__logs.parentNode.className]), ['Logs', 'row']);
+  await p.keyboard.press('Escape'); await p.waitForFunction(() => !document.querySelector('#logdlg').open && window.__logs.parentNode.className === 'row'); assert.deepEqual(await p.evaluate(() => [document.activeElement.getAttribute('aria-label'), window.__logs.parentNode.className]), ['Logs', 'row']);
   await btn.click(); await p.getByRole('button', { name: 'Close' }).click(); assert.equal(await p.evaluate(() => document.querySelector('#logdlg').open), false);
   await btn.click(); await p.mouse.click(5, 5); assert.equal(await p.evaluate(() => document.querySelector('#logdlg').open), false);
   await btn.click(); r.block('a', 1, 'https://app.test/login'); await p.waitForFunction(() => document.querySelector('.tile.blocked')); assert.equal(await p.evaluate(() => document.querySelector('#logdlg .log').childElementCount), 0);
@@ -4615,7 +4615,7 @@ hubTest('B4 T28: logs modal: no log in the cell, the same node opens in a dialog
 hubTest('B4 T29: closing a pinned tab removes pin-tab and shows the strip', async ({ hub, dir, page }) => {
   const r = await hubRun(hub, dir, { tabs: ['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })) });
   const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 3);
-  await p.getByRole('button', { name: 'Pin tab' }).click(); await p.waitForSelector('.row.pin-tab');
+  await p.getByRole('button', { name: 'Pin tab', exact: true }).first().click(); await p.waitForSelector('.row.pin-tab');
   r.delta({ t: 'closed', tabId: 'a' });
   await p.waitForFunction(() => document.querySelector('.main .tile')?.dataset.tab === 'b');
   assert.equal(await p.evaluate(() => document.querySelector('.row').classList.contains('pin-tab')), false);
@@ -4625,13 +4625,65 @@ hubTest('B4 T29: closing a pinned tab removes pin-tab and shows the strip', asyn
 hubTest('B4 T30: a new tab opened while a single tab is pinned is visible after unpin', async ({ hub, dir, page }) => {
   const r = await hubRun(hub, dir, { tabs: [tabRec('a', 0, { win: 'w0' })] });
   const p = await (await page()).open(); await p.waitForSelector('.tile');
-  await p.getByRole('button', { name: 'Pin tab' }).click(); await p.waitForSelector('.row.pin-tab');
+  await p.getByRole('button', { name: 'Pin tab', exact: true }).click(); await p.waitForSelector('.row.pin-tab');
   r.put(tabRec('b', 0, { win: 'w0' }));
   await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
-  await p.getByRole('button', { name: 'Unpin' }).click();
+  await p.getByRole('button', { name: 'Unpin tab', exact: true }).click();
   await p.waitForFunction(() => !document.querySelector('.row.pin'));
   assert.equal(await p.evaluate(() => document.querySelector('.tiles').classList.contains('one')), false);
   assert.notEqual(await p.evaluate(() => getComputedStyle(document.querySelector('.strip')).display), 'none');
+});
+
+hubTest('B4 T34: icon buttons: the tab icons live in each tile header, the bar keeps the browser icons; pin tab from a thumbnail; pressed states', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: ['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })) });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 3);
+  const bar = await p.evaluate(() => [...document.querySelectorAll('.bar button')].map(b => b.getAttribute('aria-label')).join());
+  assert.equal(bar, 'Reload,Pin browser,Take control', 'the bar has browser controls only');
+  assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.tile')].map(t => [...t.querySelectorAll('.thead button')].map(b => b.getAttribute('aria-label') + '|' + b.dataset.tip + '|' + b.hasAttribute('title') + '|' + !!b.querySelector('svg[aria-hidden=true]')).join())), Array(3).fill('Logs|Logs|false|true,Pin tab|Pin tab|false|true'));
+  const th = t => p.locator(`.tile[data-tab="${t}"]`);
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip .tact')).opacity), '0', 'thumbnail icons hidden at rest'); assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.main .tact')).opacity), '1', 'large tab icons always shown');
+  await th('b').hover(); assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip .tile[data-tab="b"] .tact')).opacity), '1', 'shown on hover');
+  await th('b').getByRole('button', { name: 'Pin tab', exact: true }).click(); await p.waitForSelector('.row.pin-tab');
+  assert.equal(await largeOf(p), 'b', 'a thumbnail pinned becomes the large one and is pinned'); assert.equal(await th('b').getByRole('button', { name: 'Unpin tab', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await p.getByRole('button', { name: 'Pin browser', exact: true }).getAttribute('aria-pressed'), 'false');
+  await p.getByRole('button', { name: 'Pin browser', exact: true }).click(); await p.waitForFunction(() => document.querySelector('.row.pin') && !document.querySelector('.row.pin-tab'));
+  assert.equal(await p.getByRole('button', { name: 'Unpin browser', exact: true }).getAttribute('aria-pressed'), 'true'); assert.equal(await p.locator('button[aria-label="Unpin tab"]').count(), 0);
+  await p.getByRole('button', { name: 'Unpin browser', exact: true }).click(); await p.waitForFunction(() => !document.querySelector('.row.pin'));
+  await th('c').hover(); await th('c').getByRole('button', { name: 'Pin tab', exact: true }).click(); await p.waitForSelector('.row.pin-tab'); assert.equal(await largeOf(p), 'c');
+  r.delta({ t: 'closed', tabId: 'c' }); await p.waitForFunction(() => !document.querySelector('.row.pin-tab'));
+  assert.ok(await th('c').locator('button[aria-label^="Pin tab"], button[aria-label^="Unpin tab"]').evaluate(b => b.hidden), 'closed tab: no pin tab'); assert.equal(await th('c').getByRole('button', { name: 'Logs', exact: true }).isVisible(), true);
+});
+
+hubTest('B4 T35: logs of one tab: only its log, stays on it when the active tab changes, title follows its head, closes when its card goes', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: ['a', 'b'].map(t => tabRec(t, 0, { win: 'w0' })), label: 'LL', events: ['a', 'b'].map(t => ({ tabId: t, ep: 0, ev: { type: 'console.log', text: 'LINE-' + t } })) });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+  const th = t => p.locator(`.tile[data-tab="${t}"]`), shown = () => p.evaluate(() => [...document.querySelectorAll('#logdlg .log')].filter(l => !l.classList.contains('hidden')).map(l => l.dataset.tab + ':' + l.textContent.includes('LINE-' + l.dataset.tab)).join());
+  assert.equal(await largeOf(p), 'a'); await th('b').hover(); await th('b').getByRole('button', { name: 'Logs', exact: true }).click(); await p.waitForSelector('#logdlg[open]');
+  assert.equal(await shown(), 'b:true', 'the thumbnail tab log only'); assert.equal(await largeOf(p), 'a', 'the icon does not activate the tile'); assert.match(await p.textContent('#logt'), /^Logs · LL · w0 · b · open · https?:/);
+  evOf(r, 'a', 'click'); evOf(r, 'a', 'node:popup', { opened: 'b' }); await p.waitForFunction(() => document.querySelector('.main .tile').dataset.tab === 'b'); assert.equal(await shown(), 'b:true');
+  r.put(tabRec('b', 0, { win: 'w0', url: 'https://app.test/moved' })); await p.waitForFunction(() => document.querySelector('#logt').textContent.endsWith('https://app.test/moved'));
+  await p.keyboard.press('Escape'); await p.waitForFunction(() => !document.querySelector('#logdlg').open);
+  assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Logs'); assert.equal(await p.evaluate(() => document.activeElement.closest('.tile').dataset.tab), 'b');
+  assert.equal(await p.evaluate(() => [...document.querySelectorAll('.log')].filter(l => !l.classList.contains('hidden')).map(l => l.dataset.tab).join()), 'b', 'after close the active tab log is the shown one');
+  await th('a').hover(); await th('a').getByRole('button', { name: 'Logs', exact: true }).click(); await p.waitForSelector('#logdlg[open]'); assert.equal(await shown(), 'a:true');
+  r.delta({ t: 'closed', tabId: 'a' }); await p.waitForFunction(() => !document.querySelector('#logdlg').open, null, { timeout: 8000 });
+  assert.ok(await p.evaluate(() => document.querySelector('.logs')?.parentNode.classList.contains('row')), 'the logs node is back in its row');
+  assert.equal(await p.evaluate(() => document.activeElement.classList.contains('row')), true, 'focus goes to the row when the button is gone');
+});
+
+hubTest('B4 T36: tooltips: hover (delayed) and keyboard focus show the label; the disabled Take control shows its reason', async ({ hub, dir, page }) => {
+  await hubRun(hub, dir, { interactive: false, tabs: ['a', 'b'].map(t => tabRec(t, 0, { win: 'w0' })) });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+  const tipText = () => p.evaluate(() => { const t = document.querySelector('#tip'); return t.hidden ? '' : t.textContent; });
+  assert.equal(await p.getAttribute('#tip', 'role'), 'tooltip'); assert.equal(await tipText(), '');
+  await p.locator('.row .bb.ib').hover(); await sleep(100); assert.equal(await tipText(), '', 'not at once'); await p.waitForFunction(() => !document.querySelector('#tip').hidden && document.querySelector('#tip').textContent === 'Pin browser', null, { timeout: 2000 });
+  const [bx, tx] = await p.evaluate(() => [document.querySelector('.row .bb.ib').getBoundingClientRect(), document.querySelector('#tip').getBoundingClientRect()].map(r => ({ cx: r.x + r.width / 2, top: r.y, bottom: r.bottom })));
+  assert.ok(tx.top >= bx.bottom && Math.abs(tx.cx - bx.cx) < 3, 'below the button, centered');
+  await p.mouse.move(700, 500); assert.equal(await tipText(), '', 'hidden on leave');
+  await p.locator('.row .take').hover({ force: true }); await p.waitForFunction(() => document.querySelector('#tip').textContent === 'Start the run with --interactive to take control' && !document.querySelector('#tip').hidden, null, { timeout: 2000 });
+  assert.equal(await p.evaluate(() => document.querySelector('.take').disabled), true); await p.mouse.move(700, 500);
+  await p.locator('.main .tile').focus(); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Logs', 'keyboard focus'); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Pin tab');
+  await p.keyboard.press('Escape'); assert.equal(await tipText(), '', 'Escape hides it');
 });
 
 hubTest('B4 T31: horizontal thumbnails in a tall cell use the height-based width', async ({ hub, dir, page, jp }) => {
@@ -4661,7 +4713,7 @@ hubTest('B4 T33: pinning w0 while a take on w1 is pending leaves the controlled 
   await p.waitForFunction(() => document.querySelectorAll('.row').length === 2);
   await p.locator('.row').nth(1).locator('.take').click();
   await until(() => r.of('take').length === 1, 3000, 'take w1');
-  await p.locator('.row').nth(0).getByRole('button', { name: 'Pin browser' }).click();
+  await p.locator('.row').nth(0).getByRole('button', { name: 'Pin browser', exact: true }).click();
   await p.waitForSelector('.row.pin');
   r.reply(r.of('take')[0], { lease: 1 });
   await p.waitForSelector('.row.ctl');

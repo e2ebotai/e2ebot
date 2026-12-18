@@ -289,7 +289,7 @@ async function scenarioInteractive() {
   check('d interactive: the first take already carries the expanded size (>= 1000 px wide)', !!take1 && take1.w >= 1000, JSON.stringify(take1));
   await frac(0.1, 0.05);
   // On the hub the control does not follow a new tab: the switch ends it (hubSwitch), and the person takes the popup with the button.
-  check('d interactive: popup opened and active; the switch ended control (Take control offered again)', await waitFor(async () => { const t = await tabsOf(); return t.length === 2 && /\*$/.test(t[1]) && await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').textContent)); }, 8000), (await tabsOf()).join('|'));
+  check('d interactive: popup opened and active; the switch ended control (Take control offered again)', await waitFor(async () => { const t = await tabsOf(); return t.length === 2 && /\*$/.test(t[1]) && await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').getAttribute('aria-label'))); }, 8000), (await tabsOf()).join('|'));
   check('d interactive: the runner logged the release of the opener', await waitFor(() => inputs(logFile, 'release', first).length === 1, 8000), String(inputs(logFile, 'release', first).length));
   await page.click('.take');
   check('d interactive: take on the popup is logged for the popup tab', await waitFor(() => { const k = inputs(logFile, 'take'); return k.length === 2 && k[1].tabId !== first; }, 8000), String(inputs(logFile, 'take').length));
@@ -322,7 +322,7 @@ async function scenarioInteractive() {
     await waitFor(() => selLen() > 20, 5000, 200); const sel = selLen();
     check('d interactive: press, move and release on the canvas selects text in the streamed page (drag keeps the held button)', sel > 20, 'logged selection length ' + sel); }
   await page.click('.take'); await sleep(500);
-  check('d interactive: give back restores the layout', await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').textContent) && document.querySelector('.reload').hidden));
+  check('d interactive: give back restores the layout', await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').getAttribute('aria-label')) && document.querySelector('.reload').hidden));
   check('d interactive: popup tab was never controlled after it closed', !!pop && inputs(logFile, 'take', pop).length === 1);
   await stop(h); report('interactive', d.issues); await d.ctx.close(); return d.issues;
 }
@@ -357,8 +357,8 @@ async function scenarioTiles() {
   await checkStructure('e tiles', page, 3, 1);
   await shot(page, '1-one-window-several-tabs.png');
   // Without --interactive the Take control button is visible but disabled, with the reason.
-  const tb = await page.$eval('.take', b => { const r = b.getBoundingClientRect(); return { vis: !b.hidden && r.width > 0, dis: b.disabled, title: b.title, desc: b.getAttribute('aria-description'), text: b.textContent }; });
-  check('e tiles: no --interactive: Take control shown, disabled, with tooltip and aria-description', tb.vis && tb.dis && tb.text === 'Take control' && tb.title === 'Start the run with --interactive to take control' && tb.desc === tb.title, JSON.stringify(tb));
+  const tb = await page.$eval('.take', b => { const r = b.getBoundingClientRect(); return { vis: !b.hidden && r.width > 0, dis: b.disabled, title: b.title, tip: b.dataset.tip, desc: b.getAttribute('aria-description'), text: b.getAttribute('aria-label') }; });
+  check('e tiles: no --interactive: Take control shown, disabled, with tooltip and aria-description', tb.vis && tb.dis && tb.text === 'Take control' && tb.title === '' && tb.tip === 'Start the run with --interactive to take control' && tb.desc === tb.tip, JSON.stringify(tb));
   await page.click('.take', { force: true, timeout: 1500 }).catch(() => {}); await sleep(300);
   check('e tiles: the disabled button does nothing', await page.evaluate(() => !document.body.classList.contains('has-ctl')) && !d.sent.some(m => m.t === 'take'));
   // Under 900 px: one column, the cell is taller than wide (thumbnails below), the page does not scroll sideways.
@@ -440,7 +440,7 @@ export default async ({ context, page, live }) => {
   const after = await boxes(page);
   const same = after.length === before.length && after.every((o, i) => o.tiles.length === before[i].tiles.length && near(o.row.x, before[i].row.x) && near(o.row.y, before[i].row.y) && near(o.row.w, before[i].row.w) && near(o.row.h, before[i].row.h) && o.tiles.every((t, j) => ['x', 'y', 'w', 'h'].every(f => near(t[f], before[i].tiles[j][f]))));
   check('f windows: give back restores the same rows and tiles (count and boxes within 2 px)', same, JSON.stringify({ before: before.map(b => b.tiles.map(t => Math.round(t.x))), after: after.map(b => b.tiles.map(t => Math.round(t.x))) }));
-  check('f windows: after give back Take control is offered again in both rows and the runner logged a release', (await page.$$eval('.take', bs => bs.map(b => b.textContent + (b.disabled ? '!' : '')))).join() === 'Take control,Take control' && await waitFor(() => inputs(logFile, 'release').length >= 1, 5000), '');
+  check('f windows: after give back Take control is offered again in both rows and the runner logged a release', (await page.$$eval('.take', bs => bs.map(b => b.getAttribute('aria-label') + (b.disabled ? '!' : '')))).join() === 'Take control,Take control' && await waitFor(() => inputs(logFile, 'release').length >= 1, 5000), '');
   await shot(page, '4-after-give-back.png');
   const ex = await stop(h);
   check('f windows: SIGINT exits 130, no leftover process', ex?.code === 130 && noLeft(h), JSON.stringify(ex) + ' leftover=' + h.leftover);

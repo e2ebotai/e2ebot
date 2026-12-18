@@ -10,7 +10,7 @@ const T = {
   connectingText: 'Connecting to the bot…', liveText: 'Bot connected. Waiting for the first tab…', tab: 'tab', tabs: 'tabs', waitingFrame: 'waiting for the first frame…', blocked: 'blocked',
   st: { open: 'open', blocked: 'blocked', closed: 'closed' },
   'hub-noauth': 'Not connected', 'hub-auth': 'View expired', 'hub-replaced': 'Open in another tab', 'hub-stopped': 'Stopped', 'hub-lost': 'Connection lost', 'hub-none': 'No test runs',
-  take: 'Take control', logs: 'Logs', pinB: 'Pin browser', pinT: 'Pin tab', unpin: 'Unpin', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control',
+  take: 'Take control', logs: 'Logs', pinB: 'Pin browser', unpinB: 'Unpin browser', pinT: 'Pin tab', unpinT: 'Unpin tab', reload: 'Reload', tabsLabel: 'Tabs', release: 'Give back to the bot', kb: 'Keyboard of the controlled tab', noControl: 'Start the run with --interactive to take control',
 };
 
 const $ = id => document.getElementById(id);
@@ -44,37 +44,60 @@ function layout() {
 }
 const allWins = () => [...conns.values()].flatMap(c => [...c.wins.values()]);
 const el = (tag, cls, p) => { const e = document.createElement(tag); if (cls) e.className = cls; if (p) p.append(e); return e; };
+// Icon buttons: an inline SVG (Lucide-style paths) in a button named and tooltipped by one text (aria-label and data-tip).
+const SVG = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7', shrink: 'M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7',
+  pointer: 'M4 4l7.07 17 2.51-7.39L21 11.07z', back: 'M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', reload: 'M21 12a9 9 0 1 1-3-6.7M21 3v6h-6',
+  logs: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  pin: 'M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z',
+};
+function icon(name) {
+  const s = document.createElementNS(SVG, 'svg'), p = document.createElementNS(SVG, 'path');
+  for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) s.setAttribute(k, v);
+  p.setAttribute('d', ICONS[name]); s.append(p); return s;
+}
+function setIb(b, name, label, tip = label) {
+  if (b.dataset.ic !== name) { b.dataset.ic = name; b.replaceChildren(icon(name)); }
+  b.setAttribute('aria-label', label); b.dataset.tip = tip;
+}
+function ibtn(cls, p, name, label) { const b = el('button', cls, p); b.type = 'button'; setIb(b, name, label); return b; }
 const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } };
 
 function winOf(conn, key) {
   let w = conn.wins.get(key); if (w) return w;
   const row = el('div', 'row'), bar = el('div', 'bar', row), wl = el('span', 'wl', bar);
-  const rb = el('button', 'reload', bar), h = el('h2', '', bar), note = el('span', 'note', bar), more = el('span', 'more', bar);
-  const lb = el('button', 'bb', bar), pt = el('button', 'bb', bar), pb = el('button', 'bb', bar), btn = el('button', 'take', bar);
+  const rb = ibtn('reload ib', bar, 'reload', T.reload), h = el('h2', '', bar), note = el('span', 'note', bar), more = el('span', 'more', bar);
+  const pb = ibtn('bb ib', bar, 'expand', T.pinB), btn = ibtn('take ib', bar, 'pointer', T.take);
   wl.textContent = conn.label + (key.startsWith('tab:') ? '' : ' · ' + key); wl.title = wl.textContent;
   note.setAttribute('role', 'status');
-  rb.type = btn.type = lb.type = pt.type = pb.type = 'button'; rb.textContent = '↻'; rb.title = T.reload; rb.setAttribute('aria-label', T.reload); rb.hidden = true;
-  lb.textContent = T.logs; pt.textContent = T.pinT;
+  rb.hidden = true; row.tabIndex = -1;
   const tiles = el('div', 'tiles one', row), main = el('div', 'main', tiles), strip = el('div', 'strip', tiles), kb = el('textarea', 'kb', row), logs = el('div', 'logs', row);
   tiles.setAttribute('role', 'tablist'); tiles.setAttribute('aria-label', T.tabsLabel);
   conn.section.append(row);
-  w = { conn, key, el: row, tiles, main, strip, wl, note, more, lb, pt, pb, nt: 0, noteCard: null, ss: null, h, rb, btn, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, down: new Set(), keys: new Map(), vt: 0, vs: '' };
+  w = { conn, key, el: row, tiles, main, strip, wl, note, more, pb, nt: 0, noteCard: null, ss: null, h, rb, btn, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, down: new Set(), keys: new Map(), vt: 0, vs: '' };
   // Observes the picture area of every tile (the one that changes size on take, give back and resize is the active one).
   w.ro = new ResizeObserver(() => { clearTimeout(w.vt); w.vt = setTimeout(() => sendView(w), 300); });
-  lb.addEventListener('click', () => openLogs(w));
-  pb.addEventListener('click', () => setPin(pin?.w === w ? null : { w, tab: null }));
-  pt.addEventListener('click', () => { if (w.active) setPin({ w, tab: w.active }); });
+  pb.addEventListener('click', () => setPin(pin?.w === w && !pin.tab ? null : { w, tab: null }));
   conn.wins.set(key, w); wireInput(w); layout(); barUi(w); return w;
 }
 // info: the tab or blocked message (win, opener). A tab without a window (older runner) is a window of its own.
 function card(conn, tabId, info) {
   let c = conn.cards.get(tabId); if (c) return c;
   const w = winOf(conn, typeof info.win === 'string' && info.win ? info.win : 'tab:' + tabId);
-  const tile = el('div', 'tile', w.strip), th = el('div', 'thead', tile), fav = el('span', 'fav', th), ttl = el('span', 'ttl', th);
+  const tile = el('div', 'tile', w.strip), th = el('div', 'thead', tile), fav = el('span', 'fav', th), ttl = el('span', 'ttl', th), ta = el('span', 'tact', th);
+  ta.title = ''; // an empty title: the tile's own title does not show over the icons
+  const lb = ibtn('bb tb', ta, 'logs', T.logs), pt = ibtn('bb tb', ta, 'pin', T.pinT);
   tile.setAttribute('role', 'tab'); tile.tabIndex = 0;
   const view = el('div', 'view', tile), cv = el('canvas', 'noframe', view), ph = el('div', 'ph', view), log = el('div', 'log hidden', w.logs); tile.dataset.tab = log.dataset.tab = tabId;
-  c = { w, tabId, tile, fav, ttl, view, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
+  c = { w, tabId, tile, fav, ttl, lb, pt, view, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
   conn.cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
+  ta.addEventListener('click', e => e.stopPropagation()); // an icon acts alone, the tile is not activated
+  lb.addEventListener('click', () => openLogs(c));
+  pt.addEventListener('click', () => { // pinned: unpin; else this tab becomes the large one and is pinned
+    if (pin?.tab === c) return setPin(null);
+    pin = null; activate(w, c); setPin({ w, tab: c });
+  });
   tile.addEventListener('click', () => { if (c.status !== 'closed') activate(w, c); });
   tile.addEventListener('keydown', e => { if (e.target === tile && (e.key === 'Enter' || e.key === ' ') && c.status !== 'closed') { e.preventDefault(); activate(w, c); } });
   head(c); if (!w.active || !conn.booting) activate(w, c); place(w); // a new tab takes focus, as in Chrome (a snapshot focuses the first)
@@ -85,7 +108,6 @@ function card(conn, tabId, info) {
 function headWin(w) {
   const c = w.active;
   w.h.textContent = c ? c.tabId + ' · ' + (T.st[c.status] || c.status) + (c.url ? ' · ' + c.url : '') : ''; w.h.title = c ? c.url : '';
-  if (logw === w) logTitle();
   w.el.classList.toggle('blocked', c?.status === 'blocked'); w.el.classList.toggle('closed', c?.status === 'closed');
 }
 const head = c => {
@@ -95,7 +117,7 @@ const head = c => {
   c.tile.classList.toggle('blocked', blocked); c.tile.classList.toggle('closed', c.status === 'closed');
   c.tile.setAttribute('aria-disabled', c.status === 'closed'); c.tile.tabIndex = c.status === 'closed' ? -1 : 0;
   if (blocked) { c.next = null; c.gen++; c.cv.classList.add('noframe'); c.cv.width = 0; }
-  c.ph.textContent = blocked ? T.blocked : T.waitingFrame;
+  c.ph.textContent = blocked ? T.blocked : T.waitingFrame; if (logc === c) logTitle();
   if (c.status !== 'open' && w.owned === c) lose(w);
   if (w.active === c) headWin(w);
   ctlUi(w);
@@ -113,10 +135,10 @@ function activate(w, c) {
   hubSwitch(w);
   resetKb(w); w.active = c; if (c.ar) w.tiles.style.setProperty('--ar', c.ar);
   for (const t of w.tabs) {
-    const on = t === c; t.cv.classList.toggle('active', on); t.log.classList.toggle('hidden', !on);
+    const on = t === c; t.cv.classList.toggle('active', on);
     t.tile.classList.toggle('active', on); t.tile.setAttribute('aria-selected', on);
   }
-  place(w); headWin(w); ctlUi(w);
+  logVis(w); place(w); headWin(w); ctlUi(w);
 }
 // Where the focus goes when c goes away: its opener if still open, else the tab to its right, else to its left.
 function successor(w, c) {
@@ -132,6 +154,7 @@ function closeCard(conn, tabId) {
     if (conn.cards.get(tabId) !== c) return;
     const n = w.active === c ? successor(w, c) : null;
     conn.cards.delete(tabId); w.tabs.splice(w.tabs.indexOf(c), 1); w.ro.unobserve(c.view); c.tile.remove(); c.log.remove();
+    if (logc === c) closeLogs(!w.tabs.length); // fail closed: the tab of the open modal is gone
     if (w.active === c) { w.active = null; if (n) activate(w, n); else headWin(w); }
     place(w);
     if (!w.tabs.length) { clearTimeout(w.vt); clearTimeout(w.nt); w.ro.disconnect(); w.el.remove(); conn.wins.delete(w.key); ctlLayout(); }
@@ -171,15 +194,16 @@ function notice(c, text) { // a UI notice: in the log and, for 4 s, in the cell 
 }
 function noteClear(w, c) { if (c && w.noteCard !== c) return; clearTimeout(w.nt); w.note.textContent = ''; w.noteCard = null; }
 // ---- logs modal: one dialog; the browser's .logs node (its large tab's log is the visible one) moves in and back ----
-let logw = null;
-function logTitle() { $('logt').textContent = ['Logs', logw.wl.textContent, logw.h.textContent].filter(Boolean).join(' · '); }
-function openLogs(w) {
-  if (logw) return; logw = w; $('logbody').append(w.logs); logTitle(); $('logdlg').showModal();
+let logw = null, logc = null; // the window and the tab of the open modal
+function logTitle() { $('logt').textContent = ['Logs', logw.wl.textContent, logc.tabId + ' · ' + (T.st[logc.status] || logc.status) + (logc.url ? ' · ' + logc.url : '')].filter(Boolean).join(' · '); }
+function logVis(w) { const s = logc?.w === w ? logc : w.active; for (const t of w.tabs) t.log.classList.toggle('hidden', t !== s); } // the modal's tab stays shown whatever the active tab is
+function openLogs(c) {
+  if (logw) return; const w = c.w; logw = w; logc = c; logVis(w); $('logbody').append(w.logs); logTitle(); $('logdlg').showModal();
   for (const l of w.logs.children) l.scrollTop = l.scrollHeight;
 }
 function closeLogs(gone) {
-  const w = logw; if (!w) return; logw = null; const d = $('logdlg'); if (d.open) d.close();
-  if (gone) { w.logs.replaceChildren(); w.logs.remove(); } else { w.el.append(w.logs); w.lb.focus(); }
+  const w = logw, c = logc; if (!w) return; logw = logc = null; const d = $('logdlg'); if (d.open) d.close();
+  if (gone) { w.logs.replaceChildren(); w.logs.remove(); } else { w.el.append(w.logs); logVis(w); (c.lb.isConnected ? c.lb : w.el).focus(); }
 }
 $('logx').addEventListener('click', () => closeLogs(false));
 $('logdlg').addEventListener('close', () => closeLogs(false));
@@ -189,10 +213,11 @@ let pin = null, savedGrid = 0;
 function setPin(p) { pin = p; ctlLayout(); }
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !logw && pin && !pin.w.ctl) setPin(null); });
 function barUi(w) { // pin buttons, the count of tabs out of view
-  const own = pin?.w === w, full = w.el.classList.contains('ctl') || w.el.classList.contains('pin-tab');
+  const full = w.el.classList.contains('ctl') || w.el.classList.contains('pin-tab');
   const n = w.tabs.filter(t => t !== w.active && t.status !== 'closed').length;
   w.more.textContent = full && n ? '+' + n + ' ' + (n === 1 ? T.tab : T.tabs) : '';
-  w.pb.textContent = own ? T.unpin : T.pinB; w.pt.hidden = own && !!pin.tab; w.pt.disabled = !w.active;
+  const pb = pin?.w === w && !pin.tab; setIb(w.pb, pb ? 'shrink' : 'expand', pb ? T.unpinB : T.pinB); w.pb.setAttribute('aria-pressed', pb);
+  for (const t of w.tabs) { const on = pin?.tab === t; setIb(t.pt, 'pin', on ? T.unpinT : T.pinT); t.pt.setAttribute('aria-pressed', on); t.pt.hidden = t.status === 'closed'; }
 }
 function reset(conn) {
   for (const w of conn.wins.values()) { clearTimeout(w.vt); clearTimeout(w.nt); w.ro.disconnect(); w.el.remove(); }
@@ -223,10 +248,10 @@ const send = (w, o) => hubInput(w, o); // true when sent
 const tgt = w => { const c = w.owned; return c && c === w.active && c.status === 'open' && hub.held?.card === c && current(c, hub.held.ep) ? c : null; };
 function ctlUi(w) {
   const c = w.active, b = w.btn, cn = w.conn;
-  b.textContent = w.ctl ? T.release : T.take; b.classList.toggle('on', w.ctl);
-  if (cn.control) { b.disabled = false; b.title = ''; b.removeAttribute('aria-description'); b.hidden = !w.ctl && c?.status !== 'open'; }
-  else { // no control: say why (the run was not started with --interactive)
-    const why = T.noControl; b.hidden = false; b.disabled = true; b.title = why; b.setAttribute('aria-description', why);
+  setIb(b, w.ctl ? 'back' : 'pointer', w.ctl ? T.release : T.take); b.classList.toggle('on', w.ctl);
+  if (cn.control) { b.disabled = false; b.removeAttribute('aria-description'); b.hidden = !w.ctl && c?.status !== 'open'; }
+  else { // no control: say why (the run was not started with --interactive), as the tooltip
+    const why = T.noControl; b.hidden = false; b.disabled = true; b.dataset.tip = why; b.setAttribute('aria-description', why);
   }
   w.rb.hidden = !w.ctl; w.rb.disabled = !tgt(w); barUi(w);
 }
@@ -575,3 +600,29 @@ function hubInput(w, o) {
 }
 
 setState('connecting'); hubStart();
+
+// ---- tooltips: one bubble for every [data-tip] element: pointer hover (after a delay) and keyboard focus ----
+const tip = $('tip'); let tipEl = null, tipT = 0, tipEnd = 0;
+const tipRo = new ResizeObserver(() => { if (tipEl && !tipEl.getClientRects().length) hideTip(); }); // the element was removed or hidden
+function hideTip() {
+  clearTimeout(tipT); if (!tipEl) return; tipRo.unobserve(tipEl); tipEl = null; tip.hidden = true; tipEnd = Date.now();
+}
+function showTip(t) {
+  if (!t.isConnected || !t.dataset.tip || !t.getClientRects().length) return hideTip();
+  tipEl = t; tip.textContent = t.dataset.tip; tip.hidden = false; tipRo.observe(t);
+  const r = t.getBoundingClientRect(), tw = tip.offsetWidth, th = tip.offsetHeight, m = 4;
+  const x = Math.min(innerWidth - tw - m, Math.max(m, r.left + r.width / 2 - tw / 2)), below = r.bottom + 6, y = below + th > innerHeight - m ? Math.max(m, r.top - th - 6) : below;
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+}
+function armTip(t, delay) { hideTip(); if (t) { if (delay) tipT = setTimeout(showTip, delay, t); else showTip(t); } }
+// Pointer events reach a disabled button in Chromium (checked); a hit test on the parent would be needed where they do not.
+document.addEventListener('pointerover', e => {
+  const t = e.target.closest?.('[data-tip]') || null; if (t === tipEl) return;
+  armTip(t, Date.now() - tipEnd < 300 ? 0 : 400);
+});
+document.documentElement.addEventListener('mouseleave', hideTip);
+document.addEventListener('focusin', e => { const t = e.target.closest?.('[data-tip]'); if (t && t.matches(':focus-visible')) armTip(t, 0); else hideTip(); });
+document.addEventListener('focusout', hideTip);
+document.addEventListener('click', hideTip, true);
+document.addEventListener('scroll', hideTip, true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') hideTip(); }, true);

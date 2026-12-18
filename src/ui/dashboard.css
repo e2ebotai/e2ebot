@@ -49,6 +49,8 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 .bb,.take{flex:none;margin:2px 0;padding:0 8px;border-radius:5px;border:1px solid #525252;background:#3b3b3b;color:#ddd;font-size:12px;line-height:20px}.bb:hover:not(:disabled){background:#464646}.bb[hidden]{display:none}.bb:disabled{opacity:.5;cursor:default}
 .take{margin:2px 6px 2px 0;padding:0 10px;border-color:#2f6f4a;background:#173524;color:#86efac}.take:hover:not(:disabled){background:#1f4a32}
 .take.on{border-color:#a16207;background:#422006;color:#fde68a}.take[hidden]{display:none}.take:disabled{opacity:.5;cursor:not-allowed}
+.ib{display:inline-flex;align-items:center;justify-content:center;width:26px;height:22px;padding:0}.ib svg{display:block;pointer-events:none}
+.bb[aria-pressed=true]{border-color:#60a5fa;background:#1e3a5f;color:#bfdbfe}.bb[aria-pressed=true]:hover:not(:disabled){background:#264b7a}
 .kb{position:absolute;left:-9999px;width:1px;height:1px;opacity:0}
 /* Tiles of a cell: the large tab takes at most 76.4% (85.4% when the browser fills the grid) and the others a snapping column on the right.
    The large tab is never wider than its picture at full height (--ar: the frame's width/height; 100cqh - 62px: cell height less bar, padding, borders, tab header),
@@ -70,6 +72,8 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 .tile:focus-visible{outline:2px dashed #facc15;outline-offset:-2px}
 .tile.blocked .thead{color:#fca5a5}.tile.closed{opacity:.55}
 .thead{display:flex;align-items:center;gap:6px;height:22px;padding:0 8px;background:#2c2c2c;color:#bbb;font-size:12px;flex:none}.tile.active .thead{background:#353535;color:#f2f2f2}
+.tact{display:flex;gap:4px;margin-left:auto;flex:none}.tb{width:18px;height:18px;margin:0;padding:0;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;line-height:0}.tb svg{width:12px;height:12px;display:block;pointer-events:none}
+.strip .tact{opacity:0}.strip .tile:hover .tact,.strip .tile:focus-within .tact{opacity:1}
 .fav{flex:none;width:16px;height:16px;border-radius:50%;background:#464646;color:#ddd;font-size:10px;line-height:16px;text-align:center}
 .ttl{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* The picture area is sized by layout only (canvas and placeholder fill it), so its size never depends on the frame. */
@@ -98,3 +102,5 @@ body.has-ctl #grid{padding:0;gap:0}
 /* Inner scrollbars show only while the pointer is over their scroll container (thin, so the layout does not shift). */
 main,#grid,.strip,.log{scrollbar-width:thin;scrollbar-color:transparent transparent}
 main:hover,#grid:hover,.strip:hover,.log:hover{scrollbar-color:#555 transparent}
+#tip{position:fixed;left:0;top:0;z-index:2147483647;background:#3b3b3b;color:#eee;font-size:12px;line-height:1.4;padding:3px 8px;border-radius:4px;white-space:nowrap;pointer-events:none;box-shadow:0 2px 8px #0009}#tip[hidden]{display:none}
+.row:focus{outline:none}
