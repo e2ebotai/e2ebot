@@ -68,7 +68,6 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
   .strip{flex-direction:row;overflow:auto hidden;scroll-snap-type:x mandatory}
   .strip .tile{flex:0 0 calc((100cqh - 24px) * var(--ar) + 2px);min-width:88px}
 }
-.tile.active{outline-color:#60a5fa;border-color:#60a5fa}
 .tile:focus-visible{outline:2px dashed #facc15;outline-offset:-2px}
 .tile.blocked .thead{color:#fca5a5}.tile.closed{opacity:.55}
 .thead{display:flex;align-items:center;gap:6px;height:22px;padding:0 8px;background:#2c2c2c;color:#bbb;font-size:12px;flex:none}.tile.active .thead{background:#353535;color:#f2f2f2}

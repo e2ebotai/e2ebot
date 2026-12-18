@@ -347,13 +347,14 @@ async function scenarioTiles() {
   const big = await page.evaluate(() => { const b = e => { const x = e.getBoundingClientRect(); return { x: x.x, y: x.y, w: x.width, h: x.height }; }; return { main: b(document.querySelector('.main .tile')), strip: [...document.querySelectorAll('.strip .tile')].map(b) }; });
   check('e tiles: one cell, the large tab takes 76.4% of the width, the other 2 tabs are a column on the right', bx.length === 1 && t.length === 3 && big.strip.length === 2 && big.strip.every(x => x.x > big.main.x + big.main.w && near(x.x, big.strip[0].x, 1) && x.w > 200) && big.strip[1].y > big.strip[0].y && Math.abs(big.main.w / (big.main.w + 6 + big.strip[0].w) - 0.764) < 0.02, JSON.stringify(big));
   check('e tiles: the row fills the width of the page', bx[0] && bx[0].row.w >= 1440 * 0.9, JSON.stringify(bx[0]?.row));
-  const act = () => page.$$eval('.tile', ts => ts.map(t => t.classList.contains('active') ? getComputedStyle(t).outlineWidth + ' ' + getComputedStyle(t).outlineStyle + ' ' + getComputedStyle(t).outlineColor : ''));
+  const act = () => page.$$eval('.row', rs => rs.map(r => { const a = r.querySelectorAll('.tile.active'), t = a[0], cs = t && getComputedStyle(t); return { n: a.length, main: !!t && t.parentNode === r.querySelector('.main'), vis: !!cs && cs.outlineStyle !== 'none' && cs.outlineWidth !== '0px' && !/, 0\)$/.test(cs.outlineColor), ctl: r.classList.contains('ctl') }; }));
+  const okAct = a => a.length > 0 && a.every(x => x.n === 1 && x.main && (x.ctl || !x.vis));
   const a0 = await act();
-  check('e tiles: exactly one active tile, with a 2 px solid outline', a0.filter(Boolean).length === 1 && /^2px solid rgb\(/.test(a0.find(Boolean)) && !/0, 0, 0, 0/.test(a0.find(Boolean)), a0.join('|'));
+  check('e tiles: exactly one active tile per row, it is the large one, no visible outline', okAct(a0), JSON.stringify(a0));
   const head0 = await page.textContent('.row h2'), main0 = await page.getAttribute('.main .tile', 'data-tab');
   await page.click('.strip .tile .thead');
   const a1 = await act(), main1 = await page.getAttribute('.main .tile', 'data-tab');
-  check('e tiles: clicking a thumbnail makes it the large tab (outline and row header move)', a1.filter(Boolean).length === 1 && main1 !== main0 && (await page.textContent('.row h2')) !== head0, a1.map(Boolean).join(',') + ' ' + head0);
+  check('e tiles: clicking a thumbnail makes it the large tab (the row header moves, still one large active tile)', okAct(a1) && main1 !== main0 && (await page.textContent('.row h2')) !== head0, JSON.stringify(a1) + ' ' + head0);
   await checkStructure('e tiles', page, 3, 1);
   await shot(page, '1-one-window-several-tabs.png');
   // Without --interactive the Take control button is visible but disabled, with the reason.
@@ -397,7 +398,7 @@ export default async ({ context, page, live }) => {
   await checkStructure('f windows', page, 5, 2);
   const out = await boxes(page), r = out.map(x => x.row);
   check('f windows: two cells side by side with the same height, tiles per cell 3 and 2, no cell overlaps', out.length === 2 && near(r[0].h, r[1].h, 2) && near(r[0].y, r[1].y, 2) && r[1].x >= r[0].x + r[0].w - 1 && out[0].tiles.length === 3 && out[1].tiles.length === 2, JSON.stringify(r.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
-  check('f windows: each row has its own active outline', await page.evaluate(() => [...document.querySelectorAll('.row')].every(r => r.querySelectorAll('.tile.active').length === 1 && getComputedStyle(r.querySelector('.tile.active')).outlineWidth === '2px')));
+  check('f windows: each row has one active tile, the large one, with no visible outline', await page.evaluate(() => [...document.querySelectorAll('.row')].every(r => { const a = r.querySelectorAll('.tile.active'); return a.length === 1 && a[0].parentNode === r.querySelector('.main') && (r.classList.contains('ctl') || getComputedStyle(a[0]).outlineColor === 'rgba(0, 0, 0, 0)' || getComputedStyle(a[0]).outlineStyle === 'none'); })));
   const takeBtns = await page.$$eval('.main .take', bs => bs.map(b => !b.hidden && !b.disabled));
   check('f windows: the run is interactive, both rows can take control', takeBtns.length === 2 && takeBtns.every(Boolean), takeBtns.join());
   await shot(page, '2-two-windows.png');
