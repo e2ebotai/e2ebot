@@ -4693,6 +4693,27 @@ hubTest('B4 T36: tooltips: hover (delayed) and keyboard focus show the label; th
   await p.keyboard.press('Escape'); assert.equal(await tipText(), '', 'Escape hides it');
 });
 
+hubTest('B4 T38: a narrow pinned browser keeps the whole thumbnail image', async ({ hub, dir, page, jp }) => {
+  const p = await (await page()).open();
+  await p.setViewportSize({ width: 500, height: 400 });
+  const r = await hubRun(hub, dir, {
+    tabs: ['a', 'b'].map(t => tabRec(t, 0, { win: 'w0' }))
+  });
+  await p.waitForSelector('.strip .tile');
+  r.live('b', 0, 1, jp.red);
+  await p.waitForFunction(() =>
+    document.querySelector('.strip canvas')?.width === 64);
+  await p.getByRole('button', { name: 'Pin browser', exact: true }).click();
+  assert.ok(await p.evaluate(() => {
+    const s = document.querySelector('.strip');
+    const c = s.querySelector('canvas');
+    const r = c.getBoundingClientRect();
+    const w = Math.min(r.width, r.height * c.width / c.height);
+    return r.left + (r.width + w) / 2
+      <= s.getBoundingClientRect().left + s.clientWidth + 1;
+  }));
+});
+
 hubTest('B4 T37: portrait thumbnail controls fit inside the tile', async ({ hub, dir, page }) => {
   const p = await (await page()).open(); await p.setViewportSize({ width: 900, height: 1000 });
   const jpg = await p.evaluate(() => { const c = document.createElement('canvas'); c.width = 360; c.height = 900; return c.toDataURL('image/jpeg').split(',')[1]; });
