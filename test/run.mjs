@@ -4372,7 +4372,7 @@ hubTest('B4 T7: a section per run before any tab; a removed run leaves; the last
 const uiHook = () => { const h = { apis: [] }; h.uiOut = api => h.apis.push(api); h.raw = m => h.apis.at(-1).raw(typeof m === 'string' || Buffer.isBuffer(m) ? m : JSON.stringify(m)); return h; };
 
 const uiFrame = (run, ep, seq, tab, jpg) => { const R = Buffer.from(run), L = Buffer.from(tab), h = Buffer.alloc(2 + R.length + 9 + L.length); h[0] = 3; h[1] = R.length; R.copy(h, 2); h.writeUInt32BE(ep, 2 + R.length); h.writeUInt32BE(seq, 6 + R.length); h[10 + R.length] = L.length; L.copy(h, 11 + R.length); return Buffer.concat([h, jpg]); };
-const take = (p, label) => p.locator('section.run', label ? { hasText: label } : undefined).locator('button.take').dispatchEvent('click');
+const take = (p, label) => p.locator('section.run', label ? { hasText: label } : undefined).locator('.main button.take').dispatchEvent('click');
 const owner = p => p.evaluate(() => document.querySelectorAll('section.run .row.ctl').length);
 const logs = p => p.evaluate(() => document.querySelector('.logs')?.textContent ?? '');
 const isBlue = px => px[2] > 180 && px[0] < 80;
@@ -4476,7 +4476,7 @@ hubTest('B4 T16: a takeOk that comes after the give back is released with its ow
 
 hubTest('B4 T17: the second take waits for the release of the first, whose takeOk came late', async ({ hub, dir, page }) => {
   const a = await hubRun(hub, dir, { tabs: [T1], label: 'AA' }), b = await hubRun(hub, dir, { tabs: [tabRec('t2')], label: 'BB' }); const p = await (await page()).open(); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
-  await take(p, 'AA'); await until(() => a.of('take').length === 1, 3000, 'take A'); await p.locator('section.run', { hasText: 'BB' }).locator('button.take').click({ timeout: 1000 }); await sleep(200); assert.equal(b.of('take').length, 0, 'B waits');
+  await take(p, 'AA'); await until(() => a.of('take').length === 1, 3000, 'take A'); await p.locator('section.run', { hasText: 'BB' }).locator('.main button.take').click({ timeout: 1000 }); await sleep(200); assert.equal(b.of('take').length, 0, 'B waits');
   a.reply(a.of('take')[0], { lease: 1 }); await until(() => a.of('release').length === 1, 3000, 'release A'); assert.equal(a.of('release')[0].lease, 1); await sleep(300); assert.equal(b.of('take').length, 0, 'B waits for the release');
   a.reply(a.of('release')[0]); await until(() => b.of('take').length === 1, 3000, 'take B'); assert.deepEqual((await p.out()).filter(x => x.t === 'take' || x.t === 'release').map(x => x.t), ['take', 'release', 'take']);
 });
@@ -4638,8 +4638,8 @@ hubTest('B4 T34: icon buttons: the tab icons live in each tile header, the bar k
   const r = await hubRun(hub, dir, { tabs: ['a', 'b', 'c'].map(t => tabRec(t, 0, { win: 'w0' })) });
   const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 3);
   const bar = await p.evaluate(() => [...document.querySelectorAll('.bar button')].map(b => b.getAttribute('aria-label')).join());
-  assert.equal(bar, 'Reload,Pin browser,Take control', 'the bar has browser controls only');
-  assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.tile')].map(t => [...t.querySelectorAll('.thead button')].map(b => b.getAttribute('aria-label') + '|' + b.dataset.tip + '|' + b.hasAttribute('title') + '|' + !!b.querySelector('svg[aria-hidden=true]')).join())), Array(3).fill('Logs|Logs|false|true,Pin tab|Pin tab|false|true'));
+  assert.equal(bar, 'Pin browser', 'the bar has only Pin browser');
+  assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.tile')].map(t => [...t.querySelectorAll('.thead button')].map(b => b.getAttribute('aria-label') + '|' + b.dataset.tip + '|' + b.hasAttribute('title') + '|' + !!b.querySelector('svg[aria-hidden=true]')).join())), Array(3).fill('Reload|Reload|false|true,Take control|Take control|false|true,Pin tab|Pin tab|false|true,Logs|Logs|false|true'));
   const th = t => p.locator(`.tile[data-tab="${t}"]`);
   assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip .tact')).opacity), '0', 'thumbnail icons hidden at rest'); assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.main .tact')).opacity), '1', 'large tab icons always shown');
   await th('b').hover(); assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.strip .tile[data-tab="b"] .tact')).opacity), '1', 'shown on hover');
@@ -4679,17 +4679,17 @@ hubTest('B4 T36: tooltips: hover (delayed) and keyboard focus show the label; th
   assert.equal(await p.getAttribute('#tip', 'role'), 'tooltip'); assert.equal(await tipText(), '');
   await p.locator('.row .bb.ib').hover(); await sleep(100); assert.equal(await tipText(), '', 'not at once'); await p.waitForFunction(() => !document.querySelector('#tip').hidden && document.querySelector('#tip').textContent === 'Pin browser', null, { timeout: 2000 });
   assert.equal(await p.evaluate(() => {
-    document.querySelector('.take').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    document.querySelector('.main .take').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
     const t = document.querySelector('#tip'); return t.hidden ? '' : t.textContent;
   }), 'Start the run with --interactive to take control', 'moving from a visible tip shows the next at once');
   await p.mouse.move(700, 500);
   await p.locator('.row .bb.ib').hover(); await p.waitForFunction(() => !document.querySelector('#tip').hidden && document.querySelector('#tip').textContent === 'Pin browser', null, { timeout: 2000 });
-  const [bx, tx] = await p.evaluate(() => [document.querySelector('.row .bb.ib').getBoundingClientRect(), document.querySelector('#tip').getBoundingClientRect()].map(r => ({ cx: r.x + r.width / 2, top: r.y, bottom: r.bottom })));
-  assert.ok(tx.top >= bx.bottom && Math.abs(tx.cx - bx.cx) < 3, 'below the button, centered');
+  const [bx, tx] = await p.evaluate(() => [document.querySelector('.row .bb.ib').getBoundingClientRect(), document.querySelector('#tip').getBoundingClientRect()].map(r => ({ cx: r.x + r.width / 2, top: r.y, bottom: r.bottom, right: r.right })));
+  assert.ok(tx.top >= bx.bottom && (Math.abs(tx.cx - bx.cx) < 3 || Math.abs(tx.right - (1440 - 4)) < 2), 'below the button, centered (or kept inside the window at its right edge)');
   await p.mouse.move(700, 500); assert.equal(await tipText(), '', 'hidden on leave');
-  await p.locator('.row .take').hover({ force: true }); await p.waitForFunction(() => document.querySelector('#tip').textContent === 'Start the run with --interactive to take control' && !document.querySelector('#tip').hidden, null, { timeout: 2000 });
-  assert.equal(await p.evaluate(() => document.querySelector('.take').disabled), true); await p.mouse.move(700, 500);
-  await p.locator('.main .tile').focus(); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Logs', 'keyboard focus'); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Pin tab');
+  await p.locator('.main .take').hover({ force: true }); await p.waitForFunction(() => document.querySelector('#tip').textContent === 'Start the run with --interactive to take control' && !document.querySelector('#tip').hidden, null, { timeout: 2000 });
+  assert.equal(await p.evaluate(() => document.querySelector('.main .take').disabled), true); await p.mouse.move(700, 500);
+  await p.locator('.main .tile').focus(); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Pin tab', 'keyboard focus (the disabled button is skipped)'); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Logs');
   await p.keyboard.press('Escape'); assert.equal(await tipText(), '', 'Escape hides it');
 });
 
@@ -5054,4 +5054,23 @@ test('hub client: an unreadable stopped.json during the wait gets no run at the 
     await sleep(400);
     assert.equal(msgsOf(fh2).filter(m => m.t === 'run').length, 0, 'no run at the next hub'); assert.equal(live.hub.state, 'log-only');
   } finally { console.error = orig; await live.close(); await fh1.stop(); await fh2?.stop(); }
+});
+
+hubTest('B4 T39: Take control and Reload live on the tab; a thumbnail takes its own tab; popup follow moves the buttons', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: ['a', 'b'].map(t => tabRec(t, 0, { win: 'w0' })) });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+  assert.equal(await p.evaluate(() => [...document.querySelectorAll('.bar button')].map(b => b.getAttribute('aria-label')).join()), 'Pin browser');
+  await p.locator('.tile[data-tab="b"]').hover(); await p.locator('.tile[data-tab="b"] .take').click();
+  await until(() => r.of('take').length === 1, 3000, 'take b'); assert.equal(r.of('take')[0].tabId, 'b', 'the thumbnail takes its own tab');
+  r.reply(r.of('take')[0], { lease: 1 }); await p.waitForSelector('.row.ctl');
+  const shown = () => p.evaluate(() => [...document.querySelectorAll('.tile')].sort((x, y) => x.dataset.tab.localeCompare(y.dataset.tab)).map(t => t.dataset.tab + ':' + [...t.querySelectorAll('.take,.reload')].filter(b => !b.hidden && b.getAttribute('aria-label') !== 'Take control').map(b => b.getAttribute('aria-label')).join('+')).join());
+  assert.equal(await shown(), 'a:,b:Reload+Give back to the bot', 'Reload and Give back show on the controlled tab only');
+  assert.equal(await p.evaluate(() => document.querySelector('.tile.active').dataset.tab), 'b');
+  await p.locator('.tile[data-tab="b"] .take').click(); await until(() => r.of('release').length === 1, 3000, 'release');
+  r.reply(r.of('release')[0], {}); await p.waitForFunction(() => !document.querySelector('.row.ctl'));
+  assert.equal(await shown(), 'a:,b:');
+  r.put(tabRec('pop', 0, { win: 'w0', opener: 'b' })); evOf(r, 'b', 'node:popup', { opened: 'pop' }); await p.waitForFunction(() => document.querySelector('.main .tile').dataset.tab === 'pop');
+  await p.locator('.main .take').click(); await until(() => r.of('take').length === 2, 3000, 'take pop'); assert.equal(r.of('take')[1].tabId, 'pop');
+  r.reply(r.of('take')[1], { lease: 2 }); await p.waitForSelector('.row.ctl');
+  assert.equal(await shown(), 'a:,b:,pop:Reload+Give back to the bot', 'after a popup follow the buttons show on the popup tab');
 });

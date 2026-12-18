@@ -67,15 +67,15 @@ const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } }
 function winOf(conn, key) {
   let w = conn.wins.get(key); if (w) return w;
   const row = el('div', 'row'), bar = el('div', 'bar', row), wl = el('span', 'wl', bar);
-  const rb = ibtn('reload ib', bar, 'reload', T.reload), h = el('h2', '', bar), note = el('span', 'note', bar), more = el('span', 'more', bar);
-  const pb = ibtn('bb ib', bar, 'expand', T.pinB), btn = ibtn('take ib', bar, 'pointer', T.take);
+  const h = el('h2', '', bar), note = el('span', 'note', bar), more = el('span', 'more', bar);
+  const pb = ibtn('bb ib', bar, 'expand', T.pinB);
   wl.textContent = conn.label + (key.startsWith('tab:') ? '' : ' · ' + key); wl.title = wl.textContent;
   note.setAttribute('role', 'status');
-  rb.hidden = true; row.tabIndex = -1;
+  row.tabIndex = -1;
   const tiles = el('div', 'tiles one', row), main = el('div', 'main', tiles), strip = el('div', 'strip', tiles), kb = el('textarea', 'kb', row), logs = el('div', 'logs', row);
   tiles.setAttribute('role', 'tablist'); tiles.setAttribute('aria-label', T.tabsLabel);
   conn.section.append(row);
-  w = { conn, key, el: row, tiles, main, strip, wl, note, more, pb, nt: 0, noteCard: null, ss: null, h, rb, btn, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, down: new Set(), keys: new Map(), vt: 0, vs: '' };
+  w = { conn, key, el: row, tiles, main, strip, wl, note, more, pb, nt: 0, noteCard: null, ss: null, h, kb, logs, tabs: [], active: null, ctl: false, owned: null, comp: null, down: new Set(), keys: new Map(), vt: 0, vs: '' };
   // Observes the picture area of every tile (the one that changes size on take, give back and resize is the active one).
   w.ro = new ResizeObserver(() => { clearTimeout(w.vt); w.vt = setTimeout(() => sendView(w), 300); });
   pb.addEventListener('click', () => setPin(pin?.w === w && !pin.tab ? null : { w, tab: null }));
@@ -87,13 +87,16 @@ function card(conn, tabId, info) {
   const w = winOf(conn, typeof info.win === 'string' && info.win ? info.win : 'tab:' + tabId);
   const tile = el('div', 'tile', w.strip), th = el('div', 'thead', tile), fav = el('span', 'fav', th), ttl = el('span', 'ttl', th), ta = el('span', 'tact', th);
   ta.title = ''; // an empty title: the tile's own title does not show over the icons
-  const lb = ibtn('bb tb', ta, 'logs', T.logs), pt = ibtn('bb tb', ta, 'pin', T.pinT);
+  const rl = ibtn('reload tb', ta, 'reload', T.reload), tk = ibtn('take tb', ta, 'pointer', T.take), pt = ibtn('bb tb', ta, 'pin', T.pinT), lb = ibtn('bb tb', ta, 'logs', T.logs);
+  rl.hidden = true;
   tile.setAttribute('role', 'tab'); tile.tabIndex = 0;
   const view = el('div', 'view', tile), cv = el('canvas', 'noframe', view), ph = el('div', 'ph', view), log = el('div', 'log hidden', w.logs); tile.dataset.tab = log.dataset.tab = tabId;
-  c = { w, tabId, tile, fav, ttl, lb, pt, view, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
+  c = { w, tabId, tile, fav, ttl, lb, pt, rl, tk, view, cv, ph, log, url: '', title: '', status: 'open', opener: typeof info.opener === 'string' ? info.opener : null, n: 0, next: null, nextSeq: null, decoding: false, gen: 0, seq: null };
   conn.cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
   ta.addEventListener('click', e => e.stopPropagation()); // an icon acts alone, the tile is not activated
   lb.addEventListener('click', () => openLogs(c));
+  tk.addEventListener('click', () => { if (w.ctl) return hubGive(); activate(w, c); if (w.active === c) hubToggle(w); }); // a thumbnail: that tab is shown first, then taken
+  rl.addEventListener('click', () => { const t = tgt(w); if (t === c) send(w, { type: 'reload', tabId: c.tabId }); });
   pt.addEventListener('click', () => { // pinned: unpin; else this tab becomes the large one and is pinned
     if (pin?.tab === c) return setPin(null);
     pin = null; activate(w, c); setPin({ w, tab: c });
@@ -247,13 +250,17 @@ const send = (w, o) => hubInput(w, o); // true when sent
 // The tab input may go to: owned, still the active one and open.
 const tgt = w => { const c = w.owned; return c && c === w.active && c.status === 'open' && hub.held?.card === c && current(c, hub.held.ep) ? c : null; };
 function ctlUi(w) {
-  const c = w.active, b = w.btn, cn = w.conn;
-  setIb(b, w.ctl ? 'back' : 'pointer', w.ctl ? T.release : T.take); b.classList.toggle('on', w.ctl);
-  if (cn.control) { b.disabled = false; b.removeAttribute('aria-description'); b.hidden = !w.ctl && c?.status !== 'open'; }
-  else { // no control: say why (the run was not started with --interactive), as the tooltip
-    const why = T.noControl; b.hidden = false; b.disabled = true; b.dataset.tip = why; b.setAttribute('aria-description', why);
+  const cn = w.conn;
+  for (const c of w.tabs) {
+    const b = c.tk, on = w.ctl && w.active === c;
+    setIb(b, on ? 'back' : 'pointer', on ? T.release : T.take); b.classList.toggle('on', on);
+    if (cn.control) { b.disabled = false; b.removeAttribute('aria-description'); b.hidden = !on && c.status !== 'open'; }
+    else { // no control: say why (the run was not started with --interactive), as the tooltip
+      const why = T.noControl; b.hidden = c.status === 'closed'; b.disabled = true; b.dataset.tip = why; b.setAttribute('aria-description', why);
+    }
+    c.rl.hidden = !on; c.rl.disabled = !tgt(w);
   }
-  w.rb.hidden = !w.ctl; w.rb.disabled = !tgt(w); barUi(w);
+  barUi(w);
 }
 // A controlled or pinned window fills the grid area; everything else is hidden (CSS, by these classes). Scroll positions come back after.
 function ctlLayout() {
@@ -330,9 +337,6 @@ function wireCanvas(w, c) {
   }, { passive: false });
 }
 function wireInput(w) {
-  const { btn, rb } = w;
-  btn.addEventListener('click', () => { hubToggle(w); });
-  rb.addEventListener('click', () => { const c = tgt(w); if (c) send(w, { type: 'reload', tabId: c.tabId }); });
   wireKb(w, w.kb);
 }
 function wireKb(w, kb) {

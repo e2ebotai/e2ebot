@@ -103,7 +103,7 @@ let dashBrowser;
 async function dash(step, o = {}) { const d = await openHubDash(STATE_DIR, undefined, { step, ...o }); d.connected = !!await d.waitState('live'); return d; }
 // The hub is detached (not the run's child): it may outlive a run's SIGINT, nothing else may.
 const noLeft = h => h.leftover.every(p => hubPids(STATE_DIR).includes(p));
-const takeState = page => page.evaluate(() => { const b = [...document.querySelectorAll('section.run button.take')]; return { enabled: b.filter(x => !x.hidden && !x.disabled).length, disabled: b.filter(x => x.disabled).length }; });
+const takeState = page => page.evaluate(() => { const b = [...document.querySelectorAll('section.run .main button.take')]; return { enabled: b.filter(x => !x.hidden && !x.disabled).length, disabled: b.filter(x => x.disabled).length }; });
 // One entry per tab. The dashboard shows one .row per window with a .tile per tab (its title line and canvas) and one .log per tab (only the
 // active tab's is shown), and one h2 (the active tab's). Each tile is activated in turn so the h2 can be read, then the original active tile is restored.
 // Both DOMs: the new one (.row > .tile) and master's (.card > .strip button.tab, canvas.active), so the harness gives a baseline there.
@@ -280,7 +280,7 @@ async function scenarioInteractive() {
   const tabsOf = () => page.$$eval('.tile', ts => ts.sort((a, b) => a.dataset.tab.localeCompare(b.dataset.tab, undefined, { numeric: true })).map(t => t.textContent + (t.classList.contains('active') ? '*' : '')));
   const frac = async (fx, fy) => { const b = await page.evaluate(() => { const c = document.querySelector('canvas.active'), r = c.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, W: c.width, H: c.height }; });
     const k = Math.min(b.w / b.W, b.h / b.H), dw = b.W * k; await page.mouse.click(b.l + (b.w - dw) / 2 + fx * dw, b.t + fy * b.H * k); };
-  await page.click('.take'); await sleep(1500);
+  await page.click('.main .take'); await sleep(1500);
   const take0 = inputs(logFile, 'take');
   // the log's node:input event has no w/h: the size shows in the frames the runner then sends
   check('d interactive: take logged and the controlled canvas is wider than 900 px', take0.length === 1 && (await page.evaluate(() => document.querySelector('canvas.active').width)) > 900, JSON.stringify(take0.map(t => t.ev)));
@@ -289,9 +289,9 @@ async function scenarioInteractive() {
   check('d interactive: the first take already carries the expanded size (>= 1000 px wide)', !!take1 && take1.w >= 1000, JSON.stringify(take1));
   await frac(0.1, 0.05);
   // On the hub the control does not follow a new tab: the switch ends it (hubSwitch), and the person takes the popup with the button.
-  check('d interactive: popup opened and active; the switch ended control (Take control offered again)', await waitFor(async () => { const t = await tabsOf(); return t.length === 2 && /\*$/.test(t[1]) && await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').getAttribute('aria-label'))); }, 8000), (await tabsOf()).join('|'));
+  check('d interactive: popup opened and active; the switch ended control (Take control offered again)', await waitFor(async () => { const t = await tabsOf(); return t.length === 2 && /\*$/.test(t[1]) && await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.main .take').getAttribute('aria-label'))); }, 8000), (await tabsOf()).join('|'));
   check('d interactive: the runner logged the release of the opener', await waitFor(() => inputs(logFile, 'release', first).length === 1, 8000), String(inputs(logFile, 'release', first).length));
-  await page.click('.take');
+  await page.click('.main .take');
   check('d interactive: take on the popup is logged for the popup tab', await waitFor(() => { const k = inputs(logFile, 'take'); return k.length === 2 && k[1].tabId !== first; }, 8000), String(inputs(logFile, 'take').length));
   const pop = inputs(logFile, 'take')[1]?.tabId;
   // typing is checked in the runner's log: `input` events per tab (values are dropped without --values: counts are enough)
@@ -309,9 +309,9 @@ async function scenarioInteractive() {
   await sleep(600);
   check('d interactive: clicking the closed tab (grace period) does nothing', disabled.length === 1 && disabled[0] && (await tabsOf()).join('|') === before && inputs(logFile, 'take').length === takes, `${disabled} ${before}`);
   const docs = () => jsonl(logFile).filter(e => e.type === 'event' && e.tabId === first && e.ev.type === 'doc-start').length, n0 = docs();
-  await page.click('.take');
+  await page.click('.main .take');
   check('d interactive: take on the opener again is logged for the opener', await waitFor(() => { const k = inputs(logFile, 'take'); return k.length === 3 && k[2].tabId === first; }, 8000), String(inputs(logFile, 'take').length));
-  await page.click('.reload');
+  await page.click('.main .reload');
   check('d interactive: reload -> node:input reload and a new doc-start', await waitFor(() => inputs(logFile, 'reload', first).length === 1 && docs() > n0, 8000), `reloads=${inputs(logFile, 'reload', first).length} docs ${n0}->${docs()}`);
   // press, move in steps and release on the canvas: the headless page must select text (the moves carry the held button)
   { const b = await page.evaluate(() => { const c = document.querySelector('canvas.active'), r = c.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height, W: c.width, H: c.height }; });
@@ -321,8 +321,8 @@ async function scenarioInteractive() {
     const selLen = () => Math.max(-1, ...jsonl(logFile).filter(e => e.type === 'event' && e.tabId === first && /^console/.test(e.ev.type)).map(e => { const m = /sel:(\d+)/.exec(JSON.stringify(e.ev)); return m ? +m[1] : -1; }));
     await waitFor(() => selLen() > 20, 5000, 200); const sel = selLen();
     check('d interactive: press, move and release on the canvas selects text in the streamed page (drag keeps the held button)', sel > 20, 'logged selection length ' + sel); }
-  await page.click('.take'); await sleep(500);
-  check('d interactive: give back restores the layout', await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.take').getAttribute('aria-label')) && document.querySelector('.reload').hidden));
+  await page.click('.main .take'); await sleep(500);
+  check('d interactive: give back restores the layout', await page.evaluate(() => !document.body.classList.contains('has-ctl') && /Take control/.test(document.querySelector('.main .take').getAttribute('aria-label')) && document.querySelector('.main .reload').hidden));
   check('d interactive: popup tab was never controlled after it closed', !!pop && inputs(logFile, 'take', pop).length === 1);
   await stop(h); report('interactive', d.issues); await d.ctx.close(); return d.issues;
 }
@@ -357,9 +357,9 @@ async function scenarioTiles() {
   await checkStructure('e tiles', page, 3, 1);
   await shot(page, '1-one-window-several-tabs.png');
   // Without --interactive the Take control button is visible but disabled, with the reason.
-  const tb = await page.$eval('.take', b => { const r = b.getBoundingClientRect(); return { vis: !b.hidden && r.width > 0, dis: b.disabled, title: b.title, tip: b.dataset.tip, desc: b.getAttribute('aria-description'), text: b.getAttribute('aria-label') }; });
+  const tb = await page.$eval('.main .take', b => { const r = b.getBoundingClientRect(); return { vis: !b.hidden && r.width > 0, dis: b.disabled, title: b.title, tip: b.dataset.tip, desc: b.getAttribute('aria-description'), text: b.getAttribute('aria-label') }; });
   check('e tiles: no --interactive: Take control shown, disabled, with tooltip and aria-description', tb.vis && tb.dis && tb.text === 'Take control' && tb.title === '' && tb.tip === 'Start the run with --interactive to take control' && tb.desc === tb.tip, JSON.stringify(tb));
-  await page.click('.take', { force: true, timeout: 1500 }).catch(() => {}); await sleep(300);
+  await page.click('.main .take', { force: true, timeout: 1500 }).catch(() => {}); await sleep(300);
   check('e tiles: the disabled button does nothing', await page.evaluate(() => !document.body.classList.contains('has-ctl')) && !d.sent.some(m => m.t === 'take'));
   // Under 900 px: one column, the cell is taller than wide (thumbnails below), the page does not scroll sideways.
   await page.setViewportSize({ width: 600, height: 900 }); await sleep(500);
@@ -398,7 +398,7 @@ export default async ({ context, page, live }) => {
   const out = await boxes(page), r = out.map(x => x.row);
   check('f windows: two cells side by side with the same height, tiles per cell 3 and 2, no cell overlaps', out.length === 2 && near(r[0].h, r[1].h, 2) && near(r[0].y, r[1].y, 2) && r[1].x >= r[0].x + r[0].w - 1 && out[0].tiles.length === 3 && out[1].tiles.length === 2, JSON.stringify(r.map(x => [x.x, x.y, x.w, x.h].map(Math.round))));
   check('f windows: each row has its own active outline', await page.evaluate(() => [...document.querySelectorAll('.row')].every(r => r.querySelectorAll('.tile.active').length === 1 && getComputedStyle(r.querySelector('.tile.active')).outlineWidth === '2px')));
-  const takeBtns = await page.$$eval('.take', bs => bs.map(b => !b.hidden && !b.disabled));
+  const takeBtns = await page.$$eval('.main .take', bs => bs.map(b => !b.hidden && !b.disabled));
   check('f windows: the run is interactive, both rows can take control', takeBtns.length === 2 && takeBtns.every(Boolean), takeBtns.join());
   await shot(page, '2-two-windows.png');
   // Make the "Click" tab (window 1) the active one, then take control.
@@ -406,7 +406,7 @@ export default async ({ context, page, live }) => {
   check('f windows: clicking the Click tile makes it the active one of its row', await page.evaluate(() => document.querySelector('.row .tile.active .ttl')?.textContent === 'Click'), 'row1 active');
   const before = await boxes(page), tileBefore = before[0].tiles.find((_, i) => i === 0);
   const nSent = d.sent.length;
-  await page.locator('.row').first().locator('.take').click(); d.tag('windows control');
+  await page.locator('.row').first().locator('.main .take').click(); d.tag('windows control');
   await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000);
   const ctl = await page.evaluate(() => { const r = document.querySelector('.row.ctl'), t = r?.querySelector('.tile.active'), x = t?.getBoundingClientRect(), hd = document.querySelector('header').getBoundingClientRect();
     return { tile: x && { x: x.x, y: x.y, w: x.width, h: x.height }, hdr: hd.height, vw: innerWidth, vh: innerHeight, otherRows: [...document.querySelectorAll('.row:not(.ctl)')].map(o => getComputedStyle(o).display), otherTiles: [...(r?.querySelectorAll('.tile:not(.active)') || [])].map(o => getComputedStyle(o.parentNode).display),
@@ -434,13 +434,13 @@ export default async ({ context, page, live }) => {
   const nv = await page.evaluate(() => document.querySelector('.row.ctl .tile.active .view').getBoundingClientRect().toJSON());
   check('f windows: resizing sends a view message with the new tile size', !!vw && near(vw.w, Math.round(nv.width * 2), 3) && near(vw.h, Math.round(nv.height * 2), 3), JSON.stringify({ vw, nv: [nv.width * 2, nv.height * 2] }));
   await page.setViewportSize({ width: 1440, height: 900 }); await sleep(600);
-  await page.click('.row.ctl .take'); d.tag('windows give back');
+  await page.click('.row.ctl .main .take'); d.tag('windows give back');
   await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000);
   await sleep(500);
   const after = await boxes(page);
   const same = after.length === before.length && after.every((o, i) => o.tiles.length === before[i].tiles.length && near(o.row.x, before[i].row.x) && near(o.row.y, before[i].row.y) && near(o.row.w, before[i].row.w) && near(o.row.h, before[i].row.h) && o.tiles.every((t, j) => ['x', 'y', 'w', 'h'].every(f => near(t[f], before[i].tiles[j][f]))));
   check('f windows: give back restores the same rows and tiles (count and boxes within 2 px)', same, JSON.stringify({ before: before.map(b => b.tiles.map(t => Math.round(t.x))), after: after.map(b => b.tiles.map(t => Math.round(t.x))) }));
-  check('f windows: after give back Take control is offered again in both rows and the runner logged a release', (await page.$$eval('.take', bs => bs.map(b => b.getAttribute('aria-label') + (b.disabled ? '!' : '')))).join() === 'Take control,Take control' && await waitFor(() => inputs(logFile, 'release').length >= 1, 5000), '');
+  check('f windows: after give back Take control is offered again in both rows and the runner logged a release', (await page.$$eval('.main .take', bs => bs.map(b => b.getAttribute('aria-label') + (b.disabled ? '!' : '')))).join() === 'Take control,Take control' && await waitFor(() => inputs(logFile, 'release').length >= 1, 5000), '');
   await shot(page, '4-after-give-back.png');
   const ex = await stop(h);
   check('f windows: SIGINT exits 130, no leftover process', ex?.code === 130 && noLeft(h), JSON.stringify(ex) + ' leftover=' + h.leftover);
@@ -469,9 +469,9 @@ async function scenarioScroll() {
   const ov = await page.evaluate(() => { const t = document.querySelector('.strip'); return { sh: t.scrollHeight, ch: t.clientHeight, st: t.scrollTop, act: document.querySelector('.tile.active')?.parentNode.className }; });
   check('h scroll: 6 tabs: the strip overflows and scrolls, the active tab is the large one in .main', ov.sh > ov.ch + 20 && ov.st > 0 && ov.act === 'main', JSON.stringify(ov));
   const before = await page.evaluate(() => document.querySelector('.strip').scrollTop);
-  await page.click('.take'); d.tag('scroll control');
+  await page.click('.main .take'); d.tag('scroll control');
   await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000); await sleep(400);
-  await page.click('.row.ctl .take'); d.tag('scroll give back');
+  await page.click('.row.ctl .main .take'); d.tag('scroll give back');
   await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000); await sleep(400);
   const after = await page.evaluate(() => document.querySelector('.strip').scrollTop);
   check('h scroll: give back restores the strip scroll (within 2 px) and the same tab is large', near(after, before, 2) && await page.evaluate(t => document.querySelector('.main .tile').dataset.tab === t, lastTab), JSON.stringify({ before, after }));
@@ -630,13 +630,13 @@ async function scenarioHub() {
     const bl = await dp.page.evaluate(() => { const t = document.querySelector('.tile.blocked'); return t && { text: t.innerText, w: t.querySelector('canvas').width, n: +(t.querySelector('canvas').dataset.n || 0), html: document.documentElement.outerHTML }; });
     check('j hub J3: blocked tile shows the origin plus /login only; canvas width 0; no draws; no secret in page text or attributes', !!bl && /\/login/.test(bl.text) && !/secret|Login/.test(bl.text) && bl.w === 0 && bl.n === 0 && !/secret-login-log/.test(bl.html), JSON.stringify(bl && { ...bl, html: bl.html.length }));
     const nClicks = () => (fs.readFileSync(logf, 'utf8').match(/clicked-ctl/g) || []).length, l0 = fs.existsSync(logf) ? nClicks() : 0;
-    await dp.page.locator('section.run button.take').first().dispatchEvent('click');
+    await dp.page.locator('section.run .main button.take').first().dispatchEvent('click');
     const took = await waitFor(() => dp.page.evaluate(() => document.querySelectorAll('section.run .row.ctl').length === 1), 10000, 100);
     const n0 = await clickN(), moved = await waitFor(async () => (await clickN()) > n0 + 1, 10000, 100); await sleep(500);
     const cv = dp.page.locator('section.run .row.ctl canvas').first(), bb = await cv.boundingBox().catch(() => null);
     if (bb) await cv.click({ position: { x: bb.width / 2, y: bb.height * 0.65 } }).catch(() => {});
     const clicked = await waitFor(() => nClicks() > l0, 15000, 200);
-    await dp.page.locator('section.run button.take').first().dispatchEvent('click');
+    await dp.page.locator('section.run .main button.take').first().dispatchEvent('click');
     const gave = await waitFor(() => dp.page.evaluate(() => document.querySelectorAll('section.run .row.ctl').length === 0), 10000, 100);
     check('j hub J4: the page takes the /click tile, a click in the picture gives a new clicked-ctl line, give back ends control', !!took && !!moved && !!clicked && !!gave, JSON.stringify({ took, moved, clicked, gave }));
     dp.step = 'J5'; await dp.page.reload(); const re = await dp.waitState('live');

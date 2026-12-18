@@ -15,7 +15,7 @@ The UI shows one cell per browser window: up to 2x2 at a time, then rows that sn
 narrow window). In a cell the active tab is large and the other tabs form a column of thumbnails (a row below it when
 the cell is taller than wide). The large tab follows the test's clicks, inputs, navigations and popups until you pin a
 tab (a pinned browser still follows inside its cell); `Esc` or the pressed **Unpin browser** / **Unpin tab** icon returns to the grid. The bar of a
-cell has the browser icons (Pin browser, Take control, Reload); each tab has its own **Logs** and **Pin tab** icons in its header (always shown on the large tab,
+cell has the browser icon (Pin browser); each tab has its own **Reload** (while it is controlled), **Take control** / **Give back**, **Pin tab** and **Logs** icons in its header (always shown on the large tab,
 on hover or focus on a thumbnail). **Logs** opens that tab's event log in a dialog. Every icon has a tooltip.
 
 A run prints `connected to the e2ebot hub on 127.0.0.1:<port> as "<label>" (run-…)` when it connects to the hub. `demo`, `open` and `run` then open the e2ebot window when no

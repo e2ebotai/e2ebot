@@ -104,3 +104,5 @@ main,#grid,.strip,.log{scrollbar-width:thin;scrollbar-color:transparent transpar
 main:hover,#grid:hover,.strip:hover,.log:hover{scrollbar-color:#555 transparent}
 #tip{position:fixed;left:0;top:0;z-index:2147483647;background:#3b3b3b;color:#eee;font-size:12px;line-height:1.4;padding:3px 8px;border-radius:4px;white-space:nowrap;pointer-events:none;box-shadow:0 2px 8px #0009}#tip[hidden]{display:none}
 .row:focus{outline:none}
+
+.tb.take{margin:0;padding:0}.tb.reload{margin:0;padding:0;font-size:12px}
