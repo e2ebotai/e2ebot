@@ -83,6 +83,7 @@ Options (only the `E2EBOT_*` names are read). Any unknown command or option prin
 | `--cdp-port <n>` | | `open` only: let other processes drive the browser over the Chrome DevTools Protocol on `127.0.0.1:<n>` (Playwright `chromium.connectOverCDP('http://127.0.0.1:<n>')`). Headless, with a persistent profile (`--profile`, or a temporary one removed at exit). Every tab of this browser streams, also in contexts a CDP client creates itself. Connect after the run prints `[e2ebot] CDP endpoint …` (the port opens before the run streams). Any local process can drive this browser: never use it with real credentials on a shared machine. |
 | | `E2EBOT_LOG` | Append the run's text messages to this JSONL file (see below). |
 | | `E2EBOT_LABEL` | Name of this run in the e2ebot UI (default: folder name plus git branch, e.g. `shop · feature-x`). |
+| | `E2EBOT_GROUP` | Runs with the same name share one color in the UI and sit together (default: one group per process; the Playwright fixtures: one per `playwright test` run). Only a hash reaches the hub. |
 | | `E2EBOT_STATE_DIR` | Folder of the hub (its `ui.json`, lock and stop list; default `~/.e2ebot`). |
 | | `E2EBOT_HUB_PORT` | Port of a hub this run starts (default 3223; `0` = any free port). Used by tests. |
 | | `E2EBOT_CHROME_EXE` | Chromium binary to use instead of Playwright's. |
@@ -157,7 +158,7 @@ use: { e2ebot: { block: ['https://login.example.com/'], values: false } }
 - Off when `CI` is set, unless `E2EBOT=1` or `E2EBOT_UI=1`. `E2EBOT_OPEN=1` does not turn the fixture on: it only lets a run that is on stream under `CI`. `E2EBOT=1` alone under `CI` keeps only the JSONL log; add `E2EBOT_OPEN=1` or use `E2EBOT_UI=1` to stream. `enabled: false` in the fixture options wins over `E2EBOT=1`. `E2EBOT=0` turns it off everywhere. `ui: false` (or `register: false`) keeps only the JSONL log.
 - Every parallel worker is one run of the hub, labelled `<label> · w<N>`. There is no port option: `port` disables the fixture for the worker with a warning.
 - With `E2EBOT_LOG` / `logFile`, worker 0 keeps the file name; worker N writes `<name>.w<N><ext>` (`run.jsonl` becomes `run.w2.jsonl`).
-- `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs.
+- `use: { e2ebot: { label: 'checkout' } }` (or `E2EBOT_LABEL`) names the runs. All workers of one `playwright test` run share one color in the UI (`group` / `E2EBOT_GROUP` overrides it).
 
 ## Library
 

@@ -1886,7 +1886,7 @@ test('hub: a start under umask 0777 still writes a readable 0600 ui.json', { ski
 });
 
 test('hub: constants', async () => {
-  assert.equal(HUB_PORT, 3223); assert.equal(HUB_PROTO, 1);
+  assert.equal(HUB_PORT, 3223); assert.equal(HUB_PROTO, 2);
   await hubWith(async hub => assert.equal(JSON.parse((await hubGet(hub.port, { url: '/status' })).body).proto, HUB_PROTO));
 });
 
@@ -2218,7 +2218,7 @@ test('hub auth: fixed HMAC vectors for the client, ok and reject transcripts', (
 
 test('hub sockets: a good run and ctl handshake; the hub counts conn ids', () => hubWith(async (hub, dir) => {
   const a = await connectHub({ dir, role: 'run', path: '/run' }), b = await connectHub({ dir, role: 'ctl', path: '/ctl' }), c = await connectHub({ dir, role: 'run', path: '/run' });
-  try { assert.equal(a.conn, 'r1'); assert.equal(b.conn, 'k1'); assert.equal(c.conn, 'r2'); assert.equal(a.proto, 1); assert.equal(a.info.generation, hub.generation); }
+  try { assert.equal(a.conn, 'r1'); assert.equal(b.conn, 'k1'); assert.equal(c.conn, 'r2'); assert.equal(a.proto, 2); assert.equal(a.info.generation, hub.generation); }
   finally { closeAll([a, b, c]); }
 }, { idleMs: 60000 }));
 
@@ -2280,10 +2280,10 @@ test('hub sockets: upgrade checks (Origin, Host, path, headers) answer before an
 }, { idleMs: 60000 }));
 
 test('hub sockets: no common protocol: a signed reject, then 4426; the client raises HubProtoError', () => hubWith(async (hub, dir) => {
-  const { c, a, hello } = await authAs(hub, dir, '/run', { cp: [2, 3] });
+  const { c, a, hello } = await authAs(hub, dir, '/run', { cp: [3, 4] });
   const m = await c.next(); assert.deepEqual(Object.keys(m).sort(), ['mac', 't', 'why']); assert.equal(m.t, 'reject');
   assert.equal(m.mac, authMac(keyOf(dir), 'x', { ...a.f, sp: hello.sp })); assert.equal(await c.closed, 4426);
-  await assert.rejects(connectHub({ dir, role: 'run', path: '/run', proto: [2, 3] }), HubProtoError);
+  await assert.rejects(connectHub({ dir, role: 'run', path: '/run', proto: [3, 4] }), HubProtoError);
 }, { idleMs: 60000 }));
 
 // ---- client side against fake hubs ----
@@ -2678,7 +2678,7 @@ test('hub auth: one changed field of the client transcript is refused (reflectio
   for (const [name, p, o] of [
     ['hub-ok prefix', '/run', { kind: 's', ff: extra }], ['hub-reject prefix', '/run', { kind: 'x' }],
     ['role only', '/run', { ff: { role: 'ctl' } }], ['path only', '/run', { ff: { path: '/ctl' } }], ['path only on /ctl', '/ctl', { ff: { path: '/run' } }],
-    ['hello range changed on its way (sp)', '/run', { ff: { sp: [1, 2] } }], ['client range (cp)', '/run', { ff: { cp: [1, 2] } }],
+    ['hello range changed on its way (sp)', '/run', { ff: { sp: [1, 3] } }], ['client range (cp)', '/run', { ff: { cp: [1, 2] } }],
   ]) { const c = await mk(p, o); assert.equal(await c.closed, 4401, name); assert.deepEqual(c.msgs, [], name + ': nothing sent back'); }
 }, { idleMs: 60000 }));
 
@@ -2719,9 +2719,9 @@ const wireFrame = (kind, ep, fid, seq, sid, tab, n = 8) => {
 };
 const relayHub = (fn, opts = {}) => hubWith(fn, { authMs: 10000, pingMs: 60000, ...opts });
 // A run that speaks the relay protocol by hand. `base: false` stops after `run`, `hello: false` after the handshake.
-const fakeRun = async (hub, dir, { interactive = true, tabs = [], events = [], label = 'lbl', hello = true, base = true } = {}) => {
+const fakeRun = async (hub, dir, { interactive = true, tabs = [], events = [], label = 'lbl', hello = true, base = true, group, proto } = {}) => {
   const r = { msgs: [], sids: [], n: 0, answered: 0, runId: 'rid-' + (++fakeN) };
-  const c = await connectHub({ dir, role: 'run', path: '/run', onMessage: (d, bin) => { if (bin) return; const m = JSON.parse(d.toString()); r.msgs.push(m); if (m.t === 'sync') r.sids.push(m.sid); } });
+  const c = await connectHub({ dir, role: 'run', path: '/run', ...(proto && { proto }), onMessage: (d, bin) => { if (bin) return; const m = JSON.parse(d.toString()); r.msgs.push(m); if (m.t === 'sync') r.sids.push(m.sid); } });
   Object.assign(r, { ws: c.ws, conn: c.conn });
   r.closed = new Promise(res => c.ws.on('close', code => { r.code = code; res(code); }));
   r.send = m => c.ws.send(JSON.stringify(m));
@@ -2735,7 +2735,7 @@ const fakeRun = async (hub, dir, { interactive = true, tabs = [], events = [], l
     for (const sid of todo) { r.send({ t: 'snapshot', sid, n: r.n, tabs: ts, events: es }); for (const f of frames(sid)) r.bin(f); r.send({ t: 'sync-end', sid }); }
     return todo.at(-1);
   };
-  if (hello) r.send({ t: 'run', runId: r.runId, label, interactive });
+  if (hello) r.send({ t: 'run', runId: r.runId, label, interactive, ...(group !== undefined && { group }) });
   if (hello && base) r.send({ t: 'base', n: 0, tabs, events });
   return r;
 };
@@ -2767,7 +2767,7 @@ test('relay 1: the directory lists runs with a base, adds, removes (only to view
   const a = await fakeRun(hub, dir, { label: 'A', interactive: false }), b = await fakeRun(hub, dir, { label: 'B' }), idle = await fakeRun(hub, dir, { base: false });
   const u = await fakeUi(hub, dir); const list = u.of('runs')[0].list;
   assert.deepEqual(list.map(x => x.run).sort(), [a.conn, b.conn].sort());
-  assert.deepEqual(list.find(x => x.run === a.conn), { run: a.conn, runId: a.runId, label: 'A', interactive: false });
+  assert.deepEqual(list.find(x => x.run === a.conn), { run: a.conn, runId: a.runId, label: 'A', interactive: false, color: 0, group: a.conn });
   idle.send({ t: 'base', n: 0, tabs: [], events: [] }); await u.wait(m => m.t === 'run-added' && m.run === idle.conn);
   a.send({ t: 'bye', reason: 'end' }); await u.wait(m => m.t === 'run-removed' && m.run === a.conn && m.why === 'end');
   b.ws.terminate(); await u.wait(m => m.t === 'run-removed' && m.run === b.conn && m.why === 'lost');
@@ -3358,14 +3358,14 @@ test('hub client: a real hub takes run, base and every delta; a viewer sees tabs
 
 test('hub client: a signed reject goes log-only with the server range in the line; the hub is untouched', async () => {
   const fh = await fakeHub((ws, { key, gen }) => {
-    const sn = hello(ws, gen, undefined, [2, 2]);
-    ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [2, 2] }); if (f) ws.send(JSON.stringify(serverProof(key, f, 0))); });
+    const sn = hello(ws, gen, undefined, [3, 3]);
+    ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [3, 3] }); if (f) ws.send(JSON.stringify(serverProof(key, f, 0))); });
   });
   try {
     const lines = []; const orig = console.error; console.error = m => lines.push(String(m));
     const live = createHubClient({ dir: fh.dir, interactive: false, log: () => {} });
     try { await live.listen(); await until(() => live.hub.state === 'log-only', 4000, 'log-only'); } finally { console.error = orig; await live.close(); }
-    assert.ok(lines.some(l => /speaks protocol 2-2, this run 1-1/.test(l)), lines.join('|'));
+    assert.ok(lines.some(l => /speaks protocol 3-3, this run 1-2/.test(l)), lines.join('|'));
     assert.ok(!fh.got.some(m => /"t":"run"/.test(m)), 'no run after a reject');
   } finally { await fh.stop(); }
 });
@@ -5091,3 +5091,87 @@ hubTest('B4 T41: a blocked thumbnail of a non-interactive run has no Take contro
   const p = await (await page()).open(); await p.waitForSelector('.strip .tile.blocked');
   assert.equal(await p.locator('.strip .tile.blocked .take').evaluate(b => b.hidden), true);
 });
+
+// ---- run colors (one color per test) ----
+const G = c => 'g-' + c.repeat(16);
+test('colors 1: concurrent groups get different colors, a group shares one, the lowest free index is reused, an older hello is its own group', () => relayHub(async (hub, dir) => {
+  const a1 = await fakeRun(hub, dir, { group: G('a') }), b1 = await fakeRun(hub, dir, { group: G('b') }), a2 = await fakeRun(hub, dir, { group: G('a') }), old = await fakeRun(hub, dir, { proto: [1, 1] });
+  const u = await fakeUi(hub, dir); const by = Object.fromEntries(u.of('runs')[0].list.map(x => [x.run, x]));
+  assert.equal(old.proto ?? 1, 1);
+  assert.deepEqual([a1, b1, a2, old].map(r => by[r.conn].color), [0, 1, 0, 2]);
+  assert.deepEqual([a1, b1, a2].map(r => by[r.conn].group), [G('a'), G('b'), G('a')]); assert.equal(by[old.conn].group, old.conn, 'no group: its own');
+  b1.send({ t: 'bye', reason: 'end' }); await u.wait(m => m.t === 'run-removed' && m.run === b1.conn);
+  const c1 = await fakeRun(hub, dir, { group: G('c') }); await u.wait(m => m.t === 'run-added' && m.run === c1.conn); assert.equal(u.of('run-added').find(m => m.run === c1.conn).color, 1, 'the freed index');
+  a1.send({ t: 'bye', reason: 'end' }); await u.wait(m => m.t === 'run-removed' && m.run === a1.conn);
+  const a3 = await fakeRun(hub, dir, { group: G('a') }); await u.wait(m => m.t === 'run-added' && m.run === a3.conn); assert.equal(u.of('run-added').find(m => m.run === a3.conn).color, 0, 'a2 still holds the group');
+  stop(u, a2, a3, old, c1);
+}, { idleMs: 60000 }));
+
+test('colors 2: more than 12 live groups wrap around the palette', () => relayHub(async (hub, dir) => {
+  const rs = []; for (let i = 0; i < 13; i++) rs.push(await fakeRun(hub, dir, { group: 'g-' + i.toString(16).padStart(16, '0') }));
+  const u = await fakeUi(hub, dir); const list = u.of('runs')[0].list;
+  assert.deepEqual(rs.map(r => list.find(x => x.run === r.conn).color), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0]); // all 12 in use: 12 live groups % 12
+  stop(u, ...rs);
+}, { idleMs: 60000 }));
+
+test('colors 3: an invalid group, or a group on protocol 1, ends the run (fail closed)', async () => {
+  for (const [what, o] of [['no hex', { group: 'g-zzzzzzzzzzzzzzzz' }], ['short', { group: 'g-abc' }], ['number', { group: 5 }], ['upper', { group: 'g-AAAAAAAAAAAAAAAA' }], ['long', { group: 'g-' + 'a'.repeat(40) }], ['name', { group: 'my-test-name' }], ['proto 1 with group', { group: G('a'), proto: [1, 1] }]]) {
+    await relayHub(async (hub, dir) => {
+      const r = await fakeRun(hub, dir, o); assert.equal(await r.closed, 4400, what); const u = await fakeUi(hub, dir); assert.equal(u.of('runs')[0].list.length, 0, what); stop(u);
+    }, { idleMs: 60000 });
+  }
+});
+
+test('colors 4: the client sends a hash of the group, never the name; a protocol-1 hub gets none', async () => {
+  const NAME = 'secret-test-name-' + crypto.randomBytes(3).toString('hex');
+  await relayHub(async (hub, dir) => {
+    const l1 = await clientOn(dir, { group: NAME }), l2 = await clientOn(dir, { group: NAME }), l3 = await clientOn(dir, {}), l4 = await clientOn(dir, { groupKey: 'pw:1' });
+    const u = await fakeUi(hub, dir); const list = u.of('runs')[0].list, g = l => list.find(x => x.runId === l.runId);
+    for (const l of [l1, l2, l3, l4]) assert.match(g(l).group, /^g-[0-9a-f]{16}$/);
+    assert.equal(g(l1).group, g(l2).group); assert.equal(g(l1).color, g(l2).color);
+    assert.equal(new Set([l1, l3, l4].map(l => g(l).group)).size, 3);
+    assert.ok(!JSON.stringify(u.msgs).includes(NAME), 'the name never reaches a viewer'); stop(u);
+    for (const l of [l1, l2, l3, l4]) await l.close();
+  }, { idleMs: 60000 });
+  const fh = await fakeHub((ws, { key, gen }) => { const sn = hello(ws, gen); ws.on('message', d => { const f = checkAuth(key, JSON.parse(d.toString()), { path: '/run', gen, sn, sp: [1, 1] }); if (f) ws.send(JSON.stringify(serverProof(key, f, 1, 'r1'))); }); });
+  try {
+    const live = createHubClient({ dir: fh.dir, group: NAME, interactive: false, log: () => {} }); await live.listen();
+    await until(() => fh.got.some(m => /"t":"run"/.test(m)), 4000, 'run hello');
+    const h = JSON.parse(fh.got.find(m => /"t":"run"/.test(m))); assert.ok(!('group' in h), 'protocol 1: no group'); assert.ok(!fh.got.join('').includes(NAME));
+    await live.close();
+  } finally { await fh.stop(); }
+});
+
+test('colors 5: a protocol-1 client works against the hub (own group, a color)', () => relayHub(async (hub, dir) => {
+  const old = await fakeRun(hub, dir, { proto: [1, 1], tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir); const x = u.of('runs')[0].list[0];
+  assert.equal(x.run, old.conn); assert.equal(typeof x.color, 'number'); assert.equal(x.group, old.conn); stop(u, old);
+}, { idleMs: 60000 }));
+
+hubTest('colors 6: the UI orders runs by group, ignores an out-of-range color and group, and tints rows', async ({ hub, dir, page }) => {
+  const a1 = await hubRun(hub, dir, { label: 'A1', group: G('a'), tabs: [tabRec('t1')] }), b1 = await hubRun(hub, dir, { label: 'B1', group: G('b'), tabs: [tabRec('t1')] });
+  const p = await (await page()).open(); await p.waitState('live');
+  const a2 = await hubRun(hub, dir, { label: 'A2', group: G('a'), tabs: [tabRec('t1')] });
+  await p.waitForFunction(() => document.querySelectorAll('section.run').length === 3 && document.querySelectorAll('.row').length === 3);
+  const order = () => p.evaluate(() => [...document.querySelectorAll('.row .wl')].map(e => e.textContent.split(' ')[0]));
+  assert.deepEqual(await order(), ['A1', 'A2', 'B1']);
+  assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.row')].map(r => r.dataset.c)), ['0', '0', '1']);
+  assert.equal(await p.evaluate(() => document.querySelectorAll('.row .gdot').length), 3);
+  assert.notEqual(await p.evaluate(() => getComputedStyle(document.querySelector('.row .bar')).backgroundColor), 'rgb(49, 49, 49)');
+  const c1 = await hubRun(hub, dir, { label: 'C1', group: G('c'), tabs: [tabRec('t1')] }); await p.waitForFunction(() => document.querySelectorAll('.row').length === 4);
+  assert.deepEqual(await order(), ['A1', 'A2', 'B1', 'C1'], 'a new group goes last; rows of other groups stay');
+  stop(a1, a2, b1, c1);
+});
+
+{ const h = uiHook(); hubTest('colors 7: an out-of-range or malformed color and group fail closed to the neutral look and an own group', async ({ hub, dir, page }) => {
+  const r0 = await hubRun(hub, dir, { label: 'keep' }); const p = await (await page()).open(); await p.waitState('live');
+  const bads = [12, -1, 1.5, '3', null, 99999999999, true];
+  bads.forEach((color, i) => {
+    const run = 'r9' + i; h.raw({ t: 'run-added', run, runId: 'bad' + i, label: 'bad' + i, interactive: false, color, group: i % 2 ? 'x'.repeat(65) : 5 });
+    h.raw({ t: 'snapshot', run, n: 1, tabs: [tabRec('t1')], events: [] });
+  });
+  await p.waitForFunction(n => document.querySelectorAll('.row').length === n, bads.length);
+  assert.equal(await p.evaluate(() => document.querySelectorAll('.row[data-c], .gdot').length), 0, 'neutral look');
+  assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.row .bar')).backgroundColor), 'rgb(49, 49, 49)');
+  assert.equal(await p.evaluate(() => document.querySelectorAll('section.run').length), bads.length + 1);
+  stop(r0);
+}, { _test: h }); }

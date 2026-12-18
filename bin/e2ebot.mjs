@@ -49,6 +49,7 @@ Options:
 
 Other env: E2EBOT_UI (0 = no UI stream, 1 = stream even under CI), E2EBOT_LOG (JSONL log file),
 E2EBOT_LABEL (name of this run in the UI, default: folder and git branch),
+E2EBOT_GROUP (runs with the same name share one color in the UI; default: one color per process, per playwright test run),
 E2EBOT_STATE_DIR (hub and run folder, default ~/.e2ebot),
 E2EBOT_HUB_PORT (port of a hub this run starts, default 3223; 0 = any free port),
 E2EBOT_CHROME_EXE (Chromium binary to use instead of Playwright's).

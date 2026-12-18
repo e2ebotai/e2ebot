@@ -37,6 +37,7 @@ npx e2ebot stop                                      # stop the hub and its UI w
 - Pass `--no-ui` (or `E2EBOT_UI=0`, or `register: false` in the library) to stream nothing: the run keeps only its JSONL
   log and never starts or contacts a hub. `CI` does the same unless `E2EBOT_OPEN=1` or `E2EBOT_UI=1`. A log-only run
   prints `e2ebot UI <why>; this run keeps only its JSONL log` on stderr when the UI is gone for good. After a deliberate stop the line is `e2ebot UI stopped; this run keeps only its JSONL log until an e2ebot UI starts again`.
+- Each test gets one color in the UI: all browsers of a process share it (a `playwright test` run: all its workers). `E2EBOT_GROUP=<name>` makes several runs share one color and sit together; only a hash of it reaches the hub.
 - Set `E2EBOT_LABEL` (e.g. the task name) in each session so the person can tell the runs apart. The default label is
   the folder name plus the git branch.
 - The person watches all runs in the e2ebot UI. Start it only when asked. Bare `npx e2ebot` raises the UI window on the

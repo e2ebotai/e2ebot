@@ -24,6 +24,8 @@ export interface LiveServerOptions {
   runId?: string;
   /** Name of this run in the e2ebot UI. Default: E2EBOT_LABEL, else folder name plus git branch. Cleaned, 120 characters at most. */
   label?: string;
+  /** Runs with the same group share one color in the e2ebot UI and sit together. Default: E2EBOT_GROUP, else this process (the Playwright fixtures: the `playwright test` run). Only a hash of it reaches the hub. */
+  group?: string;
   /** Stream this run to the e2ebot UI through the hub. false keeps only the JSONL log. Order: `register: false`, then this option, then E2EBOT_UI=0/1, then CI (off unless E2EBOT_OPEN=1), else true. */
   ui?: boolean;
   /** false = `ui: false`, and it wins over `ui`. Default true. */

@@ -41,6 +41,22 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
   body.has-cards #grid[data-n="1"]{grid-auto-rows:100%}
 }
 .row{scroll-snap-align:start;container:cell/size;min-width:0;min-height:0;display:flex;flex-direction:column;background:#262626;border:1px solid #404040;border-radius:6px;overflow:hidden}
+/* One color per test (run group): 12 hues, a dark tone for the bar and a light tone for the border and the dot. */
+.row[data-c="0"]{--gd:#3949ab;--gl:#9fa8da}/* blue */
+.row[data-c="1"]{--gd:#455a64;--gl:#90a4ae}/* grey-blue */
+.row[data-c="2"]{--gd:#00796b;--gl:#4db6ac}/* teal */
+.row[data-c="3"]{--gd:#2e7d32;--gl:#81c784}/* green */
+.row[data-c="4"]{--gd:#7a8a1c;--gl:#c0ca33}/* olive */
+.row[data-c="5"]{--gd:#a67c00;--gl:#fdd835}/* yellow */
+.row[data-c="6"]{--gd:#c2570c;--gl:#ffa726}/* orange */
+.row[data-c="7"]{--gd:#6d4c41;--gl:#bcaaa4}/* brown */
+.row[data-c="8"]{--gd:#c62828;--gl:#ef5350}/* red */
+.row[data-c="9"]{--gd:#c2185b;--gl:#f8a5c2}/* rose */
+.row[data-c="10"]{--gd:#a4158f;--gl:#e57fd6}/* pink */
+.row[data-c="11"]{--gd:#6a3fb5;--gl:#b794f4}/* purple */
+.row[data-c]{border-color:color-mix(in srgb,var(--gl) 45%,#404040)}
+.row[data-c] .bar{background:color-mix(in srgb,var(--gd) 55%,#313131)}
+.gdot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--gl)}
 .bar{display:flex;align-items:center;gap:6px;height:26px;background:#313131;box-shadow:inset 0 -1px #3c3c3c;flex:none;min-width:0;padding-left:8px}
 .wl{flex:none;max-width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:12px}.wl:empty{display:none}
 .row h2{flex:1;min-width:0;font-size:12px;margin:0;padding:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

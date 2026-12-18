@@ -51,10 +51,13 @@ const cleanRunId = (id, warn) => {
  * @param {{ runId?: string, label?: string, interactive?: boolean, logFile?: string, dir?: string, ui?: boolean, stats?: object,
  *   log?: (m: string) => void, _spawn?: Function, timing?: object }} o
  */
-export function createHubClient({ runId, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {}, _test: T0 = {} } = {}) {
+export function createHubClient({ runId, group, groupKey, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {}, _test: T0 = {} } = {}) {
   const T = { rejoinMs: 2000, pingMs: 10000, watchdogMs: 25000, graceMs: 3000, backoffMs: 250, backoffMax: 5000, slowMs: 5000, budget: 5, ...timing };
   const warn = m => console.error('[e2ebot] ' + m);
   runId = cleanRunId(runId, warn);
+  // The group (one test): an explicit name, else `groupKey` (the Playwright runner), else this process. Only a hash of it reaches the hub.
+  const gname = typeof group === 'string' ? group.trim().slice(0, 256) : '';
+  const groupId = 'g-' + crypto.createHash('sha256').update(gname ? 'name:' + gname : groupKey ? String(groupKey) : 'pid:' + process.pid).digest('hex').slice(0, 16);
   label = cleanLabel(label ?? (process.env.E2EBOT_LABEL || defaultLabel()));
   const stats = st0 ?? {};
   for (const k of ['framesSent', 'framesSkipped', 'framesTooBig', 'rejected', 'accepted', 'viewersDropped', 'logLinesDropped', 'inputs', 'inputsDropped', 'hubErrors']) stats[k] ??= 0;
@@ -356,7 +359,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
       return false;
     }
   }
-  function adopt({ ws, conn: wire, info }) {
+  function adopt({ ws, conn: wire, info, proto }) {
     const cn = { ws, wire, info, generation: info.generation, n: 0, pub: new Map(), last: new Map(), pend: new Map(), pendBytes: 0, lease: 0, id: ++connSeq, viewers: new Set(), order: 0, ready: false, lost: false, based: false, hold: [], seen: Date.now(), byeStop: false };
     conn = cn; if (T0.keepConn) lastCn = cn; setViewers(0);
     ws.on('close', code => loss(cn, 'close', code)); ws.on('error', () => loss(cn, 'error'));
@@ -365,6 +368,7 @@ export function createHubClient({ runId, label, interactive = false, logFile, di
     cn.watch = setInterval(() => { if (Date.now() - cn.seen > T.watchdogMs) loss(cn, 'watchdog'); }, Math.max(50, Math.min(1000, T.watchdogMs / 4))); cn.watch.unref?.();
     cn.flusher = setInterval(() => flush(cn), 100); cn.flusher.unref?.();
     const hello = { t: 'run', runId, label: cutJson(label, 256), interactive };
+    if (proto >= 2) hello.group = groupId; // an older hub (protocol 1) takes no group
     rawSend(cn, JSON.stringify(hello));
     cn.ready = true;
     T0.beforeBase?.(cn); // test hook

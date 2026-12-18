@@ -918,12 +918,47 @@ sys.exit(os.waitpid(pid, 0)[1] >> 8)`;
   } finally { await survivors('k', dir, [h1, h2, h3, h4].filter(Boolean)); for (const r of [h1, h2]) if (r) await stop(r).catch(() => {}); for (const h of [h3, h4]) if (h && !h.exit) { for (const pid of descendants(h.proc.pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} } try { h.proc.kill('SIGKILL'); } catch {} } try { th?.kill('SIGKILL'); th2?.kill('SIGKILL'); } catch {} await reap(dir); await reap(dir2); }
 }
 
+// ---- l. one color per test ----
+async function scenarioColors() {
+  section('l', 'run colors: the workers of one playwright test run share a color, a concurrent open has another, rows of a group sit together');
+  const dir = fs.mkdtempSync(path.join(SCRATCH, 'pw-')), done = path.join(dir, 'done');
+  fs.writeFileSync(path.join(dir, 'a.spec.mjs'), `import { test } from ${JSON.stringify(pathToFileURL(path.join(REPO, 'src/test.mjs')).href)};
+import fs from 'node:fs';
+for (const n of ['one', 'two']) test('colors ' + n, async ({ page }) => { await page.goto(${JSON.stringify(P('/static'))}); for (let i = 0; i < 400 && !fs.existsSync(${JSON.stringify(done)}); i++) await page.waitForTimeout(100); });
+`);
+  fs.writeFileSync(path.join(dir, 'playwright.config.mjs'), `export default { testDir: '.', testMatch: '*.spec.mjs', workers: 2, fullyParallel: true, reporter: 'line', timeout: 90000 };\n`);
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, E2EBOT_OPEN: '0', E2EBOT_UI: '1', E2EBOT_STATE_DIR: STATE_DIR, E2EBOT_HUB_PORT: '0', E2EBOT_LABEL: 'pwcolors' };
+  const pw = spawn(path.join(REPO, 'node_modules/.bin/playwright'), ['test', '--config', path.join(dir, 'playwright.config.mjs')], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  started.add(pw); let pwOut = ''; pw.stdout.on('data', d => { pwOut += d; }); pw.stderr.on('data', d => { pwOut += d; });
+  const pwExit = new Promise(r => pw.on('exit', (code, sig) => r({ code, sig })));
+  let h, d;
+  try {
+    h = cli(['open', P('/static')], { env: { E2EBOT_LABEL: 'clicolor' } }); await h.port;
+    d = await dash('colors');
+    const rows = () => d.page.evaluate(() => [...document.querySelectorAll('section.run .row')].map(r => ({ l: r.querySelector('.wl').textContent, c: r.dataset.c ?? null, dot: !!r.querySelector('.gdot') })));
+    const got = await waitFor(async () => { const r = await rows(); return r.length === 3 && r; }, 60000, 200) || await rows();
+    const w = got.filter(r => r.l.startsWith('pwcolors')), c = got.find(r => r.l.startsWith('clicolor'));
+    check('l colors: 3 rows, 2 from the playwright run and 1 from open', w.length === 2 && !!c, JSON.stringify(got));
+    check('l colors: the 2 workers share one color, the open run has another, all valid and with a dot', w.length === 2 && !!c && w[0].c !== null && w[0].c === w[1].c && c.c !== null && c.c !== w[0].c && got.every(r => r.dot && +r.c >= 0 && +r.c < 12), JSON.stringify(got));
+    const idx = got.map(r => r.l.startsWith('pwcolors')); const first = idx.indexOf(true), last = idx.lastIndexOf(true);
+    check('l colors: the 2 workers sit side by side', last - first === 1, JSON.stringify(got.map(r => r.l)));
+  } finally {
+    fs.writeFileSync(done, '1');
+    const x = await Promise.race([pwExit, sleep(60000).then(() => null)]);
+    if (!x) pw.kill('SIGKILL');
+    check('l colors: the playwright run ends well', x?.code === 0, JSON.stringify(x) + ' ' + pwOut.slice(-300));
+    if (h) await stop(h);
+    if (d) check('l colors: the UI console stayed clean', d.issues.length === 0, d.issues.join(' | '));
+    await d?.ctx.close().catch(() => {});
+  }
+}
+
 // ---- main ----
 console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO, 'rev-parse', '--short', 'HEAD']).toString().trim()})`);
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub, scenarioAutoOpen].filter(sc => !process.env.E2E_ONLY || process.env.E2E_ONLY.split(',').includes(sc.name))) { // E2E_ONLY=scenarioWindows runs only that scenario
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub, scenarioAutoOpen, scenarioColors].filter(sc => !process.env.E2E_ONLY || process.env.E2E_ONLY.split(',').includes(sc.name))) { // E2E_ONLY=scenarioWindows runs only that scenario
     cur = null;
     try { all.push(...((await sc()) || [])); } catch (e) { if (cur) cur.status = 'crashed'; else { section('?', sc.name); cur.status = 'crashed'; } check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
     for (const h of handles) if (h.exit === null) await stop(h); // a crashed scenario must not leave its run in the hub for the next one

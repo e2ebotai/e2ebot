@@ -66,7 +66,9 @@ const hostOf = u => { try { return new URL(u).hostname; } catch { return ''; } }
 
 function winOf(conn, key) {
   let w = conn.wins.get(key); if (w) return w;
-  const row = el('div', 'row'), bar = el('div', 'bar', row), wl = el('span', 'wl', bar);
+  const row = el('div', 'row'), bar = el('div', 'bar', row);
+  if (conn.color !== null && conn.color !== undefined) { row.dataset.c = conn.color; el('span', 'gdot', bar); }
+  const wl = el('span', 'wl', bar);
   const h = el('h2', '', bar), note = el('span', 'note', bar), more = el('span', 'more', bar);
   const pb = ibtn('bb ib', bar, 'expand', T.pinB);
   wl.textContent = conn.label + (key.startsWith('tab:') ? '' : ' · ' + key); wl.title = wl.textContent;
@@ -437,8 +439,12 @@ function dispatch(S, data) {
 const runOf = (S, m) => { if (!isStr(m.run)) Bad(); return S.conns.get(m.run); };
 function addRun(S, r) {
   if (!isObj(r) || !isStr(r.run) || !isStr(r.runId) || !isStr(r.label) || typeof r.interactive !== 'boolean' || S.conns.has(r.run)) Bad();
-  const cn = mkConn(r.runId, r.label.slice(0, 200), el('section', 'run', $('grid')));
-  Object.assign(cn, { S, run: r.run, interactive: r.interactive, control: r.interactive, synced: false, n: 0 });
+  // A group (one test) shares one color; an invalid color or group fails closed to the neutral look and an own group.
+  const color = isInt(r.color) && r.color >= 0 && r.color < 12 ? r.color : null, group = isStr(r.group) && r.group.length <= 64 ? r.group : r.run;
+  const section = el('section', 'run'), mates = [...S.conns.values()].filter(c => c.group === group && c.section.isConnected);
+  if (mates.length) mates.at(-1).section.after(section); else $('grid').append(section); // right after the last run of its group
+  const cn = mkConn(r.runId, r.label.slice(0, 200), section);
+  Object.assign(cn, { S, run: r.run, color, group, interactive: r.interactive, control: r.interactive, synced: false, n: 0 });
   cn.section.hidden = false; S.conns.set(r.run, cn); layout();
 }
 function delta(S, m, fn) { // a delta of a synced run with a new n

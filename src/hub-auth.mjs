@@ -6,8 +6,9 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { trustedDir, readPrivateJson } from './state-files.mjs';
 
-export const HUB_PROTO = 1;
-export const HUB_RANGE = [1, 1];
+// Protocol 2 adds `group` to the run hello (one color per test). A peer on protocol 1 still works: it has no group.
+export const HUB_PROTO = 2;
+export const HUB_RANGE = [1, 2];
 export const APP = 'e2ebot-hub';
 const ROLE_OF = { '/run': 'run', '/ctl': 'ctl' };
 const HEX32 = /^[0-9a-f]{32}$/;

@@ -20,7 +20,7 @@ export function parsePort(v, fallback = 0) {
  * `ui: false` (or `register: false`) gives a log-only run.
  */
 export function createLive(o = {}) {
-  return createHubClient({ runId: o.runId, label: o.label, interactive: o.interactive, logFile: o.logFile, dir: o.stateDir, ui: resolveUi(o), _spawn: o._spawn, timing: o.timing });
+  return createHubClient({ runId: o.runId, group: o.group, groupKey: o.groupKey, label: o.label, interactive: o.interactive, logFile: o.logFile, dir: o.stateDir, ui: resolveUi(o), _spawn: o._spawn, timing: o.timing });
 }
 
 export const splitList = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
@@ -33,6 +33,7 @@ export function envOptions(env = process.env) {
   if (env.E2EBOT_BLOCK) o.block = splitList(env.E2EBOT_BLOCK);
   if (env.E2EBOT_LOG) o.logFile = env.E2EBOT_LOG;
   if (env.E2EBOT_LABEL) o.label = env.E2EBOT_LABEL;
+  if (env.E2EBOT_GROUP) o.group = env.E2EBOT_GROUP;
   if (flag(env.E2EBOT_VALUES)) o.values = true;
   if (flag(env.E2EBOT_FULL_URLS)) o.fullUrls = true;
   if (flag(env.E2EBOT_INTERACTIVE)) o.interactive = true;
@@ -53,7 +54,7 @@ export function mergeOptions(opts = {}, env = process.env) {
 
 /** The createLive() options of merged options `o`. */
 export const liveOpts = (o, extra = {}) => ({
-  logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, register: o.register, ui: o.ui, stateDir: o.stateDir, ...extra,
+  logFile: o.logFile, runId: o.runId, interactive: !!o.interactive, label: o.label, group: o.group, register: o.register, ui: o.ui, stateDir: o.stateDir, ...extra,
 });
 
 const defaultLog = m => console.log('[e2ebot] ' + m);

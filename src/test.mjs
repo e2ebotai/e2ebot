@@ -26,7 +26,8 @@ export const fixtures = {
       o = mergeOptions(opt);
       const n = workerInfo.parallelIndex;
       const label = (o.label ?? defaultLabel()) + ' · w' + n;
-      live = createLive(liveOpts(o, { logFile: workerLog(o.logFile, n), label }));
+      // One color per `playwright test` run: every worker has the runner as parent (a restarted worker keeps it). An explicit group wins.
+      live = createLive(liveOpts(o, { logFile: workerLog(o.logFile, n), label, groupKey: 'pw:' + process.ppid }));
       await live.listen();
     } catch (e) { log(e.message + ': live view disabled for this worker'); await live?.close(); return use(null); }
     try {

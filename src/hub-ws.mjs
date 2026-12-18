@@ -77,6 +77,7 @@ export function createSockets({ key, generation, port, rawCheck, reject, idle, o
     if (!f) return deny(c);
     const sel = selectProto(f.cp, HUB_RANGE);
     if (!sel) { send(c, serverProof(key, f, 0)); return drop(c, 4426); }
+    c.proto = sel;
     if (c.role === 'run') {
       if (seq.r >= MAX_CONN) return drop(c, 1013, 'full'); // the next id would not fit r<9 digits>: refused before the ok
       c.conn = 'r' + (++seq.r);

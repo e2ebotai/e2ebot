@@ -16,6 +16,7 @@ const MAX_TABS = 256, MAX_EVENTS = 300, MAX_JPEG = 4 * MIB, UI_CAP = 16 * KIB, H
 const WHY = new Set(['end', 'lost', 'error', 'resync', 'stop']);
 // The most the hub adds to a snapshot it relays: `"run":"r999999998",` takes the place of `"sid":1,` (the shortest sid).
 const SNAP_STAMP = Buffer.byteLength('"run":"r999999998",') - Buffer.byteLength('"sid":1,');
+const GROUP = /^g-[0-9a-f]{16}$/, COLORS = 12;
 const ID = TAB_ID, VID = /^v[0-9]{1,9}$/, RID = /^r[0-9]{1,9}$/;
 
 const isId = s => typeof s === 'string' && ID.test(s);
@@ -90,7 +91,23 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
   }
   // A send can end this viewer or the run itself (reentrant): the links are checked again before every send.
   const fan = (r, s, drain) => { for (const l of [...r.links.values()]) { if (r.gone) return; if (l.live && r.links.get(l.v) === l) uiText(l.v, s, drain); } };
-  const info = r => ({ run: r.id, runId: r.runId, label: r.label, interactive: r.interactive });
+  const info = r => ({ run: r.id, runId: r.runId, label: r.label, interactive: r.interactive, color: r.color, group: r.group });
+  // One color per group (one test): the lowest index no live group uses; all in use: the number of live groups modulo the palette.
+  const groups = new Map(); // group key -> { color, n }
+  function joinGroup(r, id) {
+    const key = id === undefined ? 'c:' + r.id : 'g:' + id; // a hello without a group (an older run) is its own group
+    let g = groups.get(key);
+    if (!g) {
+      const used = new Set([...groups.values()].map(x => x.color));
+      let color = 0; while (color < COLORS && used.has(color)) color++;
+      g = { color: color < COLORS ? color : groups.size % COLORS, n: 0 }; groups.set(key, g);
+    }
+    g.n++; r.gkey = key; r.color = g.color; r.group = id ?? r.id;
+  }
+  function leaveGroup(r) {
+    const key = r.gkey, g = key && groups.get(key); r.gkey = null; if (!g) return;
+    if (--g.n <= 0) groups.delete(key);
+  }
 
   // ---- pending frames ----
   function pendDel(l, tabId) {
@@ -226,7 +243,7 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     r.timer = setTimeout(() => { if (!r.based) { stats.runErrors++; drop(c, 4408, 'error'); } }, o.helloMs); r.timer.unref(); // no base in time
   }
   function endRun(r, why) {
-    if (r.gone) return; r.gone = true; clearTimeout(r.timer); runs.delete(r.id);
+    if (r.gone) return; r.gone = true; clearTimeout(r.timer); runs.delete(r.id); leaveGroup(r);
     for (const s of [...r.slots]) retire(s, true);
     for (const [v, l] of [...r.links]) { for (const t of [...l.pend.keys()]) pendDel(l, t); v.links.delete(r); }
     r.links.clear();
@@ -257,8 +274,11 @@ export function createRelay({ stats, opts = {}, drop, fatal = () => {} }) {
     }
   }
   function runHello(r, m) {
-    if (r.hello || !keysOk(m, ['t', 'runId', 'label', 'interactive']) || !isId(m.runId) || typeof m.label !== 'string' || typeof m.interactive !== 'boolean') bad();
+    // `group` only on a protocol-2 connection; anything else (a wrong key set, a bad id) ends the run.
+    if (r.hello || !keysOk(m, ['t', 'runId', 'label', 'interactive'], r.c.proto >= 2 ? ['group'] : []) || !isId(m.runId) || typeof m.label !== 'string' || typeof m.interactive !== 'boolean') bad();
+    if (m.group !== undefined && (typeof m.group !== 'string' || !GROUP.test(m.group))) bad();
     if (Buffer.byteLength(m.label) > 256) bad(4413);
+    joinGroup(r, m.group);
     r.hello = true; r.runId = m.runId; r.label = m.label; r.interactive = m.interactive; sendViewers(r);
   }
   function runBase(r, m) {
