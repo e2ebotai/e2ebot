@@ -1,6 +1,6 @@
 {
   "name": "@e2ebot/test",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "description": "Playwright Test fixtures that stream every test's browser live in the e2ebot UI",
   "keywords": [
     "playwright",
@@ -37,7 +37,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "e2ebot": "0.10.2"
+    "e2ebot": "0.11.0"
   },
   "peerDependencies": {
     "@playwright/test": ">=1.49.0 <2"
