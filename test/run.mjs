@@ -5097,7 +5097,6 @@ const G = c => 'g-' + c.repeat(16);
 test('colors 1: concurrent groups get different colors, a group shares one, the lowest free index is reused, an older hello is its own group', () => relayHub(async (hub, dir) => {
   const a1 = await fakeRun(hub, dir, { group: G('a') }), b1 = await fakeRun(hub, dir, { group: G('b') }), a2 = await fakeRun(hub, dir, { group: G('a') }), old = await fakeRun(hub, dir, { proto: [1, 1] });
   const u = await fakeUi(hub, dir); const by = Object.fromEntries(u.of('runs')[0].list.map(x => [x.run, x]));
-  assert.equal(old.proto ?? 1, 1);
   assert.deepEqual([a1, b1, a2, old].map(r => by[r.conn].color), [0, 1, 0, 2]);
   assert.deepEqual([a1, b1, a2].map(r => by[r.conn].group), [G('a'), G('b'), G('a')]); assert.equal(by[old.conn].group, old.conn, 'no group: its own');
   b1.send({ t: 'bye', reason: 'end' }); await u.wait(m => m.t === 'run-removed' && m.run === b1.conn);
@@ -5142,6 +5141,23 @@ test('colors 4: the client sends a hash of the group, never the name; a protocol
   } finally { await fh.stop(); }
 });
 
+test('colors 8: createLive reads E2EBOT_GROUP', () => relayHub(async (hub, dir) => {
+  const { createLive } = await import('../src/index.mjs');
+  const saved = process.env.E2EBOT_GROUP; process.env.E2EBOT_GROUP = 'review-group';
+  const a = createLive({ stateDir: dir, ui: true, runId: 'rv-a' }), b = createLive({ stateDir: dir, ui: true, runId: 'rv-b', group: 'review-group' });
+  try {
+    await a.listen(); await b.listen(); await until(() => a.hub.state === 'connected' && b.hub.state === 'connected', 5000, 'connected');
+    const u = await fakeUi(hub, dir); const list = u.of('runs')[0].list, g = l => list.find(r => r.runId === l.runId).group;
+    assert.equal(g(a), g(b), 'E2EBOT_GROUP is the default group'); stop(u);
+  } finally { if (saved === undefined) delete process.env.E2EBOT_GROUP; else process.env.E2EBOT_GROUP = saved; for (const l of [a, b]) await l.close(); }
+}, { idleMs: 60000 }));
+
+test('colors 9: long group names that differ late stay distinct', () => relayHub(async (hub, dir) => {
+  const x = await clientOn(dir, { group: 'x'.repeat(256) + 'a' }), y = await clientOn(dir, { group: 'x'.repeat(256) + 'b' });
+  const u = await fakeUi(hub, dir); const list = u.of('runs')[0].list, g = l => list.find(r => r.runId === l.runId).group;
+  assert.notEqual(g(x), g(y), 'names that share 256 chars stay distinct'); stop(u); await x.close(); await y.close();
+}, { idleMs: 60000 }));
+
 test('colors 5: a protocol-1 client works against the hub (own group, a color)', () => relayHub(async (hub, dir) => {
   const old = await fakeRun(hub, dir, { proto: [1, 1], tabs: [tabRec('t1')] }); const u = await fakeUi(hub, dir); const x = u.of('runs')[0].list[0];
   assert.equal(x.run, old.conn); assert.equal(typeof x.color, 'number'); assert.equal(x.group, old.conn); stop(u, old);
@@ -5172,6 +5188,6 @@ hubTest('colors 6: the UI orders runs by group, ignores an out-of-range color an
   await p.waitForFunction(n => document.querySelectorAll('.row').length === n, bads.length);
   assert.equal(await p.evaluate(() => document.querySelectorAll('.row[data-c], .gdot').length), 0, 'neutral look');
   assert.equal(await p.evaluate(() => getComputedStyle(document.querySelector('.row .bar')).backgroundColor), 'rgb(49, 49, 49)');
-  assert.equal(await p.evaluate(() => document.querySelectorAll('section.run').length), bads.length + 1);
+  assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.row .wl')].map(e => e.textContent.split(' ')[0])), [...bads.map((_, i) => 'bad' + i)], 'each its own group: arrival order');
   stop(r0);
 }, { _test: h }); }

@@ -51,12 +51,12 @@ const cleanRunId = (id, warn) => {
  * @param {{ runId?: string, label?: string, interactive?: boolean, logFile?: string, dir?: string, ui?: boolean, stats?: object,
  *   log?: (m: string) => void, _spawn?: Function, timing?: object }} o
  */
-export function createHubClient({ runId, group, groupKey, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {}, _test: T0 = {} } = {}) {
+export function createHubClient({ runId, group = process.env.E2EBOT_GROUP, groupKey, label, interactive = false, logFile, dir, ui = true, stats: st0, log = m => console.log('[e2ebot] ' + m), _spawn, timing = {}, _test: T0 = {} } = {}) {
   const T = { rejoinMs: 2000, pingMs: 10000, watchdogMs: 25000, graceMs: 3000, backoffMs: 250, backoffMax: 5000, slowMs: 5000, budget: 5, ...timing };
   const warn = m => console.error('[e2ebot] ' + m);
   runId = cleanRunId(runId, warn);
   // The group (one test): an explicit name, else `groupKey` (the Playwright runner), else this process. Only a hash of it reaches the hub.
-  const gname = typeof group === 'string' ? group.trim().slice(0, 256) : '';
+  const gname = typeof group === 'string' ? group.trim() : '';
   const groupId = 'g-' + crypto.createHash('sha256').update(gname ? 'name:' + gname : groupKey ? String(groupKey) : 'pid:' + process.pid).digest('hex').slice(0, 16);
   label = cleanLabel(label ?? (process.env.E2EBOT_LABEL || defaultLabel()));
   const stats = st0 ?? {};
