@@ -26,6 +26,7 @@ import { fixtures as e2eFixtures } from '../src/test.mjs';
 import { attachLive, liveView, launchChromium, launchPersistentChromium, blockMatcher, cleanUrl, parsePort, envOptions, mergeOptions, splitList } from '../src/index.mjs';
 
 process.env.E2EBOT_OPEN = '0';
+delete process.env.E2EBOT_GROUP; // an inherited group would win over groupKey; colors 8 sets it itself
 const STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'e2ebot-state-')); process.env.E2EBOT_STATE_DIR = STATE; // never the real ~/.e2ebot
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const BIN = path.join(ROOT, 'bin/e2ebot.mjs');
