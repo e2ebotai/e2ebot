@@ -401,10 +401,14 @@ export default async ({ context, page, live }) => {
   const takeBtns = await page.$$eval('.main .take', bs => bs.map(b => !b.hidden && !b.disabled));
   check('f windows: the run is interactive, both rows can take control', takeBtns.length === 2 && takeBtns.every(Boolean), takeBtns.join());
   await shot(page, '2-two-windows.png');
+  // The Home page auto-clicks every second and the follow rule puts the large tile of window 1 on Home when nobody controls it:
+  // measure the layout once that settled, so give back can return to the same layout. The strip scroll (timing dependent, section h checks it) is put back to 0 first.
+  const settled = async () => { let prev = '', cur = '', n = 0; const ok = await waitFor(async () => { await page.evaluate(() => document.querySelectorAll('.strip').forEach(e => { e.scrollLeft = 0; })); cur = JSON.stringify(await boxes(page)); n = cur === prev ? n + 1 : 0; prev = cur; await sleep(200); return n >= 5 && await page.evaluate(() => document.querySelector('.row .tile.active .ttl')?.textContent === 'Home'); }, 20000, 50); return ok ? JSON.parse(cur) : null; }; // 5 identical samples (1 s): the large tab of window 2 also stops changing
+  const before = await settled(); check('f windows: window 1 settles with Home as the large tile', !!before, 'no stable layout');
+  const tileBefore = before[0].tiles[0];
   // Make the "Click" tab (window 1) the active one, then take control.
   await page.click('.tile:has(.ttl:text-is("Click")) .thead');
   check('f windows: clicking the Click tile makes it the active one of its row', await page.evaluate(() => document.querySelector('.row .tile.active .ttl')?.textContent === 'Click'), 'row1 active');
-  const before = await boxes(page), tileBefore = before[0].tiles.find((_, i) => i === 0);
   const nSent = d.sent.length;
   await page.locator('.row').first().locator('.main .take').click(); d.tag('windows control');
   await waitFor(() => page.evaluate(() => document.body.classList.contains('has-ctl')), 5000);
@@ -436,8 +440,7 @@ export default async ({ context, page, live }) => {
   await page.setViewportSize({ width: 1440, height: 900 }); await sleep(600);
   await page.click('.row.ctl .main .take'); d.tag('windows give back');
   await waitFor(() => page.evaluate(() => !document.body.classList.contains('has-ctl')), 5000);
-  await sleep(500);
-  const after = await boxes(page);
+  const after = (await settled()) || await boxes(page);
   const same = after.length === before.length && after.every((o, i) => o.tiles.length === before[i].tiles.length && near(o.row.x, before[i].row.x) && near(o.row.y, before[i].row.y) && near(o.row.w, before[i].row.w) && near(o.row.h, before[i].row.h) && o.tiles.every((t, j) => ['x', 'y', 'w', 'h'].every(f => near(t[f], before[i].tiles[j][f]))));
   check('f windows: give back restores the same rows and tiles (count and boxes within 2 px)', same, JSON.stringify({ before: before.map(b => b.tiles.map(t => Math.round(t.x))), after: after.map(b => b.tiles.map(t => Math.round(t.x))) }));
   check('f windows: after give back Take control is offered again in both rows and the runner logged a release', (await page.$$eval('.main .take', bs => bs.map(b => b.getAttribute('aria-label') + (b.disabled ? '!' : '')))).join() === 'Take control,Take control' && await waitFor(() => inputs(logFile, 'release').length >= 1, 5000), '');
@@ -914,7 +917,7 @@ console.log(`e2ebot end-to-end: ${REPO} (HEAD ${execFileSync('git', ['-C', REPO,
 const all = [];
 try {
   dashBrowser = await chromium.launch({ headless: true });
-  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub, scenarioAutoOpen]) {
+  for (const sc of [scenarioDemo, scenarioOpen, scenarioRun, scenarioTiles, scenarioInteractive, scenarioWindows, scenarioScroll, scenarioOptOut, scenarioHub, scenarioAutoOpen].filter(sc => !process.env.E2E_ONLY || process.env.E2E_ONLY.split(',').includes(sc.name))) { // E2E_ONLY=scenarioWindows runs only that scenario
     cur = null;
     try { all.push(...((await sc()) || [])); } catch (e) { if (cur) cur.status = 'crashed'; else { section('?', sc.name); cur.status = 'crashed'; } check(sc.name + ' crashed', false, e.stack.split('\n').slice(0, 3).join(' ')); }
     for (const h of handles) if (h.exit === null) await stop(h); // a crashed scenario must not leave its run in the hub for the next one
