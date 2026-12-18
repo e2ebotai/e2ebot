@@ -95,7 +95,7 @@ function card(conn, tabId, info) {
   conn.cards.set(tabId, c); w.tabs.push(c); w.ro.observe(view); wireCanvas(w, c);
   ta.addEventListener('click', e => e.stopPropagation()); // an icon acts alone, the tile is not activated
   lb.addEventListener('click', () => openLogs(c));
-  tk.addEventListener('click', () => { if (w.ctl) return hubGive(); activate(w, c); if (w.active === c) hubToggle(w); }); // a thumbnail: that tab is shown first, then taken
+  tk.addEventListener('click', () => { if ((hub.want?.card ?? hub.held?.card) === c) return hubGive(); activate(w, c); if (w.active === c) hubToggle(w); }); // a thumbnail: that tab is shown first, then taken
   rl.addEventListener('click', () => { const t = tgt(w); if (t === c) send(w, { type: 'reload', tabId: c.tabId }); });
   pt.addEventListener('click', () => { // pinned: unpin; else this tab becomes the large one and is pinned
     if (pin?.tab === c) return setPin(null);
@@ -256,7 +256,7 @@ function ctlUi(w) {
     setIb(b, on ? 'back' : 'pointer', on ? T.release : T.take); b.classList.toggle('on', on);
     if (cn.control) { b.disabled = false; b.removeAttribute('aria-description'); b.hidden = !on && c.status !== 'open'; }
     else { // no control: say why (the run was not started with --interactive), as the tooltip
-      const why = T.noControl; b.hidden = c.status === 'closed'; b.disabled = true; b.dataset.tip = why; b.setAttribute('aria-description', why);
+      const why = T.noControl; b.hidden = c.status !== 'open'; b.disabled = true; b.dataset.tip = why; b.setAttribute('aria-description', why);
     }
     c.rl.hidden = !on; c.rl.disabled = !tgt(w);
   }
@@ -579,8 +579,8 @@ function ctlRefresh() {
   }
 }
 function hubToggle(w) {
-  if (w.ctl) return hubGive();
-  const c = w.active; if (!c || c.status !== 'open' || !c.w.conn.interactive || !hub.cur) return;
+  const c = w.active;
+  if (w.ctl && (hub.want?.card ?? hub.held?.card) === c) return hubGive(); if (!c || c.status !== 'open' || !c.w.conn.interactive || !hub.cur) return;
   hub.want = { card: c, tries: 0 }; ctlRefresh(); step(); // the big layout first: the size sent is the expanded tile's
 }
 function hubGive() { hub.want = null; step(); }

@@ -4723,6 +4723,7 @@ hubTest('B4 T37: portrait thumbnail controls fit inside the tile', async ({ hub,
   await p.waitForFunction(() => document.querySelector('.strip .tile[data-tab="b"] canvas')?.width === 360);
   await t.hover();
   assert.ok(await t.getByRole('button', { name: 'Pin tab', exact: true }).evaluate(b => b.getBoundingClientRect().right <= b.closest('.tile').getBoundingClientRect().right));
+  assert.ok(await t.getByRole('button', { name: 'Logs', exact: true }).evaluate(b => b.getBoundingClientRect().right <= b.closest('.tile').getBoundingClientRect().right), 'Logs fits');
 });
 
 hubTest('B4 T31: horizontal thumbnails in a tall cell use the height-based width', async ({ hub, dir, page, jp }) => {
@@ -5073,4 +5074,20 @@ hubTest('B4 T39: Take control and Reload live on the tab; a thumbnail takes its 
   await p.locator('.main .take').click(); await until(() => r.of('take').length === 2, 3000, 'take pop'); assert.equal(r.of('take')[1].tabId, 'pop');
   r.reply(r.of('take')[1], { lease: 2 }); await p.waitForSelector('.row.ctl');
   assert.equal(await shown(), 'a:,b:,pop:Reload+Give back to the bot', 'after a popup follow the buttons show on the popup tab');
+});
+
+hubTest('B4 T40: Take control on another thumbnail hands control to that tab', async ({ hub, dir, page }) => {
+  const r = await hubRun(hub, dir, { tabs: ['a', 'b'].map(t => tabRec(t, 0, { win: 'w0' })) });
+  const p = await (await page()).open(); await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForFunction(() => document.querySelectorAll('.tile').length === 2);
+  await p.locator('.main .take').click(); await until(() => r.of('take').length === 1, 3000, 'take a');
+  await p.locator('.strip .tile').hover(); await p.locator('.strip .take').click();
+  r.reply(r.of('take')[0], { lease: 1 }); await until(() => r.of('release').length === 1, 3000, 'release a');
+  r.reply(r.of('release')[0], {}); await until(() => r.of('take').length === 2, 3000, 'take b');
+  assert.equal(r.of('take')[1].tabId, 'b');
+});
+
+hubTest('B4 T41: a blocked thumbnail of a non-interactive run has no Take control', async ({ hub, dir, page }) => {
+  await hubRun(hub, dir, { interactive: false, tabs: [tabRec('a', 0, { win: 'w0' }), tabRec('b', 1, { win: 'w0' })] });
+  const p = await (await page()).open(); await p.waitForSelector('.strip .tile.blocked');
+  assert.equal(await p.locator('.strip .tile.blocked .take').evaluate(b => b.hidden), true);
 });
