@@ -55,7 +55,8 @@ body.has-cards:not([data-state=live]):not([data-state=idle]):not([data-state=con
 .row[data-c="10"]{--gd:#6d4c41;--gl:#bcaaa4}/* brown */
 .row[data-c="11"]{--gd:#0277bd;--gl:#81d4fa}/* sky */
 .row[data-c]{border-color:color-mix(in srgb,var(--gl) 45%,#404040)}
-.row[data-c] .bar{background:color-mix(in srgb,var(--gd) 10%,#313131)}
+.row[data-c] .bar{background:color-mix(in srgb,var(--gd) 40%,#313131)}
+.row[data-c] .wl{color:#d1d5db}.row[data-c] .more{color:#bfdbfe}
 .gdot{flex:none;width:10px;height:10px;border-radius:50%;background:var(--gl)}
 .bar{display:flex;align-items:center;gap:6px;height:26px;background:#313131;box-shadow:inset 0 -1px #3c3c3c;flex:none;min-width:0;padding-left:8px}
 .wl{flex:none;max-width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ca3af;font-size:12px}.wl:empty{display:none}
