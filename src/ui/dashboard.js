@@ -115,7 +115,7 @@ const head = c => {
   c.fav.textContent = host ? host[0].toUpperCase() : '·';
   c.ttl.textContent = blocked ? c.url || T.blocked : c.status === 'closed' && c.lbl ? c.lbl : c.title || host || c.tabId; c.tile.title = c.ttl.textContent;
   c.tile.classList.toggle('blocked', blocked); c.tile.classList.toggle('closed', c.status === 'closed');
-  c.tile.setAttribute('aria-disabled', c.status === 'closed'); c.tile.tabIndex = c.status === 'closed' ? -1 : 0;
+  c.tile.tabIndex = c.status === 'closed' ? -1 : 0;
   if (blocked) { c.next = null; c.gen++; c.cv.classList.add('noframe'); c.cv.width = 0; }
   c.ph.textContent = blocked ? T.blocked : T.waitingFrame; if (logc === c) logTitle();
   if (c.status !== 'open' && w.owned === c) lose(w);
@@ -618,7 +618,7 @@ function armTip(t, delay) { hideTip(); if (t) { if (delay) tipT = setTimeout(sho
 // Pointer events reach a disabled button in Chromium (checked); a hit test on the parent would be needed where they do not.
 document.addEventListener('pointerover', e => {
   const t = e.target.closest?.('[data-tip]') || null; if (t === tipEl) return;
-  armTip(t, Date.now() - tipEnd < 300 ? 0 : 400);
+  armTip(t, tipEl || Date.now() - tipEnd < 300 ? 0 : 400);
 });
 document.documentElement.addEventListener('mouseleave', hideTip);
 document.addEventListener('focusin', e => { const t = e.target.closest?.('[data-tip]'); if (t && t.matches(':focus-visible')) armTip(t, 0); else hideTip(); });

@@ -305,7 +305,7 @@ async function scenarioInteractive() {
   await frac(0.1, 0.35); // close me
   check('d interactive: popup closed, opener active again; the closed popup ended control', await waitFor(async () => { const t = await tabsOf(); return /\*$/.test(t[0] || '') && await page.evaluate(() => !document.body.classList.contains('has-ctl')); }, 8000), (await tabsOf()).join('|') + ' ' + inputs(logFile, 'take').length);
   const before = (await tabsOf()).join('|'), takes = inputs(logFile, 'take').length;
-  const disabled = await page.evaluate(() => { const t = [...document.querySelectorAll('.tile.closed')]; t.forEach(b => b.click()); return t.map(b => b.getAttribute('aria-disabled') === 'true'); });
+  const disabled = await page.evaluate(() => { const t = [...document.querySelectorAll('.tile.closed')]; t.forEach(b => b.click()); return t.map(b => b.tabIndex === -1 && !b.hasAttribute('aria-disabled')); });
   await sleep(600);
   check('d interactive: clicking the closed tab (grace period) does nothing', disabled.length === 1 && disabled[0] && (await tabsOf()).join('|') === before && inputs(logFile, 'take').length === takes, `${disabled} ${before}`);
   const docs = () => jsonl(logFile).filter(e => e.type === 'event' && e.tabId === first && e.ev.type === 'doc-start').length, n0 = docs();

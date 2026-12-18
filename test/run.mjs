@@ -4652,6 +4652,7 @@ hubTest('B4 T34: icon buttons: the tab icons live in each tile header, the bar k
   await th('c').hover(); await th('c').getByRole('button', { name: 'Pin tab', exact: true }).click(); await p.waitForSelector('.row.pin-tab'); assert.equal(await largeOf(p), 'c');
   r.delta({ t: 'closed', tabId: 'c' }); await p.waitForFunction(() => !document.querySelector('.row.pin-tab'));
   assert.ok(await th('c').locator('button[aria-label^="Pin tab"], button[aria-label^="Unpin tab"]').evaluate(b => b.hidden), 'closed tab: no pin tab'); assert.equal(await th('c').getByRole('button', { name: 'Logs', exact: true }).isVisible(), true);
+  assert.equal(await th('c').getByRole('button', { name: 'Logs', exact: true }).isEnabled(), true, 'a closed tab keeps Logs enabled');
 });
 
 hubTest('B4 T35: logs of one tab: only its log, stays on it when the active tab changes, title follows its head, closes when its card goes', async ({ hub, dir, page }) => {
@@ -4677,6 +4678,12 @@ hubTest('B4 T36: tooltips: hover (delayed) and keyboard focus show the label; th
   const tipText = () => p.evaluate(() => { const t = document.querySelector('#tip'); return t.hidden ? '' : t.textContent; });
   assert.equal(await p.getAttribute('#tip', 'role'), 'tooltip'); assert.equal(await tipText(), '');
   await p.locator('.row .bb.ib').hover(); await sleep(100); assert.equal(await tipText(), '', 'not at once'); await p.waitForFunction(() => !document.querySelector('#tip').hidden && document.querySelector('#tip').textContent === 'Pin browser', null, { timeout: 2000 });
+  assert.equal(await p.evaluate(() => {
+    document.querySelector('.take').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    const t = document.querySelector('#tip'); return t.hidden ? '' : t.textContent;
+  }), 'Start the run with --interactive to take control', 'moving from a visible tip shows the next at once');
+  await p.mouse.move(700, 500);
+  await p.locator('.row .bb.ib').hover(); await p.waitForFunction(() => !document.querySelector('#tip').hidden && document.querySelector('#tip').textContent === 'Pin browser', null, { timeout: 2000 });
   const [bx, tx] = await p.evaluate(() => [document.querySelector('.row .bb.ib').getBoundingClientRect(), document.querySelector('#tip').getBoundingClientRect()].map(r => ({ cx: r.x + r.width / 2, top: r.y, bottom: r.bottom })));
   assert.ok(tx.top >= bx.bottom && Math.abs(tx.cx - bx.cx) < 3, 'below the button, centered');
   await p.mouse.move(700, 500); assert.equal(await tipText(), '', 'hidden on leave');
@@ -4684,6 +4691,17 @@ hubTest('B4 T36: tooltips: hover (delayed) and keyboard focus show the label; th
   assert.equal(await p.evaluate(() => document.querySelector('.take').disabled), true); await p.mouse.move(700, 500);
   await p.locator('.main .tile').focus(); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Logs', 'keyboard focus'); await p.keyboard.press('Tab'); assert.equal(await tipText(), 'Pin tab');
   await p.keyboard.press('Escape'); assert.equal(await tipText(), '', 'Escape hides it');
+});
+
+hubTest('B4 T37: portrait thumbnail controls fit inside the tile', async ({ hub, dir, page }) => {
+  const p = await (await page()).open(); await p.setViewportSize({ width: 900, height: 1000 });
+  const jpg = await p.evaluate(() => { const c = document.createElement('canvas'); c.width = 360; c.height = 900; return c.toDataURL('image/jpeg').split(',')[1]; });
+  const r = await hubRun(hub, dir, { tabs: [...cells(4), tabRec('b', 0, { win: 'w0' })] });
+  const t = p.locator('.strip .tile[data-tab="b"]'); await t.waitFor();
+  r.live('b', 0, 1, Buffer.from(jpg, 'base64'));
+  await p.waitForFunction(() => document.querySelector('.strip .tile[data-tab="b"] canvas')?.width === 360);
+  await t.hover();
+  assert.ok(await t.getByRole('button', { name: 'Pin tab', exact: true }).evaluate(b => b.getBoundingClientRect().right <= b.closest('.tile').getBoundingClientRect().right));
 });
 
 hubTest('B4 T31: horizontal thumbnails in a tall cell use the height-based width', async ({ hub, dir, page, jp }) => {
